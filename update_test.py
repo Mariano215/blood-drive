@@ -3,7 +3,7 @@
 on this Mac. The background app is the simulated one, and the voice app is a stand-in without a window or sound. Each test has
 its own folder, identifier and update key, so it touches no real app, setting or keychain.
 Run ./package.sh first, then ./update_test.py [TEST...]. The tests run at the same time, in about two minutes."""
-import base64, concurrent.futures, glob, http.server, os, plistlib, shutil, signal, subprocess, sys, tempfile, threading, time, traceback
+import concurrent.futures, glob, http.server, json, os, plistlib, shutil, signal, subprocess, sys, tempfile, threading, time, traceback
 
 here = os.path.dirname(os.path.abspath(__file__))
 REAL, VOICE = here + "/build/download/Blood Drive.app/Contents", "Helpers/Blood Drive Voice.app/Contents"
@@ -149,13 +149,17 @@ class Mac:
         until(20, "end of the watcher", lambda: not any("/Previous version/" in p for p in self.pids().values()))
         assert not os.path.exists(self.d + "/Previous version") and os.listdir(self.t + "/Apps") == ["Blood Drive.app"], os.listdir(self.t + "/Apps")
 
+    def power_off(self):
+        """Everything ends at once, also Sparkle's installer."""
+        for pid in self.pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
     def end(self):
         for _ in range(3):
-            for pid in self.pids():
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            self.power_off()
             time.sleep(0.2)
         self.web.shutdown()
         for app in glob.glob(self.t + "/**/Blood Drive*.app", recursive=True):
@@ -316,6 +320,22 @@ def test_the_power_goes_off_after_a_bad_change(m):
     m.is_good("1.0.0")
 
 
+def test_an_old_background_app_does_not_answer_for_the_new_one(m):
+    # A command in a terminal started it again just before the change.
+    old = subprocess.Popen([here + "/build/fake_app"], env={**m.env, "FAKE_LOG": m.t + "/fake", "FAKE_APPS": m.t}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    until(20, "old app", m.answers)
+    os.mkdir(m.d + "/Previous version", 0o700)
+    m.make(m.d + "/Previous version/Blood Drive.app", "1.0.0")
+    # The watcher compares whole times, and the clock of the files is not finer than this.
+    time.sleep(1)
+    m.make(m.app, "2.0.0")
+    json.dump({"app": m.app.removeprefix("/private"), "from": "1.0.0", "to": "2.0.0"}, open(m.d + "/Previous version/trial.json", "w"))
+    m.open()
+    until(20, "end of the old app", lambda: old.poll() is not None)
+    until(60, "new version", lambda: m.version() == "2.0.0" and not os.path.exists(m.d + "/Previous version"))
+    m.is_good("2.0.0")
+
+
 def test_the_move_from_install_sh(m):
     old, home = m.t + "/old", m.t + "/home"
     for folder in (old + "/Blood Drive.app/Contents/MacOS", old + "/Previous version", home + "/.local/bin", home + "/Library/LaunchAgents"):
@@ -344,18 +364,6 @@ def test_the_move_from_install_sh(m):
     # The command finds the app around it and starts it.
     run(home + "/.local/bin/blood-drive", "1", env=m.env)
     m.is_good("1.0.0")
-
-
-def power_off(m):
-    """Everything ends at once, also Sparkle's installer."""
-    for pid in m.pids():
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-
-Mac.power_off = power_off
 
 
 def new_key():

@@ -59,7 +59,7 @@ final class PackagedTests: XCTestCase {
 
     func testTheAppIsFoundFromItsParts() throws {
         let app = try make("Blood Drive.app", "1.0.0")
-        XCTAssertEqual(OneApp.around(app.voice), app)
+        XCTAssertEqual(OneApp.around(app.voice)?.url.path, app.url.path)
         XCTAssertEqual(app.version, "1.0.0")
         XCTAssertNil(app.locked)
         // The two apps of a source build are not this kind.

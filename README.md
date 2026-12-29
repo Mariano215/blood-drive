@@ -44,7 +44,7 @@ There is no ready-made download yet, so the installer builds Blood Drive on your
    ./install.sh
    ```
 
-   It asks before each download: Blood (about 140 MB), source packages for the voice app (about 420 MB) and the AI model (about 9.5 GB). It never uses `sudo`. For voice, get full Xcode first. For voice or plain English requests, get [Ollama](https://ollama.com) first and open it once.
+   It asks before each download: Blood (about 140 MB), source packages for the voice app (about 480 MB) and the AI model (about 9.5 GB). It never uses `sudo`. For voice, get full Xcode first. For voice or plain English requests, get [Ollama](https://ollama.com) first and open it once.
 
 3. While the installer waits, give Blood Drive its permission, as described below. Only you can do this. Then answer `y` to the Calculator test, and click Yes when Blood Drive asks about Calculator.
 

@@ -8,7 +8,7 @@ usage() {
   cat <<'P'
 usage: ./install.sh [OPTION...]
   --check            Only look at what is there and what is missing. Changes nothing.
-  --voice            Build the voice app too. It downloads its source packages from github.com, about 420 MB.
+  --voice            Build the voice app too. It downloads its source packages from github.com, about 480 MB.
   --no-voice         Leave the voice app out. An installed one stays as it is.
   --install-blood    Download the Blood compiler from blood-lang.org if it is missing, about 140 MB.
   --get-model        Download the AI model gemma4:e4b-mlx with Ollama if it is missing, about 9.5 GB.
@@ -166,7 +166,7 @@ else
   have "Xcode, for the voice app"
   if [ "$voice" = ask ] && [ $packages = yes ]; then voice=yes; fi
   if [ "$voice" = ask ] && { [ "$check" = yes ] || ! terminal; }; then
-    note "The voice app is left out. It needs source packages from github.com, about 420 MB." "Run: ./install.sh --voice"; voice=no
+    note "The voice app is left out. It needs source packages from github.com, about 480 MB." "Run: ./install.sh --voice"; voice=no
   fi
 fi
 
@@ -186,7 +186,7 @@ if [ "$check" = yes ]; then say ""; say "Nothing was changed. Blood Drive can be
 if ! blood_ready; then
   [ "$blood" = yes ] || ask "Download Blood $blood_version from blood-lang.org, about 140 MB, and run its installer?" || die "Blood Drive can't be built without it. Nothing was changed."
 fi
-if [ "$voice" = ask ]; then ask "Build the voice app too? It downloads source packages from github.com, about 420 MB." && voice=yes || voice=no; fi
+if [ "$voice" = ask ]; then ask "Build the voice app too? It downloads source packages from github.com, about 480 MB." && voice=yes || voice=no; fi
 if [ "$model" = ask ]; then if terminal && ask "Download the AI model $model_name from ollama.com, about 9.5 GB?"; then model=yes; else model=no; fi; fi
 if [ "$login" = ask ]; then
   if [ -f "$agent" ]; then login=yes

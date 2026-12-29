@@ -14,7 +14,7 @@ Download this repository, open the assistant in its folder, and paste this:
    | Download | Option |
    |---|---|
    | Blood, the compiler: blood-lang.org, about 140 MB | `--install-blood` |
-   | Source packages for the voice app: github.com, about 420 MB | `--voice` |
+   | Source packages for the voice app: github.com, about 480 MB | `--voice` |
    | AI model gemma4:e4b-mlx: ollama.com, about 9.5 GB | `--get-model` |
 
    The person installs Xcode and Ollama. Give them the link that the check prints.
