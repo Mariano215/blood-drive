@@ -51,6 +51,7 @@ final class BloodVoiceTests: XCTestCase {
                 model.settings.mode = mode
                 let window = SettingsWindow.make(model, page: mode == .text ? .safety : mode == .gemini ? .reports : .talk)
                 window.appearance = NSAppearance(named: look)
+                if mode == .local { (model.hasOld, model.commandState) = (true, .missing) }
                 if mode == .gemini {
                     model.reports = Reports(
                         actions: [.init(id: 0, when: "Dec 29, 2026 at 9:12 AM", what: "Press Send in Mail", result: "You said no"),

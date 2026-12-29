@@ -15,6 +15,15 @@
 One Accessibility permission for `Blood Drive.app` also covers the background app inside it, and stays after an update.
 The test is in [permission-test.md](permission-test.md).
 
+## The permission
+
+A running program can miss a permission that it got after its start. So while the permission is missing, the launcher starts
+`blood_drive allowed` every 3 seconds, and every 30 seconds after 10 minutes. This short program is a child of the launcher, as the
+background app is, so macOS should answer both the same way. After a yes, the launcher sends `quit_idle` and starts a new background app.
+With the permission there, nothing looks any more, until macOS refuses an app by voice.
+
+Only a real Mac can show that a new child is enough. If it is not, the window has a button that restarts all of Blood Drive.
+
 ## An update
 
 1. Once a day, the voice app asks GitHub for the number of the newest version. It downloads nothing else.
