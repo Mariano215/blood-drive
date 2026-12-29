@@ -333,6 +333,23 @@ def test_it_tells_that_a_question_is_open(s):
     a.end()
 
 
+def test_an_idle_assistant_does_not_hold_up_a_restart(s):
+    # The connector is connected for as long as the assistant's session. Blood Drive restarts itself after a late permission or an update.
+    with_screen(s)
+    a = Assistant(s)
+    assert not a.use("read_window", pid=1)[1]
+    a.begin("press_buttons", pid=1, names=["slow"])
+    until(lambda: s.client().ask(1, "quit_idle").get("error", {}).get("code") == "busy")
+    assert a.read()["result"]["isError"] is False
+    until(lambda: s.client().ask(1, "quit_idle")["ok"])
+    assert s.p.wait(timeout=2) == 0
+    s.start()
+    # Nobody stopped the assistant, so it goes on.
+    text, bad = a.use("press_buttons", pid=1, names=["b"])
+    assert not bad and lines(s) == ["slow", "b"], text
+    a.end()
+
+
 def test_a_restart_of_the_background_app(s):
     a = Assistant(s)
     assert not a.use("read_window", pid=1)[1]

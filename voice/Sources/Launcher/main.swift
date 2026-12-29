@@ -3,6 +3,7 @@ import Packaged
 
 // "Blood Drive.app" of the download. It has no window. It runs the background app as a part of itself, so that one
 // permission for "Blood Drive.app" can cover it, and it opens the voice app. With `serve` it leaves the voice app out.
+// It also starts the background app again when macOS gave the permission, see Access.swift.
 
 let words = Array(CommandLine.arguments.dropFirst())
 if words.first == "watch", words.count == 2 { watchUpdate(words[1]); exit(0) }
@@ -14,7 +15,10 @@ guard let one = OneApp.current else {
 @MainActor
 final class Launcher: NSObject, NSApplicationDelegate {
     private let one: OneApp
-    private let background = Process()
+    private lazy var keeper = Keeper(one.background) { status in
+        self.ended = status
+        self.endIfDone()
+    }
     private var opening = 0
     private var ended: Int32?
     private var stop: DispatchSourceSignal?
@@ -25,17 +29,11 @@ final class Launcher: NSObject, NSApplicationDelegate {
         Trial.resume(one)
         signal(SIGTERM, SIG_IGN)
         stop = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        stop?.setEventHandler { [background] in background.terminate() }
+        stop?.setEventHandler { [keeper] in MainActor.assumeIsolated { keeper.stop() } }
         stop?.resume()
         if CommandLine.arguments.dropFirst().first != "serve" { openVoice() }
-        background.executableURL = one.background
-        background.arguments = ["serve"]
-        // Also when another Blood Drive serves already. This one then has nothing more to do.
-        background.terminationHandler = { process in
-            let status = process.terminationStatus
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.ended = status; self.endIfDone() } }
-        }
-        do { try background.run() } catch { ended = 1; endIfDone() }
+        // It ends also when another Blood Drive serves already. This one then has nothing more to do.
+        keeper.start()
     }
 
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -43,7 +41,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
         return false
     }
 
-    func applicationWillTerminate(_ notification: Notification) { if background.isRunning { background.terminate() } }
+    func applicationWillTerminate(_ notification: Notification) { keeper.stop() }
 
     private func openVoice() {
         opening += 1

@@ -69,13 +69,21 @@ public enum Background {
         return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 && pid > 0 ? pid : nil
     }
 
+    /// Ends the background app if nothing runs or waits there. False if it goes on.
+    static func quitIdle(in folder: URL) -> Bool { reply("quit_idle", in: folder)?.contains("\"ok\":true") ?? false }
+
     /// Sends one request. True if there was an answer.
-    private static func send(_ op: String, in folder: URL) -> Bool {
-        guard let fd = connect(folder) else { return false }
+    private static func send(_ op: String, in folder: URL) -> Bool { reply(op, in: folder) != nil }
+
+    /// The start of the answer, which is short for these requests.
+    private static func reply(_ op: String, in folder: URL) -> String? {
+        guard let fd = connect(folder) else { return nil }
         defer { close(fd) }
         let line = Array("{\"id\":1,\"op\":\"\(op)\"}\n".utf8)
-        var byte: UInt8 = 0
-        return write(fd, line, line.count) == line.count && read(fd, &byte, 1) == 1
+        var bytes = [UInt8](repeating: 0, count: 4096)
+        guard write(fd, line, line.count) == line.count else { return nil }
+        let count = read(fd, &bytes, bytes.count)
+        return count > 0 ? String(decoding: bytes[..<count], as: UTF8.self) : nil
     }
 
     private static func connect(_ folder: URL) -> Int32? {

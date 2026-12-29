@@ -34,42 +34,36 @@ Also animated, with the same AI voice. It shows typing, privacy, costs and limit
 ## Requirements
 
 - An Apple silicon Mac. Intel Macs, Windows and Linux are not supported.
-- macOS 27.2 or 27.3.1, the only versions it has been tested on. The Blood language supports macOS 15 or later, so older versions may work, but voice may not start on them.
-- To build it: Xcode Command Line Tools, and Blood 0.0.26, which the installer can get for you.
-- For the local AI model: enough memory for a 9.5 GB model. Blood Drive has not been tested on a Mac with less than 32 GB.
-- For voice: full Xcode. Open it once and accept its license first. Local voice, text mode and plain English requests also need [Ollama](https://ollama.com).
+- macOS 15 or later. It has been tested only on macOS 27.2 and 27.3.1, and the ready-made download only on 27.2. <!-- RESULT 27.3.1: change this after the test of the download on the MacBook Pro. -->
+- For plain English requests, local voice and text mode: [Ollama](https://ollama.com), and enough memory for a 9.5 GB AI model. Blood Drive has not been tested on a Mac with less than 32 GB.
+- To build it from source, you need more. See [Build it from source](#build-it-from-source).
 
 ## Install
 
-There is no ready-made download yet, so the installer builds Blood Drive on your Mac. It has worked on two Macs, with macOS 27.2 and 27.3.1, where Blood was already installed. **Not tested yet on a real Mac:** its download of Blood, the start at login, and going back to the old version when an update fails.
-
-1. Get the code and see what is missing. This changes nothing on your Mac:
-
-   ```sh
-   git clone https://github.com/Mariano215/blood-drive.git
-   cd blood-drive
-   ./install.sh --check
-   ```
-
-2. Install it:
+1. Download `Blood-Drive-0.2.0.dmg` from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest). It is about 9 MB.
+2. Open it, drag **Blood Drive** to **Applications**, and open it from there. Apple has checked the app for malicious software. macOS can still ask if you want to open an app from the internet.
+3. Give Blood Drive its permission, as described [below](#give-the-permission). Only you can do this.
+4. For plain English requests and local voice, install Ollama, open it once, and get the AI model (about 9.5 GB):
 
    ```sh
-   ./install.sh
+   ollama pull gemma4:e4b-mlx
    ```
 
-   It asks before each download: Blood (about 140 MB), source packages for the voice app (about 480 MB) and the AI model (about 9.5 GB). It never uses `sudo`. For voice, get full Xcode first. For voice or plain English requests, get [Ollama](https://ollama.com) first and open it once.
+A small window opens with **Start Talking** and **Settings**, and an icon appears in the menu bar. The part that presses buttons runs in the background and has no icon.
 
-3. While the installer waits, give Blood Drive its permission, as described below. Only you can do this. Then answer `y` to the Calculator test, and click Yes when Blood Drive asks about Calculator.
+**What was tested:** pressing buttons in Calculator and the microphone worked on macOS 27.2, in test copies built the same way with another certificate. **Not tested yet:** <!-- RESULT 27.3.1: move what worked out of this list. --> this download on macOS 27.3.1, on a Mac that never had Blood Drive, and on macOS 15 to 27.1.
 
-4. Open a new Terminal window, so that it knows the `blood-drive` command.
+### If you have version 0.1
 
-**Blood Drive has no icon of its own.** It works in the background and starts by itself when a command needs it. The icon in the menu bar comes with the [voice app](#voice).
+Version 0.1 was built on your Mac by `install.sh`. It can only open the release page, so you make this move by hand, once:
 
-### Let a coding assistant install it
+1. Download and open the new app, as above.
+2. It asks **Replace the Blood Drive that you built yourself?** Click **Replace**. This removes the old programs from `/Applications/Blood Drive`. Your settings, records and API keys stay.
+3. In System Settings, remove the old **Blood Drive** entry with **−**, then give the new app its permission. macOS also asks for the microphone again.
 
-Download this repository, open an assistant that can run commands, such as Claude Code or Codex, in its folder, and paste this:
+macOS asks again because the new app has another signature. All later versions will have the same one, so this should be the last time. If you saved an API key, macOS can ask once if the new app may use it.
 
-> Install Blood Drive from this folder. Read `docs/install-with-an-assistant.md` and `install.sh` before you run anything, and follow the rules in that document. Start with `./install.sh --check` and tell me what is missing. Ask me before each download. I give the permissions myself.
+**Not tested yet:** this move with a real installation. <!-- RESULT 27.3.1: change this after the test on the MacBook Pro. --> To be safe, copy the folder `/Applications/Blood Drive` first.
 
 ### Give the permission
 
@@ -81,41 +75,37 @@ In **System Settings > Privacy & Security**, the page depends on your macOS:
 | 27.0 to 27.2 | **Device Control and Data Access** |
 | 26 or earlier | **Accessibility** |
 
-**On 27.3 or later,** click **+**, choose `/Applications/Blood Drive/Blood Drive.app`, and pick one of two choices:
+**On 27.3 or later,** click **+**, choose `/Applications/Blood Drive.app`, and pick one of two choices:
 
-- **Bypass System Protections**, then **Allow System & App Protection Override:** Blood Drive can use any app on your Mac, now and later. This was tested on macOS 27.3.1. Apple warns that an app with this choice can control your whole Mac, see every window and read what you type. Use it only if you trust this code.
+- **Bypass System Protections**, then **Allow System & App Protection Override:** Blood Drive can use any app on your Mac, now and later. This was tested on macOS 27.3.1 with a version built from source. <!-- RESULT 27.3.1: add the download. --> Apple warns that an app with this choice can control your whole Mac, see every window and read what you type. Use it only if you trust this code.
 - **Choose Apps:** Blood Drive can use only the apps you add. Set each one to **Ask First** or **At Any Time**. To add an app later, click the **i** button next to Blood Drive. **Not tested yet:** Blood Drive with this choice.
 
 Apple explains both in [this article](https://support.apple.com/en-us/149699).
 
-**On 27.2 or earlier,** turn on **Blood Drive**. If it isn't in the list, click **+** and choose `/Applications/Blood Drive/Blood Drive.app`.
+**On 27.2 or earlier,** turn on **Blood Drive**. If it isn't in the list, click **+** and choose `/Applications/Blood Drive.app`.
+
+If you built it from source, the app is `/Applications/Blood Drive/Blood Drive.app`.
 
 If an older Blood Drive is in the list, remove it with **−** first, then add the new one.
 
-**After you give the permission, Blood Drive must restart,** because it can miss a permission that it gets while it runs. The installer's Calculator test does that for you. If you skip the test, or give the permission later, run:
+**After you give the permission, Blood Drive must restart,** because it can miss a permission that it gets while it runs. Restart your Mac, or run these lines in Terminal:
 
 ```sh
-blood-drive quit; sleep 1
-open -g "/Applications/Blood Drive/Blood Drive.app"
+"/Applications/Blood Drive.app/Contents/Helpers/blood-drive" quit; sleep 1
+open "/Applications/Blood Drive.app"
 ```
 
 With any of these choices, Blood Drive itself asks before it uses an app for the first time. By default, it leaves password managers, banking apps it knows, terminals and System Settings alone.
 
-### What the installer changes
-
-- It puts the apps and the command in `/Applications/Blood Drive`.
-- It adds a link in `~/.local/bin`, and a marked block in `~/.zshrc` if your Terminal needs it to find the command. If you use bash, that is `~/.bash_profile`.
-- Only if you say yes, it adds Blood in `~/.blood`, the AI model in Ollama, and a start at login in `~/Library/LaunchAgents`.
-
-Keep the folder you downloaded if you use a local voice that isn't English, because the voice app reads files from it.
-
 ### Update or remove it
 
-To update, get the new code with `git pull`, or download it again, and run `./install.sh` again. If the new version doesn't start, the installer puts the old one back.
+To update, click **Update Now** when the app shows a new version. See [Updates](#updates).
 
-macOS may want the permission again after an update, because each build has a new signature. Remove the old entry and add the app again. If you have your own signing certificate, set `SIGN_IDENTITY` to it when you run the installer. That can avoid it.
+To remove Blood Drive:
 
-To remove Blood Drive, run `./install.sh --uninstall`. Your settings, records and API keys stay, and it tells you where they are.
+1. Run `"/Applications/Blood Drive.app/Contents/Helpers/blood-drive" quit` in Terminal, and choose **Quit Voice** in the menu bar.
+2. Move `/Applications/Blood Drive.app` to the Trash, and remove its entries in System Settings.
+3. Your settings and records are in `~/Library/Application Support/Blood Drive`. Delete that folder too if you don't want to keep them. API keys are in your Keychain, under names that begin with `blood-drive`.
 
 ### What the permission means
 
@@ -127,7 +117,15 @@ blood-drive quit
 
 ## Try it
 
-Run these two lines in Terminal. The first opens Calculator, and the second presses its buttons:
+With the download, tell this Terminal window where the command is. A source build has already done that:
+
+```sh
+export PATH="/Applications/Blood Drive.app/Contents/Helpers:$PATH"
+```
+
+Add that line to `~/.zshrc` if you want the command in every new window.
+
+Now run these two lines. The first opens Calculator, and the second presses its buttons:
 
 ```sh
 blood-drive open Calculator
@@ -148,7 +146,7 @@ If it says "The process ID must be a positive number", Calculator is not open.
 | `blood-drive report actions 20` | Shows the last 20 things it did |
 | `blood-drive quit` | Closes Blood Drive |
 
-For `ask`, you need Ollama and the AI model. If you skipped them, open Ollama once, then run `ollama pull gemma4:e4b-mlx`. Clear Calculator first, because digits that are still there could be joined with the new ones. Now try:
+For `ask`, you need Ollama and the AI model. Clear Calculator first, because digits that are still there could be joined with the new ones. Now try:
 
 ```sh
 blood-drive ask "What is 12 times 9? Use Calculator"
@@ -187,7 +185,9 @@ Voice is a prototype in the `voice` folder. **By voice, it can open apps, but it
 
 ### Set up local voice
 
-This needs Ollama and the AI model too. If you left the voice app out, run `./install.sh --voice`. Then open Blood Drive, so that voice can press buttons, and the voice app:
+This needs Ollama and the AI model too. Open **Blood Drive**, and click **Start Talking**.
+
+With a source build, open both apps. If you left the voice app out, run `./install.sh --voice` first:
 
 ```sh
 open -g "/Applications/Blood Drive/Blood Drive.app"
@@ -196,7 +196,7 @@ open "/Applications/Blood Drive/Blood Drive Voice.app"
 
 Allow the microphone when macOS asks. The first run downloads about 470 MB of speech models. After that, local voice also works with the network off. That was tested on one Mac.
 
-A small window opens with **Start Talking** and **Settings**. The app also has an icon in the menu bar. If you can't see the icon, open the app again to get back to the window.
+If you can't see the icon in the menu bar, open the app again to get back to the window.
 
 **Closing the window does not end a talk, and the microphone stays on.** To end it, press Control+Option+Escape, use the icon in the menu bar, or open the app again and click **Stop Talking**.
 
@@ -220,18 +220,69 @@ A session closes after one minute without talking, or after 10 minutes. **Not te
 
 ### Choose your model and voice
 
-Both are in **Settings**. You can also change them in Terminal, in the `voice` folder:
+Both are in **Settings**. You can also change them in Terminal. This is the program in the download. In a source build, it is `.build/release/BloodVoice` in the `voice` folder:
 
 ```sh
-.build/release/BloodVoice models          # AI models you have in Ollama
-.build/release/BloodVoice voices          # local voices
-.build/release/BloodVoice set llm NAME
-.build/release/BloodVoice set voice NAME
+voice="/Applications/Blood Drive.app/Contents/Helpers/Blood Drive Voice.app/Contents/MacOS/BloodVoice"
+"$voice" models          # AI models you have in Ollama
+"$voice" voices          # local voices
+"$voice" set llm NAME
+"$voice" set voice NAME
 ```
 
 ### Speed
 
 In two tests with recorded questions, local voice began answering in 0.83 and 0.73 seconds, and went quiet about 0.15 seconds after an interruption. Those are medians of 6 runs each on an M5 Max with 128 GB of memory. They leave out the delay of a real microphone and speaker, and the start before the first question. Slower Macs will take longer.
+
+## Build it from source
+
+You don't need this if you use the download. The installer builds Blood Drive on your Mac. It has worked on two Macs, with macOS 27.2 and 27.3.1, where Blood was already installed. **Not tested yet on a real Mac:** its download of Blood, the start at login, and going back to the old version when an update fails.
+
+You need Xcode Command Line Tools and Blood 0.0.26, which the installer can get for you. For voice, you need full Xcode: open it once and accept its license first.
+
+1. Get the code and see what is missing. This changes nothing on your Mac:
+
+   ```sh
+   git clone https://github.com/Mariano215/blood-drive.git
+   cd blood-drive
+   ./install.sh --check
+   ```
+
+2. Install it:
+
+   ```sh
+   ./install.sh
+   ```
+
+   It asks before each download: Blood (about 140 MB), source packages for the voice app (about 480 MB) and the AI model (about 9.5 GB). It never uses `sudo`.
+
+3. While the installer waits, give Blood Drive its permission, as described [above](#give-the-permission). Then answer `y` to the Calculator test, which also restarts Blood Drive, and click Yes when Blood Drive asks about Calculator.
+
+4. Open a new Terminal window, so that it knows the `blood-drive` command.
+
+A source build has two apps in `/Applications/Blood Drive`: **Blood Drive**, which has no icon, and **Blood Drive Voice**. Use one kind of installation, not both.
+
+### Let a coding assistant build it
+
+Get the code, open an assistant that can run commands, such as Claude Code or Codex, in its folder, and paste this:
+
+> Install Blood Drive from this folder. Read `docs/install-with-an-assistant.md` and `install.sh` before you run anything, and follow the rules in that document. Start with `./install.sh --check` and tell me what is missing. Ask me before each download. I give the permissions myself.
+
+### What the installer changes
+
+- It puts the apps and the command in `/Applications/Blood Drive`.
+- It adds a link in `~/.local/bin`, and a marked block in `~/.zshrc` if your Terminal needs it to find the command. If you use bash, that is `~/.bash_profile`.
+- Only if you say yes, it adds Blood in `~/.blood`, the AI model in Ollama, and a start at login in `~/Library/LaunchAgents`.
+
+Keep the folder you downloaded if you use a local voice that isn't English, because the voice app reads files from it.
+
+### Update or remove a source build
+
+To update, get the new code with `git pull`, or download it again, and run `./install.sh` again. If the new version doesn't start, the installer puts the old one back.
+
+macOS may want the permission again after an update, because each build has a new signature. Remove the old entry and add the app again. If you have your own signing certificate, set `SIGN_IDENTITY` to it when you run the installer. That can avoid it.
+
+To remove it, run `./install.sh --uninstall`. Your settings, records and API keys stay, and it tells you where they are.
 
 ## Safety checks
 
@@ -257,9 +308,14 @@ The limit only covers programs that report to the meter. Gemini voice and typed 
 
 ## Updates
 
-Once a day, the voice app asks GitHub if there is a new version, but not during a talk. If there is one, it shows you a button that opens the release page. It never downloads or installs an update.
+Once a day, the voice app asks GitHub if there is a new version, but not during a talk. It downloads nothing until you click.
 
-The check sends nothing about how you use Blood Drive. GitHub sees your internet address, as with any visit. To turn it off, open **Settings > Updates** and turn off **Check for updates once a day**, or run `.build/release/BloodVoice set check-updates off` in the `voice` folder.
+- **With the download,** click **Update Now**. The app gets the new version, checks its signature, replaces itself and opens again. If the new version doesn't start within 90 seconds, the old one comes back.
+- **With a source build,** the button opens the release page.
+
+The one-click update worked on macOS 27.2 with a test copy, and it kept both permissions. **Not tested yet:** an update of the real download, and going back to the old version outside of our automatic tests.
+
+The check sends nothing about how you use Blood Drive. GitHub sees your internet address, as with any visit. To turn it off, open **Settings > Updates** and turn off **Check for updates once a day**.
 
 ## What it saves on your Mac
 
@@ -269,7 +325,7 @@ The check sends nothing about how you use Blood Drive. GitHub sees your internet
 | Action log: the app, the names of buttons and menu items, and your answers. Never what you typed. A button's name can still hold private words, such as a person's name | Blood Drive | Set `keep-records` to `off` |
 | Recent prompts, which can include what you typed or said and text from windows | Ollama, a separate program | See below |
 
-Blood Drive deletes its own details after 30 days unless you change `keep-records`, for example with `.build/release/BloodVoice set keep-records off` in the `voice` folder. Voice clears its file only while it runs. More is in [docs/usage.md](docs/usage.md).
+Blood Drive deletes its own details after 30 days unless you change `keep-records` with the voice program: `"$voice" set keep-records off`, with `$voice` as in [Choose your model and voice](#choose-your-model-and-voice). Voice clears its file only while it runs. More is in [docs/usage.md](docs/usage.md).
 
 Ollama keeps its prompt cache for 24 hours after the last use by default, up to 10% of the disk. To turn it off, start Ollama with `OLLAMA_KV_CACHE_DISK_SIZE=0`. See the [Ollama FAQ](https://github.com/ollama/ollama/blob/main/docs/faq.mdx).
 
@@ -285,7 +341,7 @@ Ollama keeps its prompt cache for 24 hours after the last use by default, up to 
 - The safety question needs a mouse. The keyboard can't answer it until you click the window, and Tab can't reach Yes, so it doesn't work for people who use only a keyboard or VoiceOver. We plan to fix this.
 - The screen must be unlocked.
 - Button names must match exactly, and they change with your Mac's language.
-- Blood is changing fast, and an update to it may break the build.
+- Blood is changing fast, and an update to it may break a build from source.
 
 ## Report a problem
 
@@ -294,6 +350,8 @@ Open an issue with the app you tried, the button name, your macOS version and th
 ## License
 
 Blood Drive is released under the [MIT License](LICENSE).
+
+The download has the license texts of everything in it: `Contents/Resources/Licenses.txt` in the app. Updates use [Sparkle](https://sparkle-project.org), under the MIT License.
 
 Voice uses parts made by others, under their own licenses:
 

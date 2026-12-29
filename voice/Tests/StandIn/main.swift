@@ -46,6 +46,8 @@ final class Silent: NSObject, SPUUserDriver {
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 note("start")
+Access.listen { note($0 ? "allowed" : "not allowed") }
+Access.ask()
 Trial.started(one)
 if let text = Trial.takeNote() { note("note: \(text)") }
 let update = MainActor.assumeIsolated { OneClick(one, shown: Silent()) { note("tell: \($0)") } }

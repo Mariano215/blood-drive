@@ -131,4 +131,199 @@ final class PackagedTests: XCTestCase {
         XCTAssertFalse(files.fileExists(atPath: old.path))
         XCTAssertNil(OldInstall(old, home: place))
     }
+
+    func testOnePartOfTheOldInstallIsEnough() throws {
+        let files = FileManager.default, old = place.appendingPathComponent("old")
+        func put(_ name: String) throws {
+            let file = old.appendingPathComponent(name)
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try files.copyItem(atPath: "/usr/bin/true", toPath: file.path)
+        }
+        // Without the voice app.
+        try put("Blood Drive.app/Contents/MacOS/blood_drive")
+        XCTAssertNotNil(OldInstall(old, home: place))
+        try files.removeItem(at: old)
+        // The downloaded app went into the old folder and replaced the old one there. Only the old voice app is left.
+        let app = try make("old/Blood Drive.app", "1.0.0")
+        XCTAssertNil(OldInstall(old, home: place), "the downloaded app is no old install")
+        try put("Blood Drive Voice.app/Contents/MacOS/BloodVoice")
+        try put("blood-drive")
+        let found = try XCTUnwrap(OldInstall(old, home: place))
+        XCTAssertFalse(found.isRunning)
+        try found.replace(with: app, in: folder)
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: old.path), ["Blood Drive.app"])
+        XCTAssertNotNil(OneApp(app.url), "the downloaded app is whole")
+        XCTAssertNil(OldInstall(old, home: place))
+    }
+
+    func testTheOldInstallStaysAnOfferUntilThePersonDecides() throws {
+        let name = "local.blood-drive-test.\(UUID())", store = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { store.removePersistentDomain(forName: name) }
+        XCTAssertFalse(OldInstall.isKept(in: store))
+        OldInstall.keep(in: store)
+        XCTAssertTrue(OldInstall.isKept(in: store))
+        // A test never sees the real one.
+        XCTAssertNil(OldInstall.found)
+    }
+
+    // MARK: The command in Terminal
+
+    func testTheCommandIsSetUpOnlyOnAClick() throws {
+        let files = FileManager.default, home = place.appendingPathComponent("home"), app = try make("Blood Drive.app", "1.0.0")
+        let link = home.appendingPathComponent(".local/bin/blood-drive"), settings = home.appendingPathComponent(".zshrc")
+        try files.createDirectory(at: home, withIntermediateDirectories: true)
+        func text() -> String? { try? String(contentsOf: settings, encoding: .utf8) }
+        let line = "# >>> Blood Drive >>>\nexport PATH=\"$HOME/.local/bin:$PATH\"\n# <<< Blood Drive <<<\n"
+        try "alias a=b".write(to: settings, atomically: false, encoding: .utf8)
+        let command = TerminalCommand(app, home: home, shell: "/bin/zsh")
+        XCTAssertEqual(command.state, .missing)
+        XCTAssertTrue(command.plan.contains("~/.zshrc") && command.plan.contains("~/.local/bin/blood-drive"))
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: home.path), [".zshrc"], "asking changes nothing")
+        XCTAssertEqual(text(), "alias a=b")
+        try command.setUp()
+        XCTAssertEqual(command.state, .ready)
+        XCTAssertEqual(text(), "alias a=b\n" + line)
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), app.command.path)
+        try command.setUp()
+        XCTAssertEqual(text(), "alias a=b\n" + line, "one line is enough")
+        // A link that leads nowhere, such as from an app in the Trash.
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(atPath: link.path, withDestinationPath: "/nowhere/blood-drive")
+        XCTAssertEqual(command.state, .missing)
+        XCTAssertFalse(command.plan.contains("~/.zshrc"))
+        try command.setUp()
+        XCTAssertEqual(command.state, .ready)
+        // Files of somebody else stay.
+        for make in [{ try "mine".write(to: link, atomically: false, encoding: .utf8) }, { try files.createSymbolicLink(atPath: link.path, withDestinationPath: "/usr/bin/true") }] {
+            try files.removeItem(at: link)
+            try make()
+            XCTAssertEqual(command.state, .taken)
+            XCTAssertThrowsError(try command.setUp())
+        }
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), "/usr/bin/true")
+        // Another shell keeps its own files.
+        try files.removeItem(at: link)
+        try files.removeItem(at: settings)
+        let fish = TerminalCommand(app, home: home, shell: "/opt/homebrew/bin/fish")
+        XCTAssertTrue(fish.plan.contains("not zsh"))
+        try fish.setUp()
+        XCTAssertEqual(fish.state, .ready)
+        XCTAssertNil(text())
+    }
+
+    // MARK: The permission
+
+    /// A background app of a few lines. The files in the test folder say what macOS allows and if it is busy.
+    private func standIn() throws -> URL {
+        let program = place.appendingPathComponent("blood_drive")
+        try """
+        #!/usr/bin/python3
+        import os, socket, sys
+        place, folder = "\(place.path)", "\(folder.path)"
+        has = lambda name: os.path.exists(place + "/" + name)
+        def note(name): open(place + "/" + name, "a").write(str(os.getpid()) + "\\n")
+        if sys.argv[1] == "allowed":
+            note("checks")
+            sys.exit(not has("yes"))
+        note("starts")
+        server = socket.socket(socket.AF_UNIX)
+        path = folder + "/control.sock"
+        if os.path.exists(path): os.remove(path)
+        server.bind(path)
+        server.listen(5)
+        while True:
+            client = server.accept()[0]
+            line = client.recv(4096)
+            # Somebody only looked who serves.
+            if not line:
+                client.close()
+                continue
+            quits = b"quit_idle" in line and not has("busy")
+            if b"quit_idle" in line: note("asked")
+            client.sendall(b'{"id":1,"ok":true}\\n' if quits or b"ping" in line else b'{"id":1,"ok":false}\\n')
+            client.close()
+            if quits: sys.exit(0)
+        """.write(to: program, atomically: true, encoding: .utf8)
+        chmod(program.path, 0o755)
+        return program
+    }
+
+    private func put(_ name: String) throws { try Data().write(to: place.appendingPathComponent(name)) }
+    private func lines(_ name: String) -> [Substring] {
+        ((try? String(contentsOf: place.appendingPathComponent(name), encoding: .utf8)) ?? "").split(separator: "\n")
+    }
+
+    /// Lets the main thread work until `done`.
+    @MainActor private func until(_ what: String, _ done: () -> Bool) {
+        let end = Date().addingTimeInterval(15)
+        while !done() {
+            guard Date() < end else { return XCTFail("no \(what)") }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+    }
+    @MainActor private func pass(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+
+    @MainActor private func keep(_ ended: @escaping (Int32) -> Void = { _ in }) throws -> Keeper {
+        var pace = Keeper.Pace()
+        pace.fast = 0.1
+        pace.retry = 0.1
+        return Keeper(try standIn(), in: folder, pace: pace, ended: ended)
+    }
+
+    @MainActor func testTheBackgroundAppStartsAgainWithThePermission() throws {
+        var heard: [Bool] = [], end: Int32?
+        Access.listen(in: folder) { heard.append($0) }
+        let keeper = try keep { end = $0 }
+        keeper.start()
+        until("checks") { lines("checks").count > 3 && Background.answers(in: folder) }
+        XCTAssertEqual(lines("starts").count, 1)
+        try put("busy")
+        try put("yes")
+        until("tries") { lines("asked").count > 2 }
+        XCTAssertEqual(lines("starts").count, 1, "it was busy")
+        try FileManager.default.removeItem(at: place.appendingPathComponent("busy"))
+        until("new one") { lines("starts").count == 2 && Background.answers(in: folder) }
+        let checks = lines("checks").count
+        pass(1)
+        XCTAssertEqual(lines("checks").count, checks, "nothing looks any more")
+        XCTAssertEqual(lines("starts").count, 2)
+        XCTAssertEqual(heard, [false, true])
+        XCTAssertNil(end)
+        keeper.stop()
+        until("end") { end != nil }
+    }
+
+    @MainActor func testWithThePermissionItLooksOnce() throws {
+        try put("yes")
+        let keeper = try keep()
+        keeper.start()
+        until("check") { keeper.allowed == true && Background.answers(in: folder) }
+        pass(0.5)
+        XCTAssertEqual(lines("checks").count, 1)
+        XCTAssertEqual(lines("starts").count, 1)
+        // A question without a refusal changes nothing.
+        Access.ask(in: folder)
+        until("second check") { lines("checks").count == 2 }
+        pass(0.5)
+        XCTAssertEqual(lines("starts").count, 1)
+        // macOS refused an app, but a new process may: the running one has an old answer.
+        Access.ask(refused: true, in: folder)
+        until("new one") { lines("starts").count == 2 }
+        keeper.stop()
+        pass(0.3)
+    }
+
+    @MainActor func testAQuitIsNotARestart() throws {
+        var end: Int32?
+        let keeper = try keep { end = $0 }
+        keeper.start()
+        until("start") { Background.answers(in: folder) }
+        XCTAssertTrue(Background.quitIdle(in: folder))
+        until("end") { end == 0 }
+        let checks = lines("checks").count
+        try put("yes")
+        pass(0.5)
+        XCTAssertEqual(lines("starts").count, 1)
+        XCTAssertLessThanOrEqual(lines("checks").count, checks + 1)
+    }
 }

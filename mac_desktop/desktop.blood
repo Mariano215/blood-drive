@@ -144,6 +144,10 @@ priv fn dict_i32(dict: std.ffi.Ptr<u8>, name: str) -> Option<i32> needs { Cf } {
 /// macOS 27.3 on, only a read in the app itself tells.
 pub fn may_try() -> bool needs { Sys } { Ax.trusted() != 0 || Ax.chosen_apps() }
 
+/// True if macOS lets this program use every app, or from macOS 27.3 on maybe only one. A program that runs
+/// can keep an old answer, so only a new process may ask this.
+pub fn allowed() -> bool needs { Sys } { Ax.trusted() != 0 }
+
 /// The process that owns the front window. This needs no permission.
 pub fn front_pid() -> i32 needs { Sys } fails { Error } {
     let .Some(windows) = Cf.window_list(ON_SCREEN, 0) else { fail .NoWindow }

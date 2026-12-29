@@ -18,7 +18,7 @@ const CONNECTOR: str = "1.0.0"
 const STDIN: u64 = 0
 const APP_SIDE: u64 = 1
 /// The id of the `task` request, whose reply means stop.
-const HELD: u64 = 1
+const HELD: u64 = 2
 /// The longest line from the assistant, in bytes.
 const MAX_CALL: u64 = 1048576
 /// For this long after a stop, no call goes through, in nanoseconds. An assistant can have several calls on their way.
@@ -201,11 +201,13 @@ fn Bridge.reach(mut b: Bridge) -> Option<str> needs { std.sys.Stdio, std.sys.Env
     if !watched { b.hang_up(); return .Some("macOS refused the connection to Blood Drive.") }
     let broke = "The connection to Blood Drive broke."
     try {
-        // The first request, so its id is HELD. With it, this hears of a stop also between two calls.
-        let _ = b.ask(control.new_request("task"), "")?
         let pong = b.ask(control.new_request("ping"), "")?
         // An older version does not know for whom it reads, so it would not ask the right question.
-        if (pong.features ?? []).contains("caller") { return .None }
+        if (pong.features ?? []).contains("caller") {
+            // The second request, so its id is HELD. With it, this hears of a stop also between two calls.
+            let _ = b.ask(control.Request { caller: .Some(b.caller.clone()), ..control.new_request("task") }, "")?
+            return .None
+        }
         b.hang_up()
         .Some("The Blood Drive that runs now is too old for this. Tell the user to run: blood-drive quit. Then try again.")
     } catch { Cut.Cancelled | Cut.Lost | Cut.Stopped => { b.hang_up(); .Some(broke) } }
