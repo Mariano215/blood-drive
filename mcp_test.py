@@ -244,18 +244,23 @@ def test_a_risky_action_asks_and_nothing_can_answer(s):
 
 def test_blocked_apps(s):
     a = Assistant(s)
-    for id, always in (("com.apple.Terminal", False), ("com.1password.1password", False), ("com.anthropic.claudefordesktop", True), ("com.microsoft.VSCode", True), ("com.jetbrains.intellij", True), ("com.openai.codex", True),
-                       ("com.todesktop.230313mzl4w4u92", True), ("com.exafunction.windsurf", True), ("com.google.android.studio", True)):
+    for id in ("com.apple.Terminal", "com.googlecode.iterm2", "com.apple.systempreferences", "com.apple.Automator", "com.apple.shortcuts", "com.apple.ScriptEditor2", "com.apple.Passwords", "com.1password.1password",
+               "com.chase", "com.anthropic.claudefordesktop", "com.microsoft.VSCode", "com.jetbrains.intellij", "com.openai.codex", "com.todesktop.230313mzl4w4u92", "com.exafunction.windsurf", "com.google.android.studio"):
         save(s, "../log.id", id)
-        save(s, "settings.json", {})
-        text, bad = a.use("read_window", pid=1)
-        assert bad and "blocked_app" in text and "Do not try another way" in text, id
-        # The user can take an app off the never-touch list, but an assistant never gets into the app of an assistant.
-        save(s, "settings.json", {"unblocked_apps": [id]})
-        assert a.use("press_buttons", pid=1, names=["a"])[1] == always, id
+        # The user can take an app off the never-touch list for Blood Drive itself, but never for an assistant.
+        for settings in ({}, {"unblocked_apps": [id]}):
+            save(s, "settings.json", settings)
+            for name, more in (("read_window", {}), ("press_buttons", {"names": ["a"]})):
+                text, bad = a.use(name, pid=1, **more)
+                assert bad and "blocked_app" in text and "No setting changes that" in text and "Do not try another way" in text, (id, text)
+        assert lines(s) == [] and allowed_for(s) == [], id
         # The voice app and the command keep what they could do before.
-        if always:
-            assert s.client().ask(1, "list", pid=1)["ok"]
+        assert s.client().ask(1, "list", pid=1)["ok"], id
+    # An app that the user blocked is blocked for an assistant too.
+    save(s, "../log.id", "test.Mine")
+    save(s, "settings.json", {"blocked_apps": ["test.Mine"]})
+    text, bad = a.use("read_window", pid=1)
+    assert bad and "Only you can change that" in text, text
     save(s, "../log.id", "test.Fake")
     save(s, "../log.program", "/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter")
     before = len(lines(s))

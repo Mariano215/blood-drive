@@ -154,7 +154,7 @@ key events, so an app may show the text but not act on it.
 | `password_field` | The target is a password field. |
 | `own_window` | The target is Blood Drive itself or its voice app. |
 | `declined` | The user said No to the app or to the action, or the target is the question window. |
-| `blocked_app` | The app is on the never-touch list. Only the user can change that. Or the request has a `caller` and the app is one for assistants or code. |
+| `blocked_app` | The app is on the never-touch list. Only the user can change that. Or the request has a `caller`, and the app is on the built-in list or one for assistants or code. Then nobody can change it. |
 | `bad_settings` | `settings.json` is damaged, so no app is touched. |
 | `too_long` | You are asked before every action, and these do not fit in one question. Send fewer. |
 | `line_break` | The text has a line break. |

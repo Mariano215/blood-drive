@@ -34,7 +34,8 @@ assistant, they go to the company behind it. This is different from Blood Drive'
 The assistant is one more client of the background app. All of [safety](safety.md) applies, and it can't skip it:
 
 - Risky actions, such as Send or Delete, ask you first. The question says which assistant asked. No tool can answer it.
-- The never-touch list applies: password managers, terminals, System Settings, banking apps and the rest.
+- The built-in never-touch list always applies: password managers, terminals, System Settings, Automator, Shortcuts, Script Editor, banking
+  apps and the rest. If you take an app off that list, Blood Drive can use it for you, but an assistant still can't. Your own `blocked_apps` count too.
 - An assistant never gets into the Claude app, ChatGPT, Codex, VS Code, VSCodium, Cursor, Windsurf, Zed, Xcode, Android Studio or
   JetBrains editors, whatever the settings say. There it could approve its own requests or run commands. Blood Drive itself may still use them for you.
 - `blood-drive stop` ends what runs. For 10 seconds after it, no call from the assistant goes through, and it is told to wait for you.

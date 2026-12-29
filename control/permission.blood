@@ -137,13 +137,13 @@ pub fn enter(folder: str, subject: Subject, ticket: Ticket, mut note: usage.Deed
         fail Fault { code: "declined", message: "Blood Drive never acts in the window that asks the user." }
     }
     if app.is_own() { fail Fault { code: "own_window", message: "Blood Drive never acts in its own windows." } }
-    if note.caller.is_some() && app.is_for_assistants() { fail approves_itself(program) }
+    if note.caller.is_some() && app.is_closed_to_assistants() { fail closed(program) }
     let rules = read_rules(folder)?
     if app.is_blocked(rules) { fail blocked(program) }
     let holder = installed(subject, app)
     note.app = .Some(plain_app_name(holder.program))
     if holder.is_blocked(rules) { fail blocked(holder.program) }
-    if note.caller.is_some() && holder.is_for_assistants() { fail approves_itself(holder.program) }
+    if note.caller.is_some() && holder.is_closed_to_assistants() { fail closed(holder.program) }
     if !is_allowed(folder, holder, note.caller) {
         let remembered = !holder.id.is_empty()
         let place = if holder.bundles.is_empty() { program.clone() } else { holder.bundles[0].clone() }
@@ -172,9 +172,10 @@ pub fn Entry.still(e: Entry) needs { Guard } fails { Fault } {
     if now != e.app.program { fail app_changed() }
 }
 
-fn Identity.is_for_assistants(a: Identity) -> bool { ASSISTANT_APPS.split(",").any({ id => a.is(id) }) }
+/// Also the whole never-touch list. The user can take an app off it only for Blood Drive itself.
+fn Identity.is_closed_to_assistants(a: Identity) -> bool { ASSISTANT_APPS.split(",").any({ id => a.is(id) }) || never_touch().any({ n => a.is(n.id) || a.is(n.path) }) }
 
-fn approves_itself(program: str) -> Fault { Fault { code: "blocked_app", message: "An assistant may not use ${app_name(program)}, because it could approve its own requests or run commands there. No setting changes that." } }
+fn closed(program: str) -> Fault { Fault { code: "blocked_app", message: "An assistant may never use ${app_name(program)}. That holds for apps with passwords, money, settings, commands or code, and for the apps of assistants. No setting changes that." } }
 
 /// Who gets the text, in words for the question. The name is what the assistant's program says it is.
 fn receiver(caller: str) -> str { if caller == "Claude" || caller.starts_with("Claude ") { "$caller, and so to Anthropic" } else { "$caller and the company behind it" } }
