@@ -6,6 +6,7 @@ their own, so the installed Blood Drive is not touched. The steps are in docs/pe
   build        makes both copies, signs them with SIGN_IDENTITY, and makes the update list with a throwaway key
   rehearse     does the update with the same signature and a silent voice app, in a temporary folder
   install      puts the older one in /Applications
+  renew        puts the older one of a new build in its place, and keeps its settings
   serve        is the web server with the update, on this Mac only
   open         opens the app, or restarts it after the permission was given
   sum          6 times 7 in Calculator, through the background app
@@ -16,7 +17,7 @@ import ctypes, functools, http.server, os, plistlib, shutil, signal, subprocess,
 here = os.path.dirname(os.path.abspath(__file__))
 SOURCE, WORK = here + "/build/download/Blood Drive.app", here + "/build/permission-test"
 NAME, ID = "Blood Drive Test.app", "io.github.mariano215.blood-drive.test"
-OLD, NEW, PORT = "0.9.0", "0.9.1", 48613
+OLD, NEW, PORT = "0.9.2", "0.9.3", int(os.environ.get("PORT", 48613))
 APP, HOME = "/Applications/" + NAME, os.path.expanduser("~")
 DIR = HOME + "/Library/Application Support/Blood Drive Test"
 VOICE = "Contents/Helpers/Blood Drive Voice.app"
@@ -51,7 +52,7 @@ def make(app, version, id, folder, key, silent=False):
             "NSAppTransportSecurity": {"NSExceptionDomains": {"localhost": {"NSExceptionAllowsInsecureHTTPLoads": True}}}}
     edit(app + "/Contents/Info.plist", CFBundleIdentifier=id, CFBundleName="Blood Drive Test", CFBundleDisplayName="Blood Drive Test",
          SUFeedURL=f"http://localhost:{PORT}/{id}/appcast.xml", SUPublicEDKey=key, **more)
-    edit(voice + "/Contents/Info.plist", CFBundleIdentifier=id + ".voice", CFBundleName="Blood Drive Test Voice", CFBundleDisplayName="Blood Drive Test Voice", **more)
+    edit(voice + "/Contents/Info.plist", CFBundleIdentifier=id + ".voice", CFBundleName="Blood Drive Test", CFBundleDisplayName="Blood Drive Test", **more)
     programs = {f"{app}/Contents/MacOS/Blood Drive": id, voice + "/Contents/MacOS/BloodVoice": id + ".voice", voice + "/Contents/MacOS/Fang": id + ".voice.fang",
                 f"{app}/Contents/Helpers/blood_drive": id + ".background", f"{app}/Contents/Helpers/blood-drive": id + ".command", f"{app}/Contents/Helpers/blood-drive-claude": id + ".claude"}
     for file in programs:
@@ -67,7 +68,8 @@ def make(app, version, id, folder, key, silent=False):
     seal(voice, "--entitlements", rights.name)
     for file, name in list(programs.items())[3:]:
         seal(file, "--identifier", name)
-    seal(app)
+    # As in package.sh.
+    seal(app, "--entitlements", rights.name)
     run("codesign", "--verify", "--strict", "--deep", app)
 
 
@@ -187,6 +189,15 @@ def forget(id):
 def install():
     if os.path.exists(APP) or os.path.exists(DIR):
         sys.exit("There is a test app already. Run clean first.")
+    put()
+
+
+def renew():
+    remove()
+    put()
+
+
+def put():
     run("ditto", f"{WORK}/old/{NAME}", APP)
     # The app then knows about the newer version, and does not ask GitHub today.
     run("defaults", "write", ID + ".voice", "newestVersion", NEW)
@@ -228,20 +239,24 @@ def sum():
     sys.exit(code)
 
 
-def clean():
+def remove():
     if os.path.exists(APP):
         assert plistlib.load(open(APP + "/Contents/Info.plist", "rb"))["CFBundleIdentifier"] == ID
         for pid in pids(APP):
             os.kill(pid, signal.SIGTERM)
         until(15, "end of the test app", lambda: not pids(APP))
         shutil.rmtree(APP)
+
+
+def clean():
+    remove()
     shutil.rmtree(DIR, ignore_errors=True)
     forget(ID)
     print("Removed. The entries in System Settings stay until a person removes them.")
 
 
 if __name__ == "__main__":
-    steps = {"build": build, "rehearse": rehearse, "install": install, "serve": lambda: web(WORK).serve_forever(), "open": open_app, "sum": sum, "state": state, "clean": clean}
+    steps = {"build": build, "rehearse": rehearse, "install": install, "renew": renew, "serve": lambda: web(WORK).serve_forever(), "open": open_app, "sum": sum, "state": state, "clean": clean}
     if len(sys.argv) != 2 or sys.argv[1] not in steps:
         sys.exit(__doc__)
     steps[sys.argv[1]]()

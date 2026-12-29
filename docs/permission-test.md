@@ -19,7 +19,7 @@ The installed Blood Drive keeps its permission and settings.
 | 2. `open`, then `sum`. Click Yes when Blood Drive asks about Calculator | Calculator shows 42: **one permission covers the inner app** | "not allowed": it does not. See the other design below |
 | 3. Look at the small window and at Settings | Nothing is cut off, and the small window has Update Now | Take a picture |
 | 4. Start Talking, allow the microphone, then Stop Talking | macOS asks once, for the test app | Note the text |
-| 5. Click **Update Now** once | The app ends, version 0.9.1 opens, and nothing else asks. `state` says 0.9.1 | If macOS asks about managing apps, note the text and which app it names. After 90 seconds the old version must be back |
+| 5. Click **Update Now** once | The app ends, version 0.9.3 opens, and nothing else asks. `state` says 0.9.3 | If macOS asks about managing apps, note the text and which app it names. After 90 seconds the old version must be back |
 | 6. `sum`, without a change in System Settings | 42: **the permission stays after an update** | It is off or refused: each update would need the person again |
 | 7. Start Talking again, then Stop Talking | No question about the microphone | It asks each time: the voice app is seen as a new one |
 
@@ -27,6 +27,15 @@ Then `clean`, and the person removes Blood Drive Test from the pages in System S
 
 This tests an Apple Development certificate. A Developer ID certificate has another requirement, but it works the same way:
 it names the team and the identifier, not the file. The first real release still needs this test once.
+
+## Results
+
+December 29, 2026, macOS 27.2, Apple Development certificate:
+
+- One permission covers the inner app: without it, macOS refused, and with it, Calculator showed 42.
+- After Update Now, 0.9.1 replaced 0.9.0, and the sum worked with no new permission.
+- macOS refused the microphone without a question. It counts the voice app as a part of the outer app, which had no right
+  for the microphone. `package.sh` now gives it that right, and stops if it is missing.
 
 ## What can disturb
 

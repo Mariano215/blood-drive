@@ -58,7 +58,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         menu.addItem(.separator())
         fangItem.target = self
         menu.addItem(fangItem)
-        for (title, action) in [("Settings…", #selector(openSettings)), ("Reports…", #selector(openReports)), ("Quit Blood Drive Voice", #selector(quit))] {
+        for (title, action) in [("Settings…", #selector(openSettings)), ("Reports…", #selector(openReports)), (OneApp.current == nil ? "Quit Blood Drive Voice" : "Quit Voice", #selector(quit))] {
             menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
         }
         item.menu = menu
@@ -414,16 +414,18 @@ struct FrontWindow {
     private let closing = NSTextField(labelWithString: "")
     private let news = NSTextField(labelWithString: "")
     private let update: NSStackView
-    static let goesOn = "You can close this window. Blood Drive Voice goes on."
+    /// In the downloaded app, the person knows only one name.
+    static let name = OneApp.current == nil ? "Blood Drive Voice" : "Blood Drive"
+    static let goesOn = "You can close this window. \(name) goes on."
     static let staysOn = "If you close this window, the microphone stays on."
 
     init(_ target: AnyObject?, startStop: Selector?, settings: Selector?, update getUpdate: Selector?) {
         button = NSButton(title: "Start Talking", target: target, action: startStop)
         button.keyEquivalent = "\r"
-        let title = NSTextField(labelWithString: "Blood Drive Voice is running")
+        let title = NSTextField(labelWithString: "\(Self.name) is running")
         title.font = .boldSystemFont(ofSize: 15)
         let text = NSTextField(wrappingLabelWithString: """
-            Its drop icon is in the menu bar, at the top right of the screen. If you don't see it there, open Blood Drive Voice again to get back to this window.
+            Its drop icon is in the menu bar, at the top right of the screen. If you don't see it there, open \(Self.name) again to get back to this window.
             """)
         text.preferredMaxLayoutWidth = 360
         note.textColor = .secondaryLabelColor
@@ -437,7 +439,7 @@ struct FrontWindow {
         all.spacing = 12
         all.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
-        window.title = "Blood Drive Voice"
+        window.title = Self.name
         window.isReleasedWhenClosed = false
         window.contentView = all
         // Wide enough for the longest note, so that the window keeps its size during a talk.

@@ -125,6 +125,10 @@ build() {
   ditto "$(dirname "$(xcrun --find swift)")/../lib/swift-6.2/macosx/libswiftCompatibilitySpan.dylib" "$voice/Contents/Frameworks/libswiftCompatibilitySpan.dylib"
   licenses > "$app/Contents/Resources/Licenses.txt"
   plutil -replace CFBundleIdentifier -string "$id.voice" "$voice/Contents/Info.plist"
+  # Questions of macOS and messages show this name and icon.
+  plutil -replace CFBundleName -string "Blood Drive" "$voice/Contents/Info.plist"
+  plutil -insert CFBundleIconFile -string AppIcon "$voice/Contents/Info.plist"
+  cp design/brand/AppIcon.icns "$voice/Contents/Resources/"
   # Sparkle reads these. Nothing is looked for or installed before a click, and each list and download needs a
   # signature. SUSignedFeedFailureExpirationInterval 0: without it, Sparkle takes a list with a wrong signature after 20 days.
   cat > "$app/Contents/Info.plist" <<P
@@ -140,6 +144,7 @@ build() {
 <key>CFBundleVersion</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>$(plutil -extract NSMicrophoneUsageDescription raw "$voice/Contents/Info.plist")</string>
 <key>SUFeedURL</key><string>$releases/latest/download/appcast.xml</string>
 <key>SUPublicEDKey</key><string>$update_key</string>
 <key>SURequireSignedFeed</key><true/>
@@ -173,8 +178,16 @@ P
   seal --identifier "$id.claude" "$app/Contents/Helpers/blood-drive-claude"
   seal --identifier "$id.command" "$app/Contents/Helpers/blood-drive"
   seal --identifier "$id.background" "$app/Contents/Helpers/blood_drive"
-  seal "$app"
+  # macOS counts the voice app as a part of this one. Without the same right here, it refuses the microphone and never asks.
+  plutil -create xml1 "$out/rights.plist"
+  plutil -insert 'com\.apple\.security\.device\.audio-input' -bool true "$out/rights.plist"
+  seal --entitlements "$out/rights.plist" "$app"
+  rm "$out/rights.plist"
   codesign --verify --strict --deep "$app"
+  for part in "$app" "$voice"; do
+    codesign -d --entitlements - --xml "$part" 2>/dev/null | grep -q com.apple.security.device.audio-input &&
+      plutil -extract NSMicrophoneUsageDescription raw "$part/Contents/Info.plist" > /dev/null || fail "macOS would refuse the microphone to $part without a question."
+  done
   "$voice/Contents/MacOS/BloodVoice" parts
   make_image
   du -sh "$app" "$image"
