@@ -1,0 +1,281 @@
+/// A check on "done" after a request to write text. A small model can fill in the Find and Replace
+/// fields and then say that the document has changed.
+namespace brain
+
+const NOT_THERE: str = "The document does not hold the new text. If text must be written, type it into the document's own field."
+const NOT_SEEN: str = "WINDOW does not show the document, so nobody can see if it holds the new text. Bring it to the front."
+
+/// The end of a task that said "done" twice with one of these problems.
+fn unconfirmed(problem: str) -> Option<str> {
+    if problem == NOT_THERE { return .Some("Blood Drive could not confirm the change: the document does not hold the new text.") }
+    if problem == NOT_SEEN { return .Some("Blood Drive could not confirm the change: the document can't be read now.") }
+    if problem == NOT_ENTERED { return .Some("No number was entered in Calculator, so there is no result.") }
+    .None
+}
+
+/// `typed` is the last text that went into a field other than Find or Search.
+fn write_problem(request: str, typed: Option<str>, items: Vec<control.Item>) -> Option<str> {
+    if !asks_to_write(request, typed.is_some()) { return .None }
+    // A text area is the document. Without one, a plain field can be what the user means.
+    let areas = items.filter({ i => i.role == "AXTextArea" })
+    let texts = (if areas.is_empty() { items.filter({ i => is_field(i.role) && !is_helper(i.target ?? i.name) }) } else { areas }).map({ i => (i.value ?? i.name).clone() })
+    if texts.is_empty() { return .Some(NOT_SEEN) }
+    let there = match typed {
+        .Some(t) => texts.any({ x => x.contains(t) }),
+        // Nothing was typed, but the text can be there already. Then the request ends with it.
+        .None => texts.any({ x => { let t = std.text.trim(x); !t.is_empty() && std.text.trim_matches(request, " \n.!\"'").ends_with(std.text.trim_matches(t, " \n.!\"'")) } }),
+    }
+    if there { .None } else { .Some(NOT_THERE) }
+}
+
+/// What is wrong with a step that goes through Find or Select All while the whole text must change and the document
+/// is in the window. Without this, a small model fills in Find and Replace, and the document stays.
+fn detour(r: control.Request, request: str, items: Vec<control.Item>) -> Option<str> {
+    if !writes_all(request, items) { return .None }
+    let name = r.name ?? ""
+    let into_find = r.op == "type" && !items.any({ i => i.role == "AXTextArea" && (i.target ?? i.name) == name }) && (is_helper(name) || items.any({ i => (i.search ?? false) && (i.target ?? i.name) == name }))
+    if !into_find && !(r.op == "choose" && is_detour_menu(r.path ?? [])) { return .None }
+    let areas = items.filter({ i => i.role == "AXTextArea" })
+    let place = if areas.len() == 1 { text_json(areas[0].target ?? areas[0].name) } else { "the document's own field" }
+    .Some("Find and Select All are not needed for the whole text. Use type to put the new text into $place. It replaces all that is there.")
+}
+
+/// True if REQUEST is about the whole text and the window has a text area for it.
+fn writes_all(request: str, items: Vec<control.Item>) -> bool { items.any({ i => i.role == "AXTextArea" }) && is_whole(request) }
+
+fn is_detour_menu(path: Vec<str>) -> bool { path.any({ n => { let w = plain_words(n); w.starts_with(" find ") || w.starts_with(" replace ") || w == " select all " } }) }
+
+/// English only. If this is not sure, Find and Replace stays.
+fn is_whole(request: str) -> bool {
+    let words = plain_words(request)
+    for w in ["every", "each", "wherever", "occurrence", "occurrences", "find"] { if words.contains(" $w ") { return false } }
+    // "Replace the text with: tea" is about all of it. "Replace cat with dog" is not.
+    for verb in ["replace", "swap", "change"] {
+        let parts = words.split(" $verb ")
+        if parts.len() > 1 { return names_all(until(parts[1], ["with", "for", "by", "to", "into", "in"])) }
+    }
+    // "Clear the note and write: tea" is about all of it. "Clear the note" has no new text.
+    for verb in ["erase", "clear", "empty", "delete"] {
+        let parts = words.split(" $verb ")
+        if parts.len() > 1 && !has_write_verb(" ${parts[0]} ") { return (has_write_verb(" ${parts[1]} ") || parts[1].contains(" enter ") || parts[1].contains(" insert ")) && names_all(until(parts[1], ["and", "then", "in"])) }
+    }
+    for w in ["instead of", "in place of"] {
+        let parts = words.split(" $w ")
+        if parts.len() > 1 { return parts[1].starts_with("what ") || names_all(until(parts[1], ["in"])) }
+    }
+    has_write_verb(words)
+}
+
+fn has_write_verb(words: str) -> bool {
+    for w in ["write", "overwrite", "rewrite", "put", "set", "type", "say", "contain"] { if words.contains(" $w ") { return true } }
+    false
+}
+
+/// The part before the first of these words.
+fn until(text: str, ends: Vec<str>) -> str {
+    let out = " $text"
+    for e in ends { out = "${out.split(" $e ")[0]} " }
+    out
+}
+
+/// True if these words mean the whole text, and not a part of it.
+fn names_all(words: str) -> bool {
+    for w in ["word", "words", "line", "sentence", "paragraph", "title", "heading", "name", "first", "last"] { if words.contains(" $w ") { return false } }
+    for w in ["text", "everything", "all", "content", "contents", "document", "note", "page", "file", "it"] { if words.contains(" $w ") { return true } }
+    false
+}
+
+/// English only. The second list counts only if something was typed, because "set" and "make" are
+/// also in requests that have nothing to do with text.
+fn asks_to_write(request: str, typed: bool) -> bool {
+    let words = plain_words(request)
+    for w in ["replace", "write", "overwrite", "rewrite", "swap"] { if words.contains(" $w ") { return true } }
+    if !typed { return false }
+    for w in ["type", "put", "set", "change", "insert", "enter", "make", "contain", "say", "fill", "edit", "add"] { if words.contains(" $w ") { return true } }
+    false
+}
+
+/// Fields that look for text or hold a part of a replacement. They are never the document.
+fn is_helper(name: str) -> bool { is_search(name) || is_put(name) }
+
+fn is_search(name: str) -> bool { std.text.eq_fold(name, "Find") || std.text.eq_fold(name, "Search") }
+
+/// The text of the only document in the window. None if there are more, or if the name can be a label.
+fn document(items: Vec<control.Item>) -> Option<str> {
+    let areas = items.filter({ i => i.role == "AXTextArea" })
+    if areas.len() != 1 || (areas[0].value.is_none() && areas[0].target.is_none()) { return .None }
+    .Some(std.text.trim(areas[0].value ?? areas[0].name))
+}
+
+/// The words around the new text that ask for nothing else. With any other word, such as "save" or
+/// the name of another app, there can be more to do.
+const PLAIN: Vec<str> = ["in", "the", "my", "a", "open", "current", "document", "text", "note", "file", "page", "content", "contents", "everything", "all", "whole", "entire", "of", "with", "to", "by", "for", "replace", "change", "swap", "write", "overwrite", "rewrite", "put", "set", "type", "clear", "erase", "empty", "delete", "make", "say", "says", "enter", "insert", "contain", "and", "then", "so", "that", "it", "is", "what", "s", "there", "now", "instead", "please", "could", "can", "you", "i", "want", "only", "just", "exactly", "this", "over", "into", "should", "use", "using", "from"]
+
+/// The text that REQUEST wants as the whole document, if nothing about it is a guess.
+fn exact_text(request: str, app: str) -> Option<str> {
+    if !is_whole(request) { return .None }
+    let text = std.text.trim(request.replace("“", "\"").replace("”", "\""))
+    let head = text.split(": ")[0]
+    if head.len() < text.len() {
+        let rest = std.text.trim(text[head.len() + 2..text.len()])
+        // Quotes can be a part of the text or not.
+        if rest.is_empty() || rest.starts_with("\"") || rest.starts_with("'") || !is_whole(head) || !is_plain(head, app) { return .None }
+        return .Some(move rest)
+    }
+    let parts = text.split("\"")
+    if parts.len() == 3 { return if !parts[1].is_empty() && is_plain("${parts[0]} ${parts[2]}", app) { .Some(parts[1].clone()) } else { .None } }
+    let single = text.split(" '")
+    if parts.len() != 1 || single.len() != 2 || !single[1].ends_with("'") { return .None }
+    let inner = single[1][0..single[1].len() - 1]
+    if inner.is_empty() || inner.contains("'") || !is_plain(single[0], app) { .None } else { .Some(inner.clone()) }
+}
+
+fn is_plain(text: str, app: str) -> bool {
+    let known = plain_words(app)
+    plain_words(text).split(" ").all({ w => w.is_empty() || PLAIN.any({ p => p == w }) || known.contains(" $w ") })
+}
+
+/// The old and the new word of a request such as "replace every cat with dog". None if not certain.
+fn swap_of(request: str) -> Option<(str, str)> {
+    if is_whole(request) { return .None }
+    let between = ["with", "to", "for", "by", "into"]
+    let parts = request.replace("“", "\"").replace("”", "\"").split("\"")
+    if parts.len() == 5 { return if between.any({ b => b == std.text.trim(parts[2]) }) { .Some((parts[1].clone(), parts[3].clone())) } else { .None } }
+    if parts.len() != 1 { return .None }
+    let words = std.text.trim(request).split(" ").map({ w => std.text.trim_matches(w, ".,!?") })
+    for i in 0..words.len() {
+        if !["replace", "change", "swap"].any({ v => std.text.eq_fold(words[i], v) }) { continue }
+        let at = i + 1
+        while at < words.len() && ["the", "word", "every", "each", "all"].any({ w => w == words[at] }) { at = at + 1 }
+        if at + 2 >= words.len() || !between.any({ b => b == words[at + 1] }) || ["it", "that", "this", "them"].any({ w => w == words[at] }) { return .None }
+        // One word only. What follows says where.
+        if at + 3 < words.len() && words[at + 3] != "in" && words[at + 3] != "everywhere" { return .None }
+        return .Some((words[at].clone(), words[at + 2].clone()))
+    }
+    .None
+}
+
+fn holds_old(request: str, items: Vec<control.Item>) -> bool {
+    let .Some(pair) = swap_of(request) else { return false }
+    let .Some(text) = document(items) else { return false }
+    text.contains(pair.0)
+}
+
+/// A fact for the model after a replacement, or "". `had` is true if the document held the old word.
+fn replaced(request: str, had: bool, items: Vec<control.Item>) -> str {
+    let .Some(pair) = swap_of(request) else { return "" }
+    let .Some(text) = document(items) else { return "" }
+    if !had || text.contains(pair.0) || !text.contains(pair.1) { return "" }
+    " The document does not hold ${text_json(pair.0)} any more, and it holds ${text_json(pair.1)}."
+}
+
+const REPLACED_ALREADY: str = "Replace All was done already for these words in this document, so it was not done again. If WINDOW shows that REQUEST is fulfilled, use done."
+const REPLACE_ONCE: str = "Replace All may be used only once in a step. Nothing was pressed."
+
+const REPLACE_FINDS_ITSELF: str = "The new word contains the old one, so Replace could find it again and change it twice. It was not pressed. If REQUEST means every place, use Replace All once. If WINDOW shows that REQUEST is fulfilled, use done."
+
+/// True if a step replaces one place and a later one could find the new word again, as with "north" and
+/// "northern". Find does not look at capitals. English only.
+fn finds_itself(r: control.Request, screen: Screen) -> bool {
+    let path = r.path ?? []
+    let names = (r.names ?? []).clone()
+    if !path.is_empty() { names.push(path[path.len() - 1].clone()) }
+    // "Replace…" opens a window and replaces nothing.
+    if !names.any({ n => plain_words(n).starts_with(" replace ") && !is_replace_all(n) && !n.ends_with("…") && !n.ends_with("...") }) { return false }
+    let .Some(words) = swap_in(screen).words else { return false }
+    let old = std.text.trim(plain_words(words.0))
+    !words.0.is_empty() && (words.1.contains(words.0) || (!old.is_empty() && plain_words(words.1).contains(old)))
+}
+
+/// One Replace All: where, and the old and the new word. Without words, it counts as any pair.
+struct Swap { pid: Option<i64>, window: str, words: Option<(str, str)> }
+
+/// How often a step replaces all. A button "All" counts only beside a Replace field. English only.
+fn replaces_all(r: control.Request, items: Vec<control.Item>) -> u64 {
+    let beside = items.any({ i => is_field(i.role) && is_put(i.target ?? i.name) })
+    let path = r.path ?? []
+    let chosen: u64 = if !path.is_empty() && is_replace_all(path[path.len() - 1]) { 1 } else { 0 }
+    chosen + (r.names ?? []).filter({ n => is_replace_all(n) || (beside && plain_words(n) == " all ") }).len()
+}
+
+fn is_replace_all(name: str) -> bool { plain_words(name).starts_with(" replace all ") }
+
+fn is_put(name: str) -> bool { std.text.eq_fold(name, "Replace") || std.text.eq_fold(name, "Replace with") }
+
+/// What a Replace All would do in this window.
+fn swap_in(screen: Screen) -> Swap {
+    let windows = screen.items.filter({ i => i.role == "AXWindow" }).map({ i => i.name.clone() })
+    // The title of a changed document can end with " — Edited".
+    let window = if windows.is_empty() { "" } else { windows[0].split(" — ")[0].clone() }
+    let named = screen.items.filter({ i => is_field(i.role) && is_search(i.target ?? i.name) })
+    let old = if named.is_empty() { screen.items.filter({ i => is_field(i.role) && (i.search ?? false) }) } else { named }
+    let new = screen.items.filter({ i => is_field(i.role) && is_put(i.target ?? i.name) })
+    let words: Option<(str, str)> = if old.len() == 1 && new.len() == 1 { .Some((content(old[0]), content(new[0]))) } else { .None }
+    Swap { pid: screen.pid, window: move window, words: move words }
+}
+
+/// What a field holds. Without a second name or a value, its name is only a label.
+fn content(i: control.Item) -> str { (i.value ?? (if i.target.is_some() { i.name } else { "" })).clone() }
+
+fn is_same(a: Swap, b: Swap) -> bool {
+    if a.pid != b.pid || a.window != b.window { return false }
+    let .Some(x) = a.words else { return true }
+    let .Some(y) = b.words else { return true }
+    x.0 == y.0 && x.1 == y.1
+}
+
+/// True if a Replace All in this step ran or can have run. A step can fail after it.
+fn may_have_replaced(r: control.Request, reply: control.Reply, items: Vec<control.Item>) -> bool {
+    let .Some(e) = reply.error else { return true }
+    if e.code == "no_answer" || e.code == "not_confirmed" { return true }
+    let names = (r.names ?? []).clone()
+    names.truncate(reply.pressed ?? 0)
+    replaces_all(control.Request { names: .Some(move names), path: .None, ..r.clone() }, items) > 0
+}
+
+/// For a model that opens an app again and again.
+fn open_already(app: str, screen: Screen) -> str {
+    let areas = screen.items.filter({ i => i.role == "AXTextArea" })
+    let titles = screen.menus.filter({ m => m.len() == 1 }).map({ m => quoted(m[0], 40) })
+    titles.truncate(12)
+    let place = if areas.len() == 1 { " The document is the text field ${quoted(areas[0].target ?? areas[0].name, 120)}." } else { "" }
+    let menus = if titles.is_empty() { "" } else { " It has the menus ${std.text.join(titles, ", ")}." }
+    "ok, but ${text_json(app)} was open already and nothing changed. Use another action.$place$menus"
+}
+
+/// Cut and Copy replace what the user has on the clipboard, and Cut and Paste can change a document.
+fn clipboard_problem(r: control.Request, request: str, app: str, items: Vec<control.Item>) -> Option<str> {
+    let fine = (r.path is .None || may_use(r.path ?? [], request, app)) && (r.names ?? []).all({ n => may_use([n.clone()], request, app) })
+    if fine { return .None }
+    let areas = items.filter({ i => i.role == "AXTextArea" })
+    let place = if areas.len() == 1 { "into ${text_json(areas[0].target ?? areas[0].name)}" } else { "into the document's own field" }
+    .Some("REQUEST does not ask for the clipboard, so this Cut, Copy or Paste is refused. If text must be written, use type to put it $place. It replaces all that is there.")
+}
+
+/// False for an item or button that cuts, copies or pastes while REQUEST does not ask for that. The
+/// first word counts, in every menu. English only.
+fn may_use(path: Vec<str>, request: str, app: str) -> bool {
+    if path.is_empty() { return true }
+    let name = plain_words(path[path.len() - 1])
+    let wish = wishes(request, app)
+    if name.starts_with(" cut ") { return asks_for(wish, ["cut", "clipboard"]) }
+    if name.starts_with(" copy ") { return asks_for(wish, ["copy", "paste", "clipboard"]) }
+    if name.starts_with(" paste ") { return asks_for(wish, ["copy", "cut", "paste", "clipboard"]) }
+    true
+}
+
+fn asks_for(wish: str, words: Vec<str>) -> bool {
+    words.any({ w => wish.contains(" $w ") && !wish.contains(" t $w ") && !wish.contains(" not $w ") && !wish.contains(" never $w ") })
+}
+
+/// The words of REQUEST without the text that must be written: what is in quotes, and what follows a
+/// colon, except after the name of the app.
+fn wishes(request: str, app: str) -> str {
+    let parts = request.replace("“", "\"").replace("”", "\"").split("\"")
+    let out = ""
+    for i in 0..parts.len() { if i % 2 == 0 { out.push(parts[i]); out.push(" ") } }
+    let head = out.split(":")[0]
+    let known = plain_words(app)
+    let only_app = plain_words(head).split(" ").all({ w => w.is_empty() || known.contains(" $w ") || ["in", "use", "with", "the", "app"].any({ o => o == w }) })
+    plain_words(if only_app { out } else { head })
+}

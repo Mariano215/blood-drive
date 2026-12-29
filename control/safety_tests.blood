@@ -1,0 +1,213 @@
+namespace control
+
+const MAIL: str = "/System/Applications/Mail.app/Contents/MacOS/Mail"
+
+/// Answers every question with `yes`, and notes the questions in the file /asked.
+/// `after` is the program that the process has once a question was asked.
+layer Answer(program: str, after: str, yes: bool): Guard needs { std.sys.Fs } {
+    fn program(_pid: i32) -> str { if asked() == "" { program.clone() } else { after.clone() } }
+    fn bundle_id(bundle: str) -> str { test_id(bundle) }
+    fn running_code(_pid: i32) -> str { "" }
+    fn file_code(_program: str) -> str { "" }
+    fn copies(_id: str) -> Vec<str> { [] }
+    fn ask(question: str, detail: str, _ticket: Ticket) -> bool {
+        std.sys.write_text("/asked", "${asked()}$question $detail\n") ?? ()
+        yes
+    }
+}
+
+/// An identifier made from the app's file name. The file /id replaces it.
+fn test_id(bundle: str) -> str needs { std.sys.Fs } {
+    let parts = bundle.split("/")
+    std.sys.Fs.read_text("/id") ?? "test.${parts[parts.len() - 1].replace(".app", "")}"
+}
+
+fn asked() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/asked") ?? "" }
+
+/// The code of the fault, or "ok", and the questions. Each call has its own files and answers. The
+/// ones that a test provides around it only give it the right to do so.
+fn result(program: str, after: str, yes: bool, acts: Vec<Act>, stopped: bool) -> (str, str) needs { Guard, std.sys.Fs } {
+    provide { std.sys.MemFs } {
+        provide { Answer(program, after, yes) } {
+            let limit = std.sync.Atomic.new(if stopped { 5u64 } else { 0 })
+            allow_all([program.clone(), after.clone()])
+            let ticket = Ticket { number: 1, limit: limit }
+            let note = usage.Deed.new("press", .None)
+            let code = try { check(enter("/", Subject.Process { pid: 7 }, ticket, mut note)?, acts, ticket, mut note)?; "ok" } catch { Fault { code, .. } => code.clone() }
+            (code, asked())
+        }
+    }
+}
+
+/// The user said Yes to these programs before, so only the actions can ask.
+fn allow_all(programs: Vec<str>) needs { std.sys.Fs, Guard } {
+    let all = programs.map { p => AllowedApp { program: p.clone(), bundle_id: identify(p).id } }
+    std.sys.write_text("/allowed-apps.json", std.json.encode<Vec<AllowedApp>>(all)) ?? ()
+}
+
+fn press(name: str) -> Act { Act.Press { name: name.clone(), position: .None } }
+
+fn asks(name: str) -> bool needs { Guard, std.sys.Fs } { result(MAIL, MAIL, true, [press(name)], false).1 != "" }
+
+test "names that send, pay, delete or publish ask" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        for name in ["Send", "SEND", "send", "Send Message", "Send…", "Submit", "Buy Now", "Place Order", "Pay $$5.00", "Check Out",
+                     "Checkout", "Delete", "Delete…", "Move to Trash", "Empty Trash", "Move to Bin", "Erase All", "Clear History", "Don't Save",
+                     "Don’t Save", "Post", "Post now!", "Publish", "Go Live", "deleteButton", "send_button", "'Send'", "Send\u{A0}Now"] {
+            assert asks(name)
+        }
+    }
+}
+
+test "names that only contain such a word do not ask" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        for name in ["Sender", "Postpone", "Posture", "Buyer", "Payload", "Trashed", "Deleted Items", "Sort Order", "Cabinet", "Cleared",
+                     "Compost", "5", "Equals", "OK", "", "Présend", "sénd"] {
+            assert !asks(name)
+        }
+    }
+}
+
+test "Calculator's own keys do not ask, but the exemption covers nothing else" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        for name in ["Clear", "All Clear", "Delete"] {
+            assert result(CALCULATOR, CALCULATOR, false, [press(name)], false) == ("ok", "")
+            assert asks(name)
+            // An app that calls itself Calculator is another app.
+            assert result("/Applications/Calculator.app/Contents/MacOS/Calculator", "", false, [press(name)], false).0 == "declined"
+        }
+        assert result(CALCULATOR, CALCULATOR, false, [press("Send")], false).0 == "declined"
+        assert result(CALCULATOR, CALCULATOR, false, [press("clear")], false).0 == "declined"
+    }
+}
+
+test "the question names the app and the exact button" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        let r = result(MAIL, MAIL, true, [press("5"), press("Send Now")], false)
+        assert r.0 == "ok"
+        assert r.1 == "Allow Blood Drive to send something in “Mail”? It wants to press the button “Send Now”.\n"
+        let many = result("/Applications/tool.app/tool", "/Applications/tool.app/tool", true, [press("Delete"), press("Delete"), press("Post")], false)
+        assert many.1 == "Allow Blood Drive to delete something in “tool”? It wants to press the button “Delete”, 2 times.\nAllow Blood Drive to publish something in “tool”? It wants to press the button “Post”.\n"
+    }
+}
+
+test "the other kinds of action ask with their own words" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        let last = result(MAIL, MAIL, true, [Act.Press { name: "Delete", position: .Some(2) }], false).1
+        assert last.contains("“Delete”, number 2 with that name")
+        let menu = result(MAIL, MAIL, true, [Act.Choose { path: ["Edit", "Delete"] }], false).1
+        assert menu.contains("choose the menu item “Edit” > “Delete”")
+        let box = result(MAIL, MAIL, true, [Act.Set { name: "Delete old mail", on: false }], false).1
+        assert box.contains("turn “Delete old mail” off")
+        // Words in a text are harmless. A line break can send it.
+        assert result(MAIL, MAIL, false, [Act.Type { field: "Body", text: "please delete and send" }], false) == ("ok", "")
+        assert result(MAIL, MAIL, true, [Act.Type { field: "Body", text: "rm\nx" }], false).1.contains("“rm⏎x”")
+    }
+}
+
+/// The question before Return in this field.
+fn back_in(field: str, search: bool) -> str needs { Guard, std.sys.Fs } { result(MAIL, MAIL, true, [Act.Submit { field: field.clone(), search: search }], false).1 }
+
+test "Return asks everywhere but in a real search field" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        assert back_in("Library", true) == ""
+        assert back_in("Search", false) == "Allow Blood Drive to send something in “Mail”? It wants to press Return in the field “Search”.\n"
+        assert back_in("", true) == "" && back_in("", false).contains("press Return in the search field without a name")
+        // A name can add a question, but never take one away.
+        assert back_in("Delete old mail", true).contains("delete something")
+        assert result(MAIL, MAIL, false, [Act.Submit { field: "Message", search: false }], false).0 == "declined"
+    }
+}
+
+test "text in a question is short and shows hidden characters" {
+    assert quoted("a\nb\tc\u{202E}d") == "“a⏎b�c�d”"
+    assert quoted("x” in “y") == "“x' in 'y”"
+    let long = ""
+    for _i in 0..500u64 { long.push("é") }
+    assert std.text.char_count(quoted(long)) == MAX_SHOWN + 3
+}
+
+test "No, a stop, another process and the question's own window all refuse" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        assert result(MAIL, MAIL, false, [press("Send")], false).0 == "declined"
+        let stopped = result(MAIL, MAIL, true, [press("Send")], true)
+        assert stopped == ("stopped", "")
+        assert result(MAIL, "/other.app/x", true, [press("Send")], false).0 == "declined"
+        let own = "/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter"
+        assert result(own, own, true, [press("Yes")], false) == ("declined", "")
+    }
+}
+
+/// The fault's code, or "ok", for opening the app with this program file.
+fn open_result(program: str) -> str needs { Guard, std.sys.Fs } {
+    let limit = std.sync.Atomic.new(0u64)
+    allow_all([program.clone()])
+    let note = usage.Deed.new("open", .None)
+    try { check(enter("/", Subject.Program { path: program.clone() }, Ticket.free(limit), mut note)?, [Act.Open { app: "Any" }], Ticket.free(limit), mut note)?; "ok" } catch { Fault { code, .. } => code.clone() }
+}
+
+test "an app without a known program is refused, whatever the answer would be" {
+    provide { std.sys.MemFs, Answer("", "", true) } {
+        // Before the question, for a harmless name and for a risky one. Nobody is asked.
+        assert result("", "", true, [press("5")], false) == ("no_app", "")
+        assert result("", "", true, [press("Send")], false) == ("no_app", "")
+        assert result("", MAIL, true, [press("Send")], false) == ("no_app", "")
+        // The process ended while the question was open.
+        assert result(MAIL, "", true, [press("Send")], false).0 == "declined"
+        assert open_result("") == "no_app"
+    }
+}
+
+test "opening an app does not ask, and needs no process" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        assert open_result(MAIL) == "ok"
+        assert open_result("/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter") == "declined"
+        assert asked() == ""
+    }
+}
+
+fn finder(name: str) -> str needs { Guard, std.sys.Fs } { result(FINDER_PROGRAM, FINDER_PROGRAM, false, [press(name)], false).0 }
+
+fn finder_menu(path: Vec<str>) -> str needs { Guard, std.sys.Fs } { result(FINDER_PROGRAM, FINDER_PROGRAM, false, [Act.Choose { path: path.clone() }], false).0 }
+
+// The titles in the next two tests are from Finder's own files on macOS 27.2.
+test "Finder asks before it deletes, moves, renames or overwrites" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        for name in ["Empty Trash", "Empty Trash…", "Delete Immediately…", "Move to Trash", "Move To Trash", "Delete", "Delete All", "Erase Disk…",
+                     "Remove Download", "Move", "Move To", "Move Item Here", "Move 3 Items Here", "Rename", "Rename…", "Rename 2 Items…", "Rename “a.txt”",
+                     "Replace", "Merge", "Keep Both", "Put Back", "Undo Move of “a.txt”", "Redo Rename", "New Folder with Selection (2 Items)"] {
+            assert finder(name) == "declined"
+            assert finder_menu(["File", name.clone()]) == "declined"
+        }
+        let typing = result(FINDER_PROGRAM, FINDER_PROGRAM, false, [Act.Type { field: "a.txt", text: "b.txt" }], false)
+        assert typing.0 == "declined" && typing.1.contains("move or change files")
+        // A context menu or a submenu can have any item above it.
+        assert finder_menu(["Edit", "Window", "Move"]) == "declined"
+        assert finder_menu(["Window", "Move to Trash"]) == "declined"
+    }
+}
+
+test "Finder does not ask for harmless items, and other apps not for Finder's words" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        for name in ["New Finder Window", "New Folder", "Open", "Get Info", "Copy", "Paste Item", "Duplicate", "Compress", "Make Alias", "as List", "Sort By", "Clean Up", "Eject", "Removed", "Movies"] {
+            assert finder(name) == "ok"
+            assert finder_menu(["File", name.clone()]) == "ok"
+        }
+        assert finder_menu(["Window", "Move & Resize", "Left"]) == "ok"
+        assert finder_menu(["Window", "Merge All Windows"]) == "ok"
+        assert result(FINDER_PROGRAM, FINDER_PROGRAM, false, [Act.Type { field: "Search", text: "tea" }], false).0 == "ok"
+        for name in ["Move", "Rename…", "Replace", "Merge", "Undo", "Redo", "Put Back"] { assert !asks(name) }
+        // An app that calls itself Finder is another app.
+        assert result("/Applications/Finder.app/Contents/MacOS/Finder", "", false, [press("Move")], false).0 == "ok"
+        assert asks("Empty Trash") && asks("Delete Immediately…")
+    }
+}
+
+test "Finder is found at its own path only" {
+    provide { std.sys.MemFs } {
+        assert find_bundle("finder", [])? == "/System/Library/CoreServices/Finder.app"
+        for name in ["Dock", "SystemUIServer", "Finder.app"] {
+            assert (try { find_bundle(name, [])? } catch { Fault { code, .. } => code.clone() }) == "not_found"
+        }
+    }
+}

@@ -1,0 +1,60 @@
+/// Finds an installed app by its plain name. It reads folders and starts nothing.
+namespace control
+
+/// One installed app. `program` is the file that macOS runs, and is its identity.
+@derive(Eq)
+pub struct App { pub bundle: str, pub program: str }
+
+/// Safari is a link in /Applications to this sealed system volume. No other link may leave the folders.
+const SEALED: str = "/System/Volumes/Preboot/Cryptexes/App/System/Applications/"
+
+/// Finder is an app that people ask for, but macOS keeps it with its own parts. Nothing else there counts.
+const FINDER: str = "/System/Library/CoreServices/Finder.app"
+
+/// The folders with installed apps. Downloads and disk images are not among them.
+pub fn app_folders(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities"]
+    if !home.is_empty() {
+        let real = try { std.sys.Fs.resolve(home)? } catch { std.sys.IoError { .. } => return folders }
+        folders.push(std.path.join(real, "Applications"))
+    }
+    folders
+}
+
+/// Why `name` can't be the plain name of an app. A name never becomes a path or an argument: it is
+/// only compared with the names in the folders.
+pub fn app_name_problem(name: str) -> Option<str> {
+    if name.is_empty() || name.len() > 255 { return .Some("The app's name must have 1 to 255 bytes.") }
+    if name.contains("/") || name.contains(":") || has_control(name) {
+        return .Some("Give the plain name of an app, not a path or an address.")
+    }
+    .None
+}
+
+/// The real folder of the only app with this name, in any letter case.
+pub fn find_bundle(name: str, folders: Vec<str>) -> str needs { std.sys.Fs } fails { Fault } {
+    if std.text.eq_fold(name, "Finder") { return FINDER }
+    // A folder that is itself a link could lead to a disk image, so it does not count.
+    let real_folders = folders.filter({ f => (std.sys.Fs.resolve(f) ?? "") == f })
+    let found: Vec<str> = []
+    for folder in real_folders {
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if !std.text.eq_fold(entry.name, "$name.app") { continue }
+            let real = std.sys.Fs.resolve(std.path.join(folder, entry.name)) ?? ""
+            if !real.ends_with(".app") || !is_folder(real) { continue }
+            let inside = real.starts_with(SEALED) || real_folders.any({ f => real.starts_with("$f/") })
+            // Two links to one app are one app.
+            if inside && !found.contains(real) { found.push(real) }
+        }
+    }
+    if found.len() == 0 { fail Fault { code: "not_found", message: "No installed app has that name. Give the full name of its file, such as Google Chrome." } }
+    if found.len() > 1 {
+        fail Fault { code: "ambiguous", message: "More than one app has that name: ${std.text.join(found, ", ")}." }
+    }
+    found[0].clone()
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+}

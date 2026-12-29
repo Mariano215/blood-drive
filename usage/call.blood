@@ -1,0 +1,90 @@
+/// What a client reports about a model call, and what goes into the file.
+/// Every text is a short identifier without spaces, so nothing that was said can end up here.
+namespace usage
+
+/// Tokens and seconds. No unit is part of another: input_text leaves out cached_text, and
+/// output_text includes the thinking tokens.
+const KINDS: str = "input_text,input_audio,input_image,cached_text,cached_audio,cached_image,output_text,output_audio,audio_seconds,audio_video_seconds,standby_seconds,searches,other"
+const MAX_COUNT: u64 = 1000000000
+const MAX_TEXT: u64 = 256
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Call {
+    /// "local" is a model on this Mac.
+    pub provider: str
+    pub model: str
+    /// Such as "voice" or "planning".
+    pub purpose: Option<str>
+    pub task: Option<str>
+    pub session: Option<str>
+    /// "change": the units come on top of earlier reports. "total": they are the session so far.
+    pub counting: Option<str>
+    pub units: Option<Vec<Units>>
+    pub response_ms: Option<u64>
+    /// "ok", "failed" or "stopped".
+    pub result: Option<str>
+    /// True if the provider gave no counts, so the units are the most that the call can have used.
+    pub estimated: Option<bool>
+}
+
+/// One line of the file. `units` and the cost hold only what this report added.
+@derive(std.Json)
+pub struct Record {
+    pub at: str
+    @std.Json(omit_empty) pub task: Option<str>
+    @std.Json(omit_empty) pub session: Option<str>
+    pub provider: str
+    pub model: str
+    pub purpose: str
+    pub counting: str
+    pub units: Vec<Units>
+    /// Absent if the price is unknown.
+    @std.Json(omit_empty) pub cost_nanodollars: Option<u64>
+    /// The version of the price list.
+    @std.Json(omit_empty) pub prices: Option<str>
+    @std.Json(omit_empty) pub response_ms: Option<u64>
+    pub result: str
+    @std.Json(omit_empty) pub estimated: Option<bool>
+}
+
+/// A local model has no usage fee. Ollama also offers models that run in its cloud, and their
+/// names end in "cloud". Those are not local.
+pub fn is_local(provider: str, model: str) -> bool { provider == "local" && !std.text.lower(model).ends_with("cloud") }
+
+fn is_name(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_TEXT { return false }
+    for b in std.bytes.of_str(text) {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && !std.bytes.of_str("._:/@+=-").contains(b) { return false }
+    }
+    true
+}
+
+fn is_name_or_none(text: Option<str>) -> bool { match text { .Some(t) => is_name(t), .None => true } }
+
+/// What is wrong with a call that a client wants to record, or `None`.
+pub fn problem_to_record(c: Call) -> Option<str> {
+    if problem_to_allow(c) is .Some(p) { return .Some(p) }
+    if !is_name_or_none(c.purpose) || !is_name_or_none(c.session) { return .Some("purpose and session must be short names without spaces.") }
+    let counting = c.counting ?? "change"
+    if counting != "change" && counting != "total" { return .Some("counting must be change or total.") }
+    if counting == "total" && c.session.is_none() { return .Some("A total needs a session.") }
+    let result = c.result ?? "ok"
+    if result != "ok" && result != "failed" && result != "stopped" { return .Some("result must be ok, failed or stopped.") }
+    if (c.response_ms ?? 0) > MAX_COUNT { return .Some("response_ms is too large.") }
+    let kinds = KINDS.split(",")
+    let seen: Vec<str> = []
+    for u in c.units ?? [] {
+        if !kinds.contains(u.kind) { return .Some("A unit has an unknown kind.") }
+        if seen.contains(u.kind) { return .Some("A kind of unit is there twice.") }
+        if u.count > MAX_COUNT { return .Some("A count is too large.") }
+        seen.push(u.kind.clone())
+    }
+    .None
+}
+
+/// The same for a call that a client wants to make.
+pub fn problem_to_allow(c: Call) -> Option<str> {
+    if is_name(c.provider) && is_name(c.model) && is_name_or_none(c.task) { return .None }
+    .Some("provider, model and task must be short names without spaces.")
+}

@@ -1,0 +1,24 @@
+namespace mac_desktop
+
+test "the program file of a process" {
+    provide { AskSys } {
+        assert program(1) == "/sbin/launchd"
+        assert program(2147483647) == ""
+    }
+}
+
+test "the question's texts survive the trip into a dictionary" {
+    provide { Sys, AskSys, std.sys.SystemFs } {
+        let made = AskSys.data_new(.None, std.bytes.of_str(content("Delete “a<b>&c”?", "It wants to…")))
+        let data = created(made)
+        defer AskSys.free(data)
+        let dict = created(AskSys.plist_new(.None, data, 0, .None, .None))
+        defer AskSys.free(dict)
+        for pair in [("AlertHeader", "Delete “a<b>&c”?"), ("AlertMessage", "It wants to…"), ("DefaultButtonTitle", "No"), ("AlternateButtonTitle", "Yes")] {
+            let key = new_string(pair.0)
+            defer Cf.release(key)
+            let value = created(Cf.dict_get(dict, key))
+            assert text_of(value) == pair.1
+        }
+    }
+}

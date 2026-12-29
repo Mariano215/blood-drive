@@ -1,0 +1,79 @@
+/// Which code a process or a file has, through Apple's Security framework. It changes nothing.
+namespace mac_desktop
+
+/// kSecCSBasicValidateOnly. It checks the signature, but reads neither the whole program nor its other
+/// files. `running_code` needs no more, because macOS checks the pages of a running program itself.
+const BASIC: u32 = 6
+
+pub shareable extern service Code {
+    fn guest(host: Option<std.ffi.Ptr<u8>>, who: std.ffi.Ptr<u8>, flags: u32, mut code: Option<std.ffi.Ptr<u8>>) -> i32 = "SecCodeCopyGuestWithAttributes"
+    fn guest_valid(code: std.ffi.Ptr<u8>, flags: u32, requirement: Option<std.ffi.Ptr<u8>>) -> i32 = "SecCodeCheckValidity"
+    fn file_new(url: std.ffi.Ptr<u8>, flags: u32, mut code: Option<std.ffi.Ptr<u8>>) -> i32 = "SecStaticCodeCreateWithPath"
+    fn file_valid(code: std.ffi.Ptr<u8>, flags: u32, requirement: Option<std.ffi.Ptr<u8>>) -> i32 = "SecStaticCodeCheckValidity"
+    fn info(code: std.ffi.Ptr<u8>, flags: u32, mut info: Option<std.ffi.Ptr<u8>>) -> i32 = "SecCodeCopySigningInformation"
+    fn data_type() -> u64 = "CFDataGetTypeID"
+    fn data_len(d: std.ffi.Ptr<u8>) -> i64 = "CFDataGetLength"
+    fn data_bytes(d: std.ffi.Ptr<u8>, move range: Range, @ptr mut buf: [u8]) = "CFDataGetBytes"
+}
+
+/// The code hash of a running process, or "" if its signature is not valid or can't be read.
+pub fn running_code(pid: i32) -> str needs { Cf, AskSys, Code } {
+    // kSecGuestAttributePid is "pid".
+    let text = "<plist version=\"1.0\"><dict><key>pid</key><integer>$pid</integer></dict></plist>"
+    let .Some(data) = AskSys.data_new(.None, std.bytes.of_str(text)) else { return "" }
+    defer Cf.release(data)
+    let .Some(who) = AskSys.plist_new(.None, data, 0, .None, .None) else { return "" }
+    defer Cf.release(who)
+    let out: Option<std.ffi.Ptr<u8>> = .None
+    if Code.guest(.None, who, 0, mut out) != 0 { return "" }
+    let .Some(code) = out else { return "" }
+    defer Cf.release(code)
+    if Code.guest_valid(code, 0, .None) != 0 { return "" }
+    hash_of(code)
+}
+
+/// The code hash of a program file, or "" if its signature is not valid or can't be read.
+pub fn file_code(program: str) -> str needs { Cf, Launch, Code } {
+    let .Some(url) = Launch.url_new(.None, std.bytes.of_str(program), 0) else { return "" }
+    defer Cf.release(url)
+    let out: Option<std.ffi.Ptr<u8>> = .None
+    if Code.file_new(url, 0, mut out) != 0 { return "" }
+    let .Some(code) = out else { return "" }
+    defer Cf.release(code)
+    if Code.file_valid(code, BASIC, .None) != 0 { return "" }
+    hash_of(code)
+}
+
+/// The caller has checked that the signature is valid.
+priv fn hash_of(code: std.ffi.Ptr<u8>) -> str needs { Cf, Code } {
+    let out: Option<std.ffi.Ptr<u8>> = .None
+    if Code.info(code, 0, mut out) != 0 { return "" }
+    let .Some(info) = out else { return "" }
+    defer Cf.release(info)
+    // kSecCodeInfoUnique is "unique".
+    let key = new_string("unique")
+    defer Cf.release(key)
+    let .Some(hash) = Cf.dict_get(info, key) else { return "" }
+    if Cf.type_of(hash) != Code.data_type() { return "" }
+    let len = Code.data_len(hash)
+    let buf: Vec<u8> = Vec.filled<u8>(len.to_u64(), 0)
+    Code.data_bytes(hash, Range { location: 0, length: len }, mut buf)
+    std.text.join(buf.map({ b => "$b" }), ".")
+}
+
+/// The program files of the installed apps with this identifier, as macOS knows them.
+pub fn copies(id: str) -> Vec<str> needs { Cf, Launch, std.sys.Fs } {
+    let out: Vec<str> = []
+    let name = new_string(id)
+    defer Cf.release(name)
+    let .Some(urls) = Launch.apps_with(name, .None) else { return out }
+    defer Cf.release(urls)
+    for i in 0..Cf.array_count(urls) {
+        let .Some(url) = Cf.array_at(urls, i) else { continue }
+        let bundle = path_of(url)
+        // As for an app that is opened: the real file, and inside the app.
+        let file = std.sys.Fs.resolve(program_of(bundle) ?? "") ?? ""
+        if !bundle.is_empty() && file.starts_with("$bundle/") { out.push(file) }
+    }
+    out
+}

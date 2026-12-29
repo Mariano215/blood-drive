@@ -1,0 +1,7 @@
+/// The fast command line client. It uses no C, so it starts in a few milliseconds.
+Package {
+    name: "client"
+    version: "0.1.0"
+    entry: "client.main"
+    deps: [Dep { name: "control" }, Dep { name: "usage" }, Dep { name: "brain" }]
+}

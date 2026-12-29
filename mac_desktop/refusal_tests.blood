@@ -1,0 +1,177 @@
+/// What happens when macOS lets this program use some apps and not others. A refusal must never look like
+/// something that is missing, and nothing may change after it.
+namespace mac_desktop
+
+/// Makes values as macOS does.
+shareable extern service MakeValue { fn value(kind: u32, mut code: i32) -> Option<std.ffi.Ptr<u8>> = "AXValueCreate" }
+
+const REFUSED: str = "<key>Closed</key><integer>-25211</integer>"
+const ONE_APP: str = "<key>Untrusted</key><integer>1</integer><key>Chosen</key><integer>1</integer>"
+const NO_APP: str = "<key>Untrusted</key><integer>1</integer>"
+
+/// The usual app, with more in the app itself.
+fn app_with(more: str, front: str) -> str { fake_app(front).replace("<key>AXFocusedWindow</key>", "$more<key>AXFocusedWindow</key>") }
+
+/// Every kind of request that reads or changes something in an app, each with its outcome.
+fn every_kind() -> Vec<str> needs { Sys, AskSys, Launch, Code, std.tasks.Tasks } {
+    [
+        outcome(try { controls(PID)?.len() > 0 }),
+        outcome(try { menus_while(PID) { => true }?.len() > 0 }),
+        press_it(one("One")),
+        type_in("City:", "x"),
+        set_to("Wrap", true),
+        pick_item(["File", "New"]),
+        outcome(try { let p = pin_submit(PID, one("City:"), .None) { => true }?; unpin(p); true }),
+        wait(Sight.Control { name: "One" }, 5000),
+        wait(Sight.Window { title: "Other" }, 5000),
+        wait_ready(5000, true),
+    ]
+}
+
+fn outcomes(app: str) -> (str, u64) needs { Cf, Plist, AskSys, Launch, Code, std.tasks.Tasks } {
+    let root = load(app)
+    defer Cf.release(root)
+    let before = all_holders(root)
+    let all = provide { FakeAx(root) } { every_kind() }
+    let changes = count(root, "Done")
+    // Nothing keeps an element after a refusal.
+    assert changes > 0 || all_holders(root) == before
+    let first = all[0].clone()
+    (if all.all({ o => o == first }) { first } else { std.text.join(all, " ") }, changes)
+}
+
+fn can_return(front: str) -> str { front.replace("<string>Rome</string>", "<string>Rome</string>$RETURN") }
+
+test "with only chosen apps, an allowed app works and another one says so" {
+    provide { Cf, Plist, AskSys, Launch, Code, std.tasks.PoolTasks } {
+        assert outcomes(app_with(ONE_APP, can_return(window()))) == ("ok", 3)
+        assert outcomes(app_with("$ONE_APP$REFUSED", can_return(window()))) == ("not_trusted", 0)
+        // The general permission can also be on while one app is refused.
+        assert outcomes(app_with("", can_return(window()))) == ("ok", 3)
+        assert outcomes(app_with(REFUSED, can_return(window()))) == ("not_trusted", 0)
+    }
+}
+
+test "without any permission on an older macOS, no app is tried" {
+    provide { Cf, Plist, AskSys, Launch, Code, std.tasks.PoolTasks } {
+        // This app would answer, so only the general check can say no.
+        assert outcomes(app_with(NO_APP, can_return(window()))) == ("not_trusted", 0)
+        assert outcomes(app_with("$NO_APP$REFUSED", can_return(window()))) == ("not_trusted", 0)
+    }
+}
+
+test "an app is opened only if macOS can allow it" {
+    provide { Cf, Plist, AskSys, Launch, Code, std.tasks.PoolTasks } {
+        for pair in [(NO_APP, "not_trusted"), (ONE_APP, "refused")] {
+            let root = load(app_with(pair.0, window()))
+            defer Cf.release(root)
+            provide { FakeAx(root) } {
+                // There is no such app, so macOS can't start one here.
+                assert outcome(try { let _ = open_app("/System/Applications/No Such App.app", "/no/such", 50) { => true }?; true }).starts_with(pair.1)
+            }
+        }
+    }
+}
+
+/// The button "One" in a window with one more control, of which macOS refuses a part.
+fn beside(control: str) -> (str, str, u64) needs { Cf, Plist } {
+    let root = load(fake_app(node("AXWindow", "Main", kids([node("AXButton", "One", ""), control.clone()]))))
+    defer Cf.release(root)
+    let before = all_holders(root)
+    provide { FakeAx(root) } {
+        let r = (press_it(one("One")), outcome(try { controls(PID)?.len() > 0 }), count(root, "Done"))
+        assert r.2 > 0 || all_holders(root) == before
+        r
+    }
+}
+
+fn part(name: str) -> str { "$REFUSED<key>ClosedName</key><string>$name</string>" }
+
+test "one refused part of a window stops the action" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let refused = ("not_trusted", "not_trusted", 0u64)
+        assert beside(node("AXButton", "Two", "")) == ("ok", "ok", 1)
+        assert beside(node("AXButton", "Two", REFUSED)) == refused
+        // The parts that are read one by one.
+        for name in ["AXValue", "AXIdentifier"] { assert beside(node("AXButton", "", part(name))) == refused }
+        assert beside(node("AXButton", "", part("AXHelp"))) == ("ok", "ok", 1)
+        for name in ["AXTitleUIElement", "AXPlaceholderValue", "AXIdentifier"] {
+            let root = load(fake_app(node("AXWindow", "Main", kids([node("AXTextField", "Name", part(name))]))))
+            defer Cf.release(root)
+            provide { FakeAx(root) } {
+                assert type_in("Name", "x") == "not_trusted" && outcome(try { controls(PID)?.len() > 0 }) == "not_trusted"
+                assert count(root, "AXValue") == 0
+            }
+        }
+        // The parts that are read in one call.
+        for name in ["AXDescription", "AXSubrole", "AXEnabled", "AXChildren"] {
+            assert beside(node("AXButton", "Two", with(name, "<dict><key>AXError</key><integer>-25211</integer></dict>"))) == refused
+            assert beside(node("AXButton", "Two", with(name, "<dict><key>AXError</key><integer>-25212</integer></dict>"))) == ("ok", "ok", 1)
+        }
+        for name in ["AXRole", "AXTitle"] {
+            let bad = node("AXButton", "Two", "").replace("<key>$name</key><string>${if name == "AXRole" { "AXButton" } else { "Two" }}</string>", with(name, "<dict><key>AXError</key><integer>-25211</integer></dict>"))
+            assert beside(bad) == refused
+        }
+    }
+}
+
+test "a state, an action or a menu that macOS refuses stops the action" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let front = node("AXWindow", "Main", kids([node("AXCheckBox", "Wrap", part("AXValue")), node("AXTextField", "City", part("Actions"))]))
+        let root = load(fake_app(front).replace("<string>Late</string>", "<string>Late</string>$REFUSED"))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert set_to("Wrap", true) == "not_trusted"
+            assert outcome(try { unpin(pin_submit(PID, one("City"), .None) { => true }?); true }) == "not_trusted"
+            // Another item in the same menu.
+            assert pick_item(["File", "New"]) == "not_trusted"
+            assert outcome(try { menus_while(PID) { => true }?.len() > 0 }) == "not_trusted"
+            assert count(root, "Done") == 0
+        }
+    }
+}
+
+test "a change is sent once, whatever macOS answers" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        for pair in [("-25211", "not_trusted"), ("-25204", "no_answer")] {
+            let refuse = with("Refuse", "<integer>${pair.0}</integer>")
+            let root = load(fake_app(node("AXWindow", "Main", kids([node("AXButton", "One", refuse), node("AXTextField", "City", refuse), node("AXCheckBox", "Wrap", "${with("AXValue", "<integer>0</integer>")}$refuse")]))))
+            defer Cf.release(root)
+            provide { FakeAx(root) } {
+                assert press_it(one("One")) == pair.1 && type_in("City", "x") == pair.1 && set_to("Wrap", true) == pair.1
+                assert count(root, "Tried") == 2 && count(root, "TriedAgain") == 0 && count(root, "Done") == 0
+            }
+        }
+    }
+}
+
+test "the error that stands in place of a value is read from macOS's own object" {
+    provide { Sys, MakeValue, std.sys.SystemFs } {
+        let code: i32 = -25211
+        let value = created(MakeValue.value(5, mut code))
+        defer Cf.release(value)
+        assert Ax.error_in(value) == NOT_ALLOWED
+        let name = new_string("AXRole")
+        defer Cf.release(name)
+        assert Ax.error_in(name) == 0
+    }
+}
+
+fn file(v: str) -> str { "<dict><key>ProductUserVisibleVersion</key><string>9.9</string><key>ProductVersion</key>\n\t<string>$v</string><key>iOSSupportVersion</key><string>8.8</string></dict>" }
+
+test "the version of macOS decides which page a person has to open" {
+    for bad in ["", "<dict></dict>", file("x")] { assert version_in(bad) == .None }
+    for t in [("15.7.1", false, "Accessibility"), ("26", false, "Accessibility"), ("27.0", false, "Device Control and Data Access"), ("27.2", false, "Device Control and Data Access"), ("27.3", true, "System & App Protection Override"), ("27.10.1", true, "System & App Protection Override"), ("28.0", true, "System & App Protection Override")] {
+        let v = version_in(file(t.0))
+        assert v.is_some() && has_chosen_apps(v) == t.1
+        let help = permission_help("Notes", v)
+        assert help.starts_with("macOS does not let Blood Drive control Notes. ") && help.contains(t.2)
+        assert help.contains("Choose Apps, and add Notes.") == t.1
+        assert help.ends_with("quit Blood Drive and open it again.")
+    }
+    assert has_chosen_apps(.None) && permission_help("", .None).starts_with("macOS does not let Blood Drive control that app. ")
+}
+
+test "this Mac says its version" {
+    provide { std.sys.SystemFs } { if mac_version() is .Some(v) { assert v.major >= 15 } else { assert false } }
+}

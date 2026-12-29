@@ -1,0 +1,138 @@
+/// blood-drive ask [--provider NAME] [--model NAME] [--steps N] [--events] REQUEST
+///
+/// If REQUEST is "-", it comes from standard input, where other programs can't see it. With --events,
+/// stdout gets one JSON object per line for another program. See docs/protocol.md.
+/// Does what a plain English request asks. The steps go to stderr and the answer to stdout. Exit
+/// status: 0 done, 1 not done, 2 wrong arguments or settings, 70 no app, 130 stopped.
+namespace client
+
+const ASK_USAGE: str = "usage: blood-drive ask [--provider ollama|anthropic] [--model NAME] [--steps N] [--events] (REQUEST | -)"
+/// The longest request, in bytes.
+const MAX_REQUEST: u64 = 4000
+
+@derive(std.Json)
+struct Line {
+    event: str
+    @std.Json(omit_empty) step: Option<u64>
+    @std.Json(omit_empty) action: Option<str>
+    @std.Json(omit_empty) ok: Option<bool>
+    @std.Json(omit_empty) thinking_ms: Option<u64>
+    @std.Json(omit_empty) doing_ms: Option<u64>
+    @std.Json(omit_empty) answer: Option<str>
+    @std.Json(omit_empty) message: Option<str>
+}
+
+fn new_line(event: str) -> Line {
+    Line { event: event.clone(), step: .None, action: .None, ok: .None, thinking_ms: .None, doing_ms: .None, answer: .None, message: .None }
+}
+
+fn ask(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
+} {
+    let provider: Option<str> = .None
+    let model: Option<str> = .None
+    let steps = brain.DEFAULT_STEPS
+    let at: u64 = 0
+    let events = false
+    while at + 1 < args.len() && args[at].starts_with("--") {
+        if args[at] == "--events" { events = true; at = at + 1; continue }
+        let value = args[at + 1]
+        match args[at] {
+            "--provider" => { provider = .Some(value.clone()) }
+            "--model" => { model = .Some(value.clone()) }
+            "--steps" => { steps = std.num.parse_u64(value) ?? 0 }
+            _ => return explain(ASK_USAGE, 2),
+        }
+        at = at + 2
+    }
+    if at + 1 != args.len() || args[at].starts_with("--") { return explain(ASK_USAGE, 2) }
+    let request = if args[at] != "-" { args[at].clone() } else {
+        try { std.sys.Stdio.read_all_bytes(MAX_REQUEST + 1)?.to_str()? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    }
+    if std.text.trim(request).is_empty() { return explain(ASK_USAGE, 2) }
+    if request.len() > MAX_REQUEST { return explain("The request can have $MAX_REQUEST bytes.", 2) }
+    let settings = try { brain.load(control.folder(), provider, model)? } catch { brain.BadSettings { message } => return explain(message, 2) }
+    settings.steps = steps
+    // For tests with a fake model server.
+    if std.sys.Env.var("BLOOD_DRIVE_OLLAMA_PORT") is .Some(p) { settings.port = std.num.parse_u16(p) ?? 0 }
+    if settings.problem() is .Some(p) { return explain(p, 2) }
+    let claude = settings.provider == .Anthropic
+    if claude { settings.helper = std.path.join(app_path() ?? "", "Contents/MacOS/${brain.HELPER}") }
+    if settings.is_cloud() { if cloud_problem(claude, !events && args[at] != "-") is .Some(p) { return explain(p, 2) } }
+    let path = control.socket_path()
+    let found: Option<std.os.Fd> = match (try std.sys.Unix.connect(path)).ok() { .Some(fd) => .Some(move fd), .None => launch(path) }
+    let .Some(fd) = found else { return explain("Blood Drive did not start.", 70) }
+    defer std.sys.Net.close_quiet(move fd)
+    let end = brain.run(fd, move settings, request) { e => if events { write_line(event_line(e)) } else { std.sys.Stdio.eprintln(plain(event_text(e))); true } }
+    if events {
+        let told = write_line(match end {
+            .Done { answer } => Line { answer: .Some(answer.clone()), ..new_line("done") },
+            .Failed { message } => Line { message: .Some(message.clone()), ..new_line("failed") },
+            .Stopped | .Interrupted => new_line("stopped"),
+        })
+        return match end { .Done { .. } => if told { 0 } else { 1 }, .Failed { .. } => 1, .Stopped | .Interrupted => 130 }
+    }
+    match end {
+        .Done { answer } => try { std.sys.Stdio.write_out("${plain(answer)}\n")?; 0 } catch { std.sys.IoError { .. } => 1 },
+        .Failed { message } => explain("Not done. ${plain(message)}", 1),
+        .Stopped | .Interrupted => explain("Stopped.", 130),
+    }
+}
+
+/// Asks once for each service, before the first task with it, because text then leaves this Mac. The answer is
+/// in settings.json, like the one for Gemini. A message means that the task may not start.
+fn cloud_problem(claude: bool, can_ask: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let (key, who, what) = if claude { ("claude_notice", "Anthropic", "Claude") } else { ("ollama_cloud_notice", "Ollama", "A model in Ollama's cloud") }
+    let path = std.path.join(control.folder(), "settings.json")
+    let there = std.sys.Fs.exists(path) ?? true
+    // `None` if the file is there but damaged. It must not be replaced then, because it has the list of blocked apps.
+    let all = (try { std.json.decode<Map<str, std.json.Value>>(if there { std.sys.Fs.read_text(path)? } else { "{}" })? }).ok()
+    if all is .Some(a) { if a.lookup(key) is .Some(v) { if v.as_bool() == .Some(true) { return .None } } }
+    if !can_ask || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        return .Some("$what sends text from your Mac to $who, and you did not agree to that yet. Run blood-drive ask once in a terminal, with the request as an argument, and answer the question there.")
+    }
+    std.sys.Stdio.eprintln("$what sends text to $who\n\nYour request, the text in the window and the names in the menus go to $who at each step of a task. $who can charge for that. Your spending limit applies.\n\nA model on this Mac is free and sends nothing.\n\nType yes to go on:")
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut line, 100) ?? 0
+    if std.text.lower(std.text.trim(line.to_str() ?? "")) != "yes" { return .Some("Nothing was sent to $who.") }
+    let saved = false
+    if all is .Some(a) {
+        let new = a.clone()
+        new.insert(key.clone(), std.json.Value.Bool { value: true })
+        saved = try { control.make_folder(control.folder())?; usage.replace_file(path, std.bytes.of_str("${std.json.encode<Map<str, std.json.Value>>(new)}\n"))?; true } catch { _ => false }
+    }
+    if !saved { std.sys.Stdio.eprintln("The answer could not be saved, so you will be asked again.") }
+    .None
+}
+
+fn event_line(e: brain.Event) -> Line {
+    match e {
+        .Waiting => new_line("waiting"),
+        .Step { number, action, ok, result, thinking_ms, doing_ms } => Line {
+            step: .Some(number), action: action.clone(), ok: .Some(ok), message: if ok { .None } else { .Some(result.clone()) },
+            thinking_ms: .Some(thinking_ms), doing_ms: .Some(doing_ms), ..new_line("step")
+        },
+    }
+}
+
+fn event_text(e: brain.Event) -> str {
+    match e {
+        .Waiting => "   Blood Drive asks something on the screen. Answer it there.",
+        .Step { number, action, ok, result, thinking_ms, doing_ms } => {
+            let what = if action is .Some(a) { "$a: ${if ok { "ok" } else { "failed: $result" }}" } else { "refused: $result" }
+            "$number. $what (thinking $thinking_ms ms, doing $doing_ms ms)"
+        }
+    }
+}
+
+/// False if nobody reads it any more.
+fn write_line(line: Line) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out_no_sigpipe("${std.json.encode<Line>(line)}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Without characters that could control the terminal. The text can come from another app.
+fn plain(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c == '\n' || !(c < 32 || std.text.is_term_hazard(c)) { out.push_scalar(c) } }
+    out
+}

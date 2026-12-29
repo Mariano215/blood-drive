@@ -1,0 +1,110 @@
+/// The cost of each day of this month, apart from the detailed records. So the limits keep working
+/// when the details are off or older than 30 days.
+namespace usage
+
+const SPENDING: str = "spending.json"
+/// A task that cost nothing for this many days is forgotten.
+const TASK_DAYS: i64 = 31
+
+@derive(std.Json)
+pub struct DayCost { pub day: str, pub cost_nanodollars: u64, pub unknown_price: u64 }
+
+/// `day` is the last one on which the task cost something.
+@derive(std.Json)
+pub struct TaskCost { pub task: str, pub day: str, pub cost_nanodollars: u64 }
+
+@derive(std.Json)
+pub struct Spending { pub days: Vec<DayCost>, pub tasks: Vec<TaskCost> }
+
+fn Spending.new() -> Spending { Spending { days: [], tasks: [] } }
+
+/// `None` if the file is damaged. Then nobody knows what was spent.
+fn read_spending(dir: str) -> Option<Spending> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, SPENDING)
+    if !std.sys.Fs.exists(path)? { return .Some(Spending.new()) }
+    try { .Some(std.json.decode<Spending>(std.sys.Fs.read_text(path)?)?) } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => .None
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+/// The known cost of a day ("2026-12-29") or a month ("2026-12"). The details can hold more than
+/// this file, for example from an older version. For each day the higher number counts.
+fn Spending.on(s: Spending, l: Ledger, period: str) -> DayCost {
+    let sum = DayCost { day: period.clone(), cost_nanodollars: 0, unknown_price: 0 }
+    let days = l.days()
+    for d in s.days { if !days.contains(d.day) { days.push(d.day.clone()) } }
+    for day in days {
+        if !day.starts_with(period) { continue }
+        let d = s.day(l, day)
+        sum.cost_nanodollars = plus(sum.cost_nanodollars, d.cost_nanodollars)
+        sum.unknown_price = plus(sum.unknown_price, d.unknown_price)
+    }
+    sum
+}
+
+fn Spending.day(s: Spending, l: Ledger, day: str) -> DayCost {
+    let out = DayCost { day: day.clone(), cost_nanodollars: l.spent(day), unknown_price: 0 }
+    for line in l.lines { if line.day == day { out.unknown_price = plus(out.unknown_price, line.unknown) } }
+    if s.days.find_index({ d => d.day == day }) is .Some(i) {
+        out.cost_nanodollars = std.num.max(out.cost_nanodollars, s.days[i].cost_nanodollars)
+        out.unknown_price = std.num.max(out.unknown_price, s.days[i].unknown_price)
+    }
+    out
+}
+
+fn Spending.on_task(s: Spending, l: Ledger, task: str) -> u64 {
+    let known = l.tasks.lookup(task) ?? 0
+    if s.tasks.find_index({ t => t.task == task }) is .Some(i) { std.num.max(known, s.tasks[i].cost_nanodollars) } else { known }
+}
+
+/// Takes over what only the details know, before some of them are deleted. `today` decides what is
+/// too old to matter for a limit.
+fn Spending.take_over(mut s: Spending, l: Ledger, today: str) {
+    for day in l.days() {
+        if !day.starts_with(month_of(today)) { continue }
+        s.put_day(s.day(l, day))
+    }
+    let tasks = l.tasks.keys_view().to_vec()
+    for task in tasks {
+        let cost = s.on_task(l, task)
+        if cost > 0 { s.put_task(task, cost, today) }
+    }
+    s.days.retain { d => d.day.starts_with(month_of(today)) }
+    let oldest = days_before(today, TASK_DAYS)
+    s.tasks.retain { t => t.day >= oldest }
+}
+
+fn Spending.put_day(mut s: Spending, move d: DayCost) {
+    if d.cost_nanodollars == 0 && d.unknown_price == 0 { return }
+    if s.days.find_index({ o => o.day == d.day }) is .Some(i) { s.days[i] = move d } else { s.days.push(move d) }
+}
+
+fn Spending.put_task(mut s: Spending, task: str, cost: u64, day: str) {
+    let t = TaskCost { task: task.clone(), day: day.clone(), cost_nanodollars: cost }
+    if s.tasks.find_index({ o => o.task == task }) is .Some(i) {
+        if s.tasks[i].cost_nanodollars != cost { s.tasks[i] = move t }
+    } else { s.tasks.push(move t) }
+}
+
+/// Adds one report. The details in `l` do not have it yet.
+fn Spending.add(mut s: Spending, l: Ledger, r: Record, day: str) {
+    let cost = r.cost_nanodollars ?? 0
+    let d = s.day(l, day)
+    d.cost_nanodollars = plus(d.cost_nanodollars, cost)
+    if r.cost_nanodollars.is_none() { d.unknown_price = d.unknown_price + 1 }
+    s.put_day(move d)
+    if cost > 0 && r.task is .Some(t) { let sum = plus(s.on_task(l, t), cost); s.put_task(t, sum, day) }
+}
+
+fn days_before(day: str, n: i64) -> str {
+    let d = try { std.time.parse_date(day)? } catch { std.Malformed { .. } => return "" }
+    std.time.format_date(std.time.add_days(d, 0 - n))
+}
+
+/// Every local day that has details.
+fn Ledger.days(l: Ledger) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in l.lines { if !out.contains(line.day) { out.push(line.day.clone()) } }
+    out
+}

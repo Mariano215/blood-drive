@@ -1,0 +1,62 @@
+/// The price list, as data. Users can replace the prices of a model with their own prices.json,
+/// in this format. `from` is the first day of a price, in UTC. For the oldest price of a model it
+/// is the day of the check, because the source does not say when that price began.
+/// To update: read the source, change `checked`, `version` and the prices, and add a new entry
+/// for a price that starts later.
+/// Haiku 5.5 costs five times as much for a prompt of more than 100,000 tokens. The brain refuses such prompts.
+/// Gemini 4 models are left out on purpose. From January 12, 2027 Google also charges for cache
+/// writes on them, which no unit here counts yet.
+namespace usage
+
+pub const PRICE_LIST: str = r#"{
+"version": "2026-12-29",
+"prices": [
+  {"provider": "google", "model": "gemini-live-duplex-1", "from": "2026-12-29", "checked": "2026-12-29",
+   "source": "https://aistudio.google.com/docs/pricing#gemini-live-duplex-1", "rates": [
+    {"kind": "audio_seconds", "usd": "0.09", "per": 60},
+    {"kind": "audio_video_seconds", "usd": "0.105", "per": 60},
+    {"kind": "standby_seconds", "usd": "0.02", "per": 60},
+    {"kind": "input_text", "usd": "1.50", "per": 1000000},
+    {"kind": "cached_text", "usd": "0.075", "per": 1000000},
+    {"kind": "output_text", "usd": "7.50", "per": 1000000}]},
+  {"provider": "google", "model": "gemini-live-1", "from": "2026-12-29", "checked": "2026-12-29",
+   "source": "https://aistudio.google.com/docs/pricing#gemini-live-1", "rates": [
+    {"kind": "input_text", "usd": "0.75", "per": 1000000},
+    {"kind": "input_audio", "usd": "3.00", "per": 1000000},
+    {"kind": "input_image", "usd": "1.00", "per": 1000000},
+    {"kind": "cached_text", "usd": "0.0375", "per": 1000000},
+    {"kind": "cached_audio", "usd": "0.15", "per": 1000000},
+    {"kind": "cached_image", "usd": "0.05", "per": 1000000},
+    {"kind": "output_text", "usd": "4.50", "per": 1000000},
+    {"kind": "output_audio", "usd": "12.00", "per": 1000000}]},
+  {"provider": "google", "model": "gemini-3.8-flash", "from": "2026-12-29", "checked": "2026-12-29",
+   "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash", "rates": [
+    {"kind": "input_text", "usd": "0.75", "per": 1000000},
+    {"kind": "cached_text", "usd": "0.075", "per": 1000000},
+    {"kind": "output_text", "usd": "3.75", "per": 1000000}]},
+  {"provider": "google", "model": "gemini-3.8-flash", "from": "2027-01-01", "checked": "2026-12-29",
+   "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash", "rates": [
+    {"kind": "input_text", "usd": "1.50", "per": 1000000},
+    {"kind": "cached_text", "usd": "0.15", "per": 1000000},
+    {"kind": "output_text", "usd": "7.50", "per": 1000000}]},
+  {"provider": "anthropic", "model": "claude-haiku-5-5", "from": "2026-12-29", "checked": "2026-12-29",
+   "source": "https://platform.claude.com/docs/en/about-claude/pricing", "rates": [
+    {"kind": "input_text", "usd": "0.10", "per": 1000000},
+    {"kind": "cached_text", "usd": "0.01", "per": 1000000},
+    {"kind": "output_text", "usd": "0.50", "per": 1000000}]},
+  {"provider": "anthropic", "model": "claude-sonnet-5-6", "from": "2026-12-29", "checked": "2026-12-29",
+   "source": "https://platform.claude.com/docs/en/about-claude/pricing", "rates": [
+    {"kind": "input_text", "usd": "2.00", "per": 1000000},
+    {"kind": "cached_text", "usd": "0.10", "per": 1000000},
+    {"kind": "output_text", "usd": "10.00", "per": 1000000}]},
+  {"provider": "anthropic", "model": "claude-opus-5-6", "from": "2026-12-29", "checked": "2026-12-29",
+   "source": "https://platform.claude.com/docs/en/about-claude/pricing", "rates": [
+    {"kind": "input_text", "usd": "4.00", "per": 1000000},
+    {"kind": "cached_text", "usd": "0.20", "per": 1000000},
+    {"kind": "output_text", "usd": "20.00", "per": 1000000}]},
+  {"provider": "anthropic", "model": "claude-fable-5-2", "from": "2026-12-29", "checked": "2026-12-29",
+   "source": "https://platform.claude.com/docs/en/about-claude/pricing", "rates": [
+    {"kind": "input_text", "usd": "8.00", "per": 1000000},
+    {"kind": "cached_text", "usd": "0.20", "per": 1000000},
+    {"kind": "output_text", "usd": "40.00", "per": 1000000}]}
+]}"#

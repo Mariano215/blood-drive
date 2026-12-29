@@ -1,0 +1,7 @@
+/// The real server with a fake Mac behind it, for control_test.py. It needs no permission.
+Package {
+    name: "fake_app"
+    version: "0.1.0"
+    entry: "fake_app.main"
+    deps: [Dep { name: "control" }, Dep { name: "usage" }]
+}

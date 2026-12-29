@@ -1,0 +1,72 @@
+namespace control
+
+/// The request that the arguments make, as JSON without the parts that are always there.
+fn outcome(args: Vec<str>) -> str {
+    try { std.json.encode<Request>(request_for(parse_args(args)?)).replace("\"id\":1,\"op\":", "") } catch {
+        BadArgs.Pid => "bad pid"
+        BadArgs.Command => "bad command"
+    }
+}
+
+/// What the server reads from the client's request is what the arguments said.
+fn returns(args: Vec<str>) -> bool {
+    try {
+        let sent = request_for(parse_args(args)?)
+        let (_, op, _) = parse(std.bytes.of_str(std.json.encode<Request>(sent)))?
+        let .Run { action } = op else { return false }
+        std.json.encode<Request>(request_for(action)) == std.json.encode<Request>(sent)
+    } catch { BadArgs.Pid | BadArgs.Command | Refused { .. } => false }
+}
+
+test "every command survives the trip to the server" {
+    assert returns(["42"])
+    assert returns(["42", "press", "5", "×"])
+    assert returns(["42", "pick", "2", "Save"])
+    assert returns(["42", "type", "City:", "a \"b\""])
+    assert returns(["42", "submit", "Search"])
+    assert returns(["42", "set", "Wrap", "off"])
+    assert returns(["42", "choose", "File", "New"])
+    assert returns(["42", "wait", "Done", "5"])
+    assert returns(["42", "wait-window", "Export", "60"])
+    assert returns(["open", "Visual Studio Code"])
+    assert returns([])
+}
+
+test "arguments that are right" {
+    assert outcome([]) == "{\"list\",\"pid\":null}"
+    assert outcome(["42"]) == "{\"list\",\"pid\":42}"
+    assert outcome(["42", "press", "All Clear"]) == "{\"press\",\"pid\":42,\"names\":[\"All Clear\"]}"
+    assert outcome(["42", "press", "5", "Multiply", "8"]) == "{\"press\",\"pid\":42,\"names\":[\"5\",\"Multiply\",\"8\"]}"
+}
+
+test "a process ID that is not a positive 32-bit number is refused" {
+    for pid in ["abc", "", "12x", "0", "-5", "2147483648", "99999999999999999999"] {
+        assert outcome([pid.clone()]) == "bad pid"
+    }
+}
+
+test "an unknown or incomplete command is refused" {
+    assert outcome(["42", "click", "5"]) == "bad command"
+    assert outcome(["42", "press"]) == "bad command"
+    assert outcome(["42", "pick", "0", "a"]) == "bad command"
+    assert outcome(["42", "pick", "a"]) == "bad command"
+    assert outcome(["42", "type", "a"]) == "bad command"
+    assert outcome(["42", "type", "a", "b", "c"]) == "bad command"
+    assert outcome(["42", "submit"]) == "bad command"
+    assert outcome(["42", "submit", "a", "b"]) == "bad command"
+    assert outcome(["42", "set", "a", "yes"]) == "bad command"
+    assert outcome(["42", "choose", "File"]) == "bad command"
+    assert outcome(["42", "wait", "a", "61"]) == "bad command"
+    assert outcome(["42", "wait", "a", "0"]) == "bad command"
+    assert outcome(["open"]) == "bad command"
+    assert outcome(["open", "Calculator", "x"]) == "bad command"
+    assert outcome(["open", "/bin/sh"]) == "bad command"
+}
+
+test "without arguments the program serves, except for run.sh" {
+    assert serves([], "") && serves(["serve"], "") && serves(["serve"], "/tmp/status")
+    assert !serves([], "/tmp/status")
+    for line in ["42", "open Notes", "serve now", "-psn_0_123", ""] { assert !serves(line.split(" "), "") }
+    // An argument that nobody knows reads no app either.
+    assert outcome(["-psn_0_123"]) == "bad pid"
+}

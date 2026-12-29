@@ -1,0 +1,55 @@
+/// Limits on the estimated cost. They stop the next call, not one that already runs.
+namespace usage
+
+/// limits.json: dollars as text. A limit that is absent is off.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Limits {
+    @std.Json(omit_empty) pub task: Option<str>
+    @std.Json(omit_empty) pub day: Option<str>
+    @std.Json(omit_empty) pub month: Option<str>
+}
+
+pub enum Level {
+    Ok
+    /// At least 80% of a limit is used.
+    Near { message: str }
+    /// A limit is used up.
+    Reached { message: str }
+}
+
+/// What applies until the user chooses: 2 dollars a day.
+pub fn Limits.default() -> Limits { Limits { task: .None, day: .Some("2.00"), month: .None } }
+
+pub fn parse_limits(text: str) -> Limits fails { BadFile } {
+    let l = try { std.json.decode<Limits>(text)? } catch {
+        std.json.Bad { .. } => fail BadFile { message: "limits.json is not in the right format." }
+    }
+    if !is_limit(l.task) || !is_limit(l.day) || !is_limit(l.month) {
+        fail BadFile { message: "limits.json has a limit that is not an amount in dollars." }
+    }
+    l
+}
+
+fn is_limit(text: Option<str>) -> bool { match text { .Some(t) => parse_dollars(t).is_some(), .None => true } }
+
+/// Compares what was spent with the limits. `day` is the local date, such as "2026-12-29".
+pub fn check_limits(l: Ledger, s: Spending, limits: Limits, task: Option<str>, day: str) -> Level {
+    let near: Option<str> = .None
+    let spent_on_task: u64 = match task { .Some(t) => s.on_task(l, t), .None => 0 }
+    let checks = [
+        ("for this task", spent_on_task, if task.is_some() { limits.task.clone() } else { Option<str>.None }),
+        ("today", s.on(l, day).cost_nanodollars, limits.day.clone()),
+        ("this month", s.on(l, month_of(day)).cost_nanodollars, limits.month.clone()),
+    ]
+    for c in checks {
+        let .Some(text) = c.2 else { continue }
+        let .Some(limit) = parse_dollars(text) else { continue }
+        let message = "The estimated cost ${c.0} is ${show_dollars(c.1)}, and the limit is ${show_dollars(limit)}."
+        if c.1 >= limit { return Level.Reached { message: message } }
+        // 80%, without a product that could be too large.
+        if near.is_none() && c.1 >= limit - limit / 5 { near = .Some(message) }
+    }
+    match near { .Some(m) => Level.Near { message: m }, .None => Level.Ok }
+}
+
+pub fn month_of(day: str) -> str { day[0..7].clone() }

@@ -1,0 +1,11 @@
+/// Reads and presses controls in other Mac apps through Apple's Accessibility C functions.
+Package {
+    name: "mac_desktop"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler, .Fs]
+    ffi: Ffi {
+        symbols: ["AX*", "CF*", "CGWindowListCopyWindowInfo", "proc_pidpath", "proc_listpids", "getuid", "LSOpenCFURLRef", "LSCopyApplicationURLsForBundleIdentifier", "Sec*"]
+        macos: Link { frameworks: ["ApplicationServices", "CoreFoundation", "CoreGraphics", "CoreServices", "Security"] }
+    }
+}

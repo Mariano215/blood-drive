@@ -1,0 +1,263 @@
+namespace usage
+
+/// A clock that stands at a UTC time, in a zone that is `offset` seconds from UTC.
+layer At(utc: str, offset: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.parse_rfc3339(utc) ?? std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { offset }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+const NOON: str = "2026-12-29T17:00:00Z"
+const NEW_YORK: i64 = -18000
+
+fn units(kind: str, count: u64) -> Vec<Units> { [Units { kind: kind.clone(), count: count }] }
+
+fn call(model: str, move u: Vec<Units>) -> Call {
+    Call {
+        provider: "google", model: model.clone(), purpose: .Some("voice"), task: .Some("t1"), session: .Some("s1"),
+        counting: .Some("change"), units: .Some(move u), response_ms: .None, result: .None, estimated: .None,
+    }
+}
+
+fn total(move u: Vec<Units>) -> Call { Call { counting: .Some("total"), ..call("gemini-live-duplex-1", move u) } }
+
+fn price(model: str, day: str) -> Price {
+    let list = parse_prices(PRICE_LIST) ?? PriceList { version: "", prices: [] }
+    let none = Price { provider: "", model: "none", from: "", checked: "", source: "", rates: [] }
+    match find_price("google", model, day, .None, list) { .Some(p) => p.0.clone(), .None => none }
+}
+
+test "dollars become whole nano-dollars" {
+    assert parse_dollars("2") == .Some(2000000000)
+    assert parse_dollars("0.0375") == .Some(37500000)
+    assert parse_dollars("0.000000001") == .Some(1)
+    for bad in ["", ".5", "5.", "-1", "+1", "1e3", "1.2.3", "0.0000000001", "1001", "99999999999999999999", "$$2"] {
+        assert parse_dollars(bad).is_none()
+    }
+}
+
+test "a small cost never shows as zero" {
+    assert show_dollars(0) == "$$0.0000"
+    assert show_dollars(1) == "less than $$0.0001"
+    assert show_dollars(63400000) == "$$0.0634"
+    assert show_dollars(12345600000) == "$$12.3456"
+}
+
+test "the built-in prices are complete" {
+    let list = parse_prices(PRICE_LIST)?
+    assert list.version == "2026-12-29" && list.prices.len() == 8
+    for p in list.prices {
+        assert p.source.starts_with(if p.provider == "anthropic" { "https://platform.claude.com/docs/en/about-claude/pricing" } else { "https://aistudio.google.com/docs/pricing#" }) && !p.checked.is_empty() && !p.rates.is_empty()
+    }
+}
+
+test "costs of the voice models" {
+    let duplex = price("gemini-live-duplex-1", "2026-12-29")
+    // Google's own example: ten minutes of audio cost $0.90.
+    assert cost_of(units("audio_seconds", 600), duplex) == .Some(900000000)
+    assert cost_of(units("audio_video_seconds", 60), duplex) == .Some(105000000)
+    assert cost_of(units("output_text", 1000000), duplex) == .Some(7500000000)
+    let live = price("gemini-live-1", "2026-12-29")
+    assert cost_of([Units { kind: "input_audio", count: 1000 }, Units { kind: "output_audio", count: 1000 }], live) == .Some(15000000)
+    // 37.5 nano-dollars are rounded, not cut.
+    assert cost_of(units("cached_text", 1), live) == .Some(38)
+}
+
+test "the Gemini 3.8 Flash price changes on January 1, 2027" {
+    assert cost_of(units("input_text", 1000000), price("gemini-3.8-flash", "2026-12-31")) == .Some(750000000)
+    assert cost_of(units("input_text", 1000000), price("gemini-3.8-flash", "2027-01-01")) == .Some(1500000000)
+    assert cost_of(units("output_text", 1000000), price("gemini-3.8-flash", "2026-12-31")) == .Some(3750000000)
+    assert cost_of(units("output_text", 1000000), price("gemini-3.8-flash", "2027-06-01")) == .Some(7500000000)
+}
+
+test "a unit without a price makes the cost unknown, not zero" {
+    let duplex = price("gemini-live-duplex-1", "2026-12-29")
+    assert cost_of(units("searches", 1), duplex).is_none()
+    assert cost_of(units("searches", 0), duplex) == .Some(0)
+    assert price("gemini-9", "2026-12-29").model == "none"
+    assert price("gemini-3.8-flash", "2026-12-28").model == "none"
+}
+
+test "a user's price replaces ours" {
+    let mine = parse_prices(r#"{"version":"1","prices":[{"provider":"google","model":"gemini-live-1","from":"2026-01-01","checked":"2026-12-29","source":"my contract","rates":[{"kind":"input_text","usd":"0.10","per":1000000}]}]}"#)?
+    let found = find_price("google", "gemini-live-1", "2026-12-29", .Some(mine), parse_prices(PRICE_LIST)?)
+    assert found.is_some()
+    if found is .Some(f) { assert f.1 == "user 1" && cost_of(units("input_text", 1000000), f.0) == .Some(100000000) }
+}
+
+test "a call with free text or wrong numbers is refused" {
+    let good = call("gemini-live-1", units("input_text", 5))
+    assert problem_to_record(good).is_none()
+    for model in ["", "press the red button", "a\nb", "é"] { assert problem_to_record(Call { model: model.clone(), ..good.clone() }).is_some() }
+    assert problem_to_record(Call { task: .Some("buy milk"), ..good.clone() }).is_some()
+    assert problem_to_record(Call { purpose: .Some("he said hello"), ..good.clone() }).is_some()
+    assert problem_to_record(Call { counting: .Some("both"), ..good.clone() }).is_some()
+    assert problem_to_record(Call { counting: .Some("total"), session: .None, ..good.clone() }).is_some()
+    assert problem_to_record(Call { result: .Some("great"), ..good.clone() }).is_some()
+    assert problem_to_record(call("m", units("words", 5))).is_some()
+    assert problem_to_record(call("m", units("input_text", 1000000001))).is_some()
+    assert problem_to_record(call("m", [Units { kind: "input_text", count: 1 }, Units { kind: "input_text", count: 1 }])).is_some()
+}
+
+test "running totals replace each other, and a late one adds nothing" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        std.sys.Fs.make_dir_all("/d")?
+        let s = Store.new("/d")
+        for seconds in [15u64, 30, 60, 45, 60] { let _ = s.record(total(units("audio_seconds", seconds)))? }
+        let day = s.summary()?.today
+        assert day.cost_nanodollars == 90000000
+        assert day.models.len() == 1 && day.models[0].calls == 1 && day.models[0].units[0].count == 60
+        // Another program start reads the same from the file.
+        let again = Store.new("/d")
+        assert again.summary()?.today.cost_nanodollars == 90000000
+    }
+}
+
+test "reports of changes add up" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        std.sys.Fs.make_dir_all("/d")?
+        let s = Store.new("/d")
+        let _ = s.record(call("gemini-live-1", units("input_audio", 1000)))?
+        let m = s.record(call("gemini-live-1", units("input_audio", 2000)))?
+        assert m.session_nanodollars == .Some(9000000) && m.task_nanodollars == .Some(9000000) && m.day_nanodollars == 9000000
+        assert s.summary()?.today.models[0].calls == 2
+    }
+}
+
+test "a local model has no usage fee, and an unknown cloud model has an unknown price" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        std.sys.Fs.make_dir_all("/d")?
+        let s = Store.new("/d")
+        let m = s.record(Call { provider: "local", ..call("qwen3.6:35b", units("input_text", 900)) })?
+        assert m.price_known && m.warning.is_none() && m.day_nanodollars == 0
+        for provider in ["google", "local"] {
+            let model = if provider == "google" { "gemini-9" } else { "gpt-oss:120b-cloud" }
+            let u = s.record(Call { provider: provider.clone(), ..call(model, units("input_text", 900)) })?
+            assert !u.price_known && u.limit == "ok" && (u.warning ?? "").contains("can't be limited")
+        }
+        let day = s.summary()?.today
+        assert day.models[0].cost == "no usage fee"
+        for i in 1..3u64 { assert day.models[i].cost == "price unknown" && day.models[i].cost_nanodollars.is_none() }
+        assert day.unknown_price == 2 && day.cost == "price unknown"
+        let text = s.summary()?.text()
+        assert text.contains("price unknown") && text.contains("estimate") && !text.contains("gemini-9, voice: $$0")
+    }
+}
+
+test "the default limit is 2 dollars a day: a warning at 80%, a refusal at 100%" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        std.sys.Fs.make_dir_all("/d")?
+        let s = Store.new("/d")
+        // One second costs 1,500,000. 1,066 seconds are just below 1.60 dollars.
+        assert s.record(total(units("audio_seconds", 1066)))?.limit == "ok"
+        let near = s.record(total(units("audio_seconds", 1067)))?
+        assert near.limit == "near" && (near.warning ?? "").contains("$$2.0000")
+        assert s.record(total(units("audio_seconds", 1333)))?.limit == "near"
+        assert s.record(total(units("audio_seconds", 1334)))?.limit == "reached"
+        assert s.allow(call("gemini-live-1", []))?.limit == "reached"
+        // A price that is unknown does not get around a limit that is used up.
+        assert s.allow(call("gemini-9", []))?.limit == "reached"
+        assert s.allow(Call { provider: "local", ..call("qwen", []) })?.limit == "ok"
+        s.set_limit("day", .Some("5"))?
+        assert s.allow(call("gemini-live-1", []))?.limit == "ok"
+        s.set_limit("task", .Some("1.00"))?
+        assert s.allow(call("gemini-live-1", []))?.limit == "reached"
+        assert s.allow(Call { task: .Some("t2"), ..call("gemini-live-1", []) })?.limit == "ok"
+        s.set_limit("month", .Some("0"))?
+        assert s.allow(Call { task: .Some("t2"), ..call("gemini-live-1", []) })?.limit == "reached"
+        s.set_limit("month", .None)?
+        s.set_limit("task", .None)?
+        s.set_limit("day", .None)?
+        assert s.allow(call("gemini-live-1", []))?.limit == "ok"
+    }
+}
+
+test "days and months follow local time" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let s = Store.new("/d")
+        let c = call("gemini-live-1", units("input_text", 1000000))
+        // 23:30 on December 31 in New York is already January in UTC.
+        provide { At("2027-01-01T04:30:00Z", NEW_YORK) } {
+            let _ = s.record(c)?
+            assert s.summary()?.today.from == "2026-12-31"
+        }
+        provide { At("2027-01-01T05:30:00Z", NEW_YORK) } {
+            let _ = s.record(c)?
+            let sum = s.summary()?
+            assert sum.today.from == "2027-01-01" && sum.today.cost_nanodollars == 750000000
+            assert sum.month.from == "2027-01-01" && sum.month.cost_nanodollars == 750000000
+            // A new start puts the old record on the same day.
+            let again = Store.new("/d")
+            assert again.summary()?.today.cost_nanodollars == 750000000
+        }
+    }
+}
+
+test "a session that passes midnight costs each day only its part" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let s = Store.new("/d")
+        provide { At("2026-12-30T04:59:00Z", NEW_YORK) } { let _ = s.record(total(units("audio_seconds", 60)))? }
+        provide { At("2026-12-30T05:01:00Z", NEW_YORK) } {
+            let _ = s.record(total(units("audio_seconds", 180)))?
+            let sum = s.summary()?
+            assert sum.today.cost_nanodollars == 180000000 && sum.month.cost_nanodollars == 270000000
+            assert sum.today.models[0].calls == 0 && sum.month.models[0].calls == 1
+        }
+    }
+}
+
+test "damaged lines are skipped and counted, and a torn line harms nothing" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        std.sys.Fs.make_dir_all("/d")?
+        let s = Store.new("/d")
+        let c = call("gemini-live-1", units("input_text", 1000000))
+        let _ = s.record(c)?
+        let good = std.sys.Fs.read_text("/d/model-usage.jsonl")?
+        std.sys.write_text("/d/model-usage.jsonl", "nonsense\n${good}{\"at\":\"yesterday\"}\n\n{\"at\":\"2026-12")?
+        let _ = s.record(c)?
+        let sum = s.summary()?
+        assert sum.skipped_lines == 4 && sum.today.cost_nanodollars == 1500000000
+        let again = Store.new("/d")
+        assert again.summary()?.today.cost_nanodollars == 1500000000
+    }
+}
+
+test "the file holds no text beyond names, and delete removes it" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        std.sys.Fs.make_dir_all("/d")?
+        let s = Store.new("/d")
+        let _ = s.record(Call { response_ms: .Some(420), ..call("gemini-3.8-flash", units("input_text", 1000)) })?
+        let line = std.sys.Fs.read_text("/d/model-usage.jsonl")?
+        assert line == "{\"at\":\"2026-12-29T17:00:00Z\",\"task\":\"t1\",\"session\":\"s1\",\"provider\":\"google\",\"model\":\"gemini-3.8-flash\",\"purpose\":\"voice\",\"counting\":\"change\",\"units\":[{\"kind\":\"input_text\",\"count\":1000}],\"cost_nanodollars\":750000,\"prices\":\"2026-12-29\",\"response_ms\":420,\"result\":\"ok\"}\n"
+        s.set_limit("day", .Some("3"))?
+        s.delete()?
+        assert !std.sys.Fs.exists("/d/model-usage.jsonl")? && std.sys.Fs.exists("/d/limits.json")?
+        assert s.summary()?.month.models.is_empty()
+    }
+}
+
+test "a file of the user that can't be used gives a warning and keeps a limit" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text("/d/limits.json", "{\"day\":\"lots\"}")?
+        std.sys.write_text("/d/prices.json", "[]")?
+        let s = Store.new("/d")
+        let m = s.record(total(units("audio_seconds", 1334)))?
+        assert m.limit == "reached" && m.price_known
+        assert (m.warning ?? "").contains("limits.json") && (m.warning ?? "").contains("prices.json")
+        assert s.summary()?.limits.day == .Some("2.00") && s.summary()?.warning.is_some()
+    }
+}
+
+test "only this user can read the file" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, At(NOON, NEW_YORK) } {
+        let dir = std.r#test.TempDir.with_prefix("blood-drive")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.new(dir.path())
+        let _ = s.record(call("gemini-live-1", units("input_text", 1)))?
+        assert std.sys.Fs.stat(std.path.join(dir.path(), "model-usage.jsonl"))?.mode & 511u16 == 384u16
+    }
+}

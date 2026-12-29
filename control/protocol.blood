@@ -1,0 +1,275 @@
+/// The messages, and the rules for what the server accepts.
+namespace control
+
+/// The longest request line, in bytes.
+pub const MAX_LINE: u64 = 65536
+pub const MAX_NAMES: u64 = 256
+/// The longest wait, in milliseconds. Other requests queue behind it.
+pub const MAX_WAIT: u64 = 60000
+
+/// What this version can do beyond the first one. A client reads it from the reply to `ping`,
+/// because an older version refuses unknown fields and requests.
+const FEATURES: str = "apps,reports,session,submit,search,watch"
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Request {
+    pub id: u64
+    pub op: str
+    pub pid: Option<i64>
+    @std.Json(omit_empty) pub names: Option<Vec<str>>
+    @std.Json(omit_empty) pub position: Option<u64>
+    @std.Json(omit_empty) pub name: Option<str>
+    /// True instead of a name: the only search field in the window, which has no name.
+    @std.Json(omit_empty) pub search: Option<bool>
+    @std.Json(omit_empty) pub text: Option<str>
+    @std.Json(omit_empty) pub path: Option<Vec<str>>
+    @std.Json(omit_empty) pub on: Option<bool>
+    @std.Json(omit_empty) pub window: Option<str>
+    @std.Json(omit_empty) pub timeout_ms: Option<u64>
+    @std.Json(omit_empty) pub app: Option<str>
+    /// The model call that `record` and `allow` are about.
+    @std.Json(omit_empty) pub call: Option<usage.Call>
+    /// Groups actions and model calls for a receipt. The same id as in a call.
+    @std.Json(omit_empty) pub session: Option<str>
+    /// What `report` is about: "actions", "session" or "sent".
+    @std.Json(omit_empty) pub about: Option<str>
+    @std.Json(omit_empty) pub last: Option<u64>
+}
+
+/// A rectangle on the screen in points, from the top left corner of the main screen. It has no name and
+/// no text, so a watcher learns nothing about the content of an app.
+@derive(std.Json, Copy)
+pub struct Place { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+@derive(std.Json)
+pub struct Fault { pub code: str, pub message: str }
+
+/// One control: `depth` is its level in the window.
+@derive(std.Json)
+pub struct Item {
+    pub depth: u64
+    pub role: str
+    pub name: str
+    /// The name that `type`, `submit` and `set` take, if it is another one. Empty if a search field has no name.
+    @std.Json(omit_empty) pub target: Option<str>
+    /// What a text shows, or "on", "off" or "mixed", if `name` is something else.
+    @std.Json(omit_empty) pub value: Option<str>
+    /// True if the app says through Accessibility that this is a search field.
+    @std.Json(omit_empty) pub search: Option<bool>
+}
+
+/// `id` is null if the request had none that could be read.
+@derive(std.Json)
+pub struct Reply {
+    pub id: Option<u64>
+    pub ok: bool
+    @std.Json(omit_empty) pub pressed: Option<u64>
+    @std.Json(omit_empty) pub controls: Option<Vec<Item>>
+    @std.Json(omit_empty) pub changed: Option<bool>
+    /// The process of an app that `open` opened.
+    @std.Json(omit_empty) pub pid: Option<i64>
+    @std.Json(omit_empty) pub cancelled: Option<u64>
+    @std.Json(omit_empty) pub meter: Option<usage.Meter>
+    @std.Json(omit_empty) pub usage: Option<usage.Summary>
+    @std.Json(omit_empty) pub report: Option<usage.Report>
+    @std.Json(omit_empty) pub features: Option<Vec<str>>
+    /// "open" or "closed", for the client with the open task whose action asks.
+    @std.Json(omit_empty) pub question: Option<str>
+    /// Where the next change happens, for a client with `watch`.
+    @std.Json(omit_empty) pub place: Option<Place>
+    @std.Json(omit_empty) pub error: Option<Fault>
+}
+
+pub enum Action {
+    /// `None` is the app with the front window.
+    List { pid: Option<i32> }
+    Menus { pid: i32 }
+    /// One kind of act for one request. Only presses can be several.
+    Do { pid: i32, acts: Vec<Act> }
+    Wait { pid: i32, sight: Sight, ms: u64 }
+    Open { app: str }
+}
+
+pub enum Sight { Control { name: str }, Window { title: str } }
+
+pub fn Action.is_press(a: Action) -> bool { a is .Do { acts, .. } && acts[0] is .Press { .. } }
+
+/// The name of the request that makes this action.
+pub fn Action.op(a: Action) -> str { request_for(a).op }
+
+pub enum Op {
+    Run { action: Action }
+    Count { ask: Ask }
+    /// Stays open until a stop. See `end_tasks`.
+    Task
+    /// Stays open until the client leaves. It hears the place of every change.
+    Watch
+    Stop
+    Ping
+    Quit
+}
+
+/// A request about usage. It touches no app, so it never waits for a press or a question.
+pub enum Ask {
+    Record { call: usage.Call }
+    Allow { call: usage.Call }
+    Summary
+    Report { about: usage.About }
+    /// Takes back the user's Yes for an app.
+    Forget { app: str }
+    /// From the server itself, without a reply: a line for the action log, and the hourly cleanup.
+    Note { deed: usage.Deed }
+    Clean
+}
+
+pub struct Refused { pub id: Option<u64>, pub message: str }
+
+pub fn Reply.done(id: u64) -> Reply {
+    Reply { id: .Some(id), ok: true, pressed: .None, controls: .None, changed: .None, pid: .None, cancelled: .None, meter: .None, usage: .None, report: .None, features: .None, question: .None, place: .None, error: .None }
+}
+
+pub fn Reply.failed(id: Option<u64>, code: str, message: str) -> Reply {
+    let error = Fault { code: code.clone(), message: message.clone() }
+    Reply { error: .Some(error), id: id, ok: false, ..Reply.done(0) }
+}
+
+/// A process ID that the system can have.
+pub fn valid_pid(pid: i64) -> Option<i32> {
+    if pid < 1 || pid > 2147483647 { .None } else { .Some(pid.to_i32()) }
+}
+
+/// Reads one request line. Anything that is not exactly a known request is refused.
+/// Also gives the session, if it has one.
+pub fn parse(line: [u8]) -> (u64, Op, Option<str>) fails { Refused } {
+    let r = try { std.json.decode_bytes<Request>(line)? } catch {
+        std.json.Bad { .. } => fail Refused { id: .None, message: "The line is not a valid request." }
+    }
+    let id = r.id
+    let op = try { read_op(r)? } catch { Wrong { message } => fail Refused { id: .Some(id), message: message.clone() } }
+    (id, move op, r.session.clone())
+}
+
+struct Wrong { message: str }
+
+fn read_op(r: Request) -> Op fails { Wrong } {
+    let used = match r.op {
+        "list" | "menus" => "pid,session",
+        "press" => "pid,names,position,session",
+        "type" => "pid,name,search,text,session",
+        "choose" => "pid,path,session",
+        "submit" => "pid,name,search,session",
+        "set" => "pid,name,on,session",
+        "wait" => "pid,name,window,timeout_ms,session",
+        "open" => "app,session",
+        "forget" => "app",
+        "report" => "about,session,last",
+        "record" | "allow" => "call",
+        "task" | "watch" | "stop" | "ping" | "quit" | "usage" => "",
+        _ => fail Wrong { message: "The op is not known." },
+    }
+    let given = [
+        ("pid", r.pid.is_some()), ("names", r.names.is_some()), ("position", r.position.is_some()),
+        ("name", r.name.is_some()), ("search", r.search.is_some()), ("text", r.text.is_some()), ("path", r.path.is_some()), ("on", r.on.is_some()),
+        ("window", r.window.is_some()), ("timeout_ms", r.timeout_ms.is_some()), ("app", r.app.is_some()), ("call", r.call.is_some()),
+        ("session", r.session.is_some()), ("about", r.about.is_some()), ("last", r.last.is_some()),
+    ]
+    for g in given {
+        if g.1 && !used.split(",").contains(g.0) { fail Wrong { message: "${r.op} does not take ${g.0}." } }
+    }
+    if r.session is .Some(s) && !usage.is_session(s) { fail Wrong { message: "session must be a short name without spaces." } }
+    match r.op {
+        "task" => return Op.Task,
+        "watch" => return Op.Watch,
+        "stop" => return Op.Stop,
+        "ping" => return Op.Ping,
+        "quit" => return Op.Quit,
+        "open" => {
+            let app = (r.app ?? "").clone()
+            if app_name_problem(app) is .Some(p) { fail Wrong { message: p.clone() } }
+            return Op.Run { action: Action.Open { app: move app } }
+        }
+        "forget" => {
+            let .Some(app) = r.app else { fail Wrong { message: "forget needs an app." } }
+            return Op.Count { ask: Ask.Forget { app: app.clone() } }
+        }
+        "report" => return Op.Count { ask: Ask.Report { about: read_about(r)? } },
+        "record" | "allow" | "usage" => return Op.Count { ask: parse_ask(r.op, r.call)? },
+        _ => {}
+    }
+    let pid: Option<i32> = match r.pid {
+        .None => .None,
+        .Some(n) => match valid_pid(n) {
+            .Some(p) => .Some(p),
+            .None => fail Wrong { message: "pid must be a positive 32-bit number." },
+        },
+    }
+    if r.op == "list" { return Op.Run { action: Action.List { pid: pid } } }
+    let .Some(p) = pid else { fail Wrong { message: "${r.op} needs a pid." } }
+    if r.op == "menus" { return Op.Run { action: Action.Menus { pid: p } } }
+    if r.op == "wait" { return Op.Run { action: read_wait(r, p)? } }
+    Op.Run { action: Action.Do { pid: p, acts: read_acts(r)? } }
+}
+
+fn read_acts(r: Request) -> Vec<Act> fails { Wrong } {
+    if r.op == "press" {
+        let names: Vec<str> = (r.names ?? []).clone()
+        if names.len() == 0 || names.len() > MAX_NAMES { fail Wrong { message: "press needs 1 to $MAX_NAMES names." } }
+        let .Some(n) = r.position else { return presses(names) }
+        if n == 0 || names.len() != 1 { fail Wrong { message: "position counts from 1 and needs exactly one name." } }
+        return [Act.Press { name: names[0].clone(), position: .Some(n) }]
+    }
+    if r.op == "choose" {
+        let path: Vec<str> = (r.path ?? []).clone()
+        if path.len() < 2 || path.len() > 10 || path.any({ t => t.is_empty() }) {
+            fail Wrong { message: "path needs 2 to 10 names that are not empty." }
+        }
+        return [Act.Choose { path: move path }]
+    }
+    let name = (r.name ?? "").clone()
+    if r.search is .Some(only) && (!only || r.name.is_some()) { fail Wrong { message: "search must be true, and takes no name." } }
+    if name.is_empty() && r.search.is_none() { fail Wrong { message: "${r.op} needs a name." } }
+    if r.op == "type" {
+        let .Some(text) = r.text else { fail Wrong { message: "type needs a text." } }
+        return [Act.Type { field: move name, text: text.clone() }]
+    }
+    if r.op == "submit" { return [Act.Submit { field: move name, search: false }] }
+    let .Some(on) = r.on else { fail Wrong { message: "set needs on." } }
+    [Act.Set { name: move name, on: on }]
+}
+
+fn read_wait(r: Request, pid: i32) -> Action fails { Wrong } {
+    let name = (r.name ?? "").clone()
+    let title = (r.window ?? "").clone()
+    if name.is_empty() == title.is_empty() { fail Wrong { message: "wait needs a name or a window, not both." } }
+    let ms = r.timeout_ms ?? 0
+    if ms == 0 || ms > MAX_WAIT { fail Wrong { message: "timeout_ms must be 1 to $MAX_WAIT." } }
+    let sight = if name.is_empty() { Sight.Window { title: move title } } else { Sight.Control { name: move name } }
+    Action.Wait { pid: pid, sight: move sight, ms: ms }
+}
+
+fn read_about(r: Request) -> usage.About fails { Wrong } {
+    let about = r.about ?? ""
+    if about != "session" && r.session.is_some() { fail Wrong { message: "Only about session takes a session." } }
+    if about != "actions" && r.last.is_some() { fail Wrong { message: "Only about actions takes last." } }
+    match about {
+        "actions" => {
+            let last = r.last ?? 100
+            if last == 0 || last > usage.MAX_LAST { fail Wrong { message: "last must be 1 to ${usage.MAX_LAST}." } }
+            usage.About.Actions { last: last }
+        }
+        "session" => {
+            let .Some(id) = r.session else { fail Wrong { message: "about session needs a session." } }
+            usage.About.Session { id: id.clone() }
+        }
+        "sent" => usage.About.Sent,
+        _ => fail Wrong { message: "about must be actions, session or sent." },
+    }
+}
+
+fn parse_ask(op: str, call: Option<usage.Call>) -> Ask fails { Wrong } {
+    if op == "usage" { return Ask.Summary }
+    let .Some(c) = call else { fail Wrong { message: "$op needs a call." } }
+    let problem = if op == "record" { usage.problem_to_record(c) } else { usage.problem_to_allow(c) }
+    if problem is .Some(p) { fail Wrong { message: p.clone() } }
+    if op == "record" { Ask.Record { call: c.clone() } } else { Ask.Allow { call: c.clone() } }
+}

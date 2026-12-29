@@ -1,0 +1,105 @@
+/// A check on what the model enters in Calculator. Small models press an operator twice or mix up a
+/// number, and Calculator then shows a result all the same.
+namespace brain
+
+fn is_operator(name: str) -> bool { name == "Add" || name == "Subtract" || name == "Multiply" || name == "Divide" }
+
+/// What is in Calculator now. `parts` has numbers and operators in order.
+struct Sum {
+    parts: Vec<str>
+    /// Equals was pressed, so a digit starts a new sum.
+    ended: bool
+    /// False after a key that this does not follow, until the next Clear.
+    known: bool
+}
+
+fn new_sum() -> Sum { Sum { parts: [], ended: false, known: true } }
+
+/// Follows the keys. Gives the first problem that comes before an Equals or between two operators.
+/// `numbers` are those that may be in the sum. If it is empty, any may.
+fn Sum.enter(mut s: Sum, names: Vec<str>, numbers: Vec<str>) -> Option<str> {
+    let problem: Option<str> = .None
+    for name in names {
+        let after_operator = !s.parts.is_empty() && is_operator(s.parts[s.parts.len() - 1])
+        let digit = name == "Point" || (name.len() == 1 && is_digit(name))
+        if name == "Clear" || name == "All Clear" { s = new_sum(); continue }
+        if s.known && problem.is_none() && after_operator && (name == "Equals" || is_operator(name)) {
+            problem = .Some("$name can't follow ${s.parts[s.parts.len() - 1]}.")
+        }
+        if digit {
+            if s.ended { s = Sum { parts: [], ended: false, known: s.known } }
+            let key = if name == "Point" { "." } else { name.clone() }
+            if s.parts.is_empty() || after_operator { s.parts.push(if key == "." { "0." } else { key.clone() }) }
+            else { let last = s.parts.len() - 1; s.parts[last] = "${s.parts[last]}$key" }
+        } else if is_operator(name) {
+            if s.ended { s = Sum { parts: ["the result"], ended: false, known: s.known } }
+            s.parts.push(name.clone())
+        } else if name == "Equals" {
+            if s.known && problem.is_none() && !numbers.is_empty() && !s.ended {
+                for p in s.parts {
+                    if problem.is_none() && is_digit(p) && !numbers.contains(p) { problem = .Some("The number $p is not in REQUEST.") }
+                }
+            }
+            s.ended = true
+        } else { s.known = false }
+    }
+    problem
+}
+
+/// What to do about a problem. `s` is the sum before the refused keys.
+fn Sum.advice(s: Sum) -> str {
+    if s.parts.is_empty() || s.ended { return " Nothing was pressed. Enter the whole sum again." }
+    " Nothing was pressed. Calculator still holds: ${std.text.join(s.parts, " ")}. Press Clear and enter the whole sum again."
+}
+
+fn is_digit(text: str) -> bool { !text.is_empty() && std.bytes.of_str(text)[0] >= '0' && std.bytes.of_str(text)[0] <= '9' }
+
+/// The numbers in a request and in the window. Gives none if the request has fewer than two in
+/// digits, because "five times 8" is right too. A comma can be part of a number or stand between two.
+fn numbers_for(request: str, items: Vec<control.Item>) -> Vec<str> {
+    let out = numbers_in(request)
+    if out.len() < 2 { return [] }
+    for i in items { if i.role == "AXStaticText" { for n in numbers_in(i.name) { out.push(n.clone()) } } }
+    out
+}
+
+fn numbers_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in "$text ".chars() {
+        if (c >= '0' && c <= '9') || c == '.' || c == ',' { word.push_scalar(c); continue }
+        if word.is_empty() { continue }
+        let forms = word.split(",").map({ p => p.clone() })
+        if forms.len() > 1 { forms.push(word.replace(",", "")); forms.push(word.replace(",", ".")) }
+        for f in forms {
+            let n = std.text.trim_matches(if f.starts_with(".") { "0$f" } else { f.clone() }, " ")
+            let clean = if n.ends_with(".") { n[0..n.len() - 1].clone() } else { n.clone() }
+            if is_digit(clean) && !out.contains(clean) { out.push(clean.clone()) }
+        }
+        word = ""
+    }
+    out
+}
+
+const NOT_ENTERED: str = "No number was pressed in Calculator yet. WINDOW can show an old result. Enter the whole sum from REQUEST."
+
+const NUMBER_WORDS: str = " zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million "
+
+/// True if a request holds two numbers in digits, or an operation between two numbers, such as "five times 8".
+fn is_sum(request: str) -> bool {
+    let count: u64 = 0
+    let inside = false
+    for c in request.chars() {
+        let digit = c >= '0' && c <= '9'
+        if digit && !inside { count = count + 1 }
+        // "3.5" and "1,200" are one number.
+        inside = digit || (inside && (c == '.' || c == ','))
+    }
+    let words = std.text.trim(plain_words(request)).replace("divided by", "over").replace("multiplied by", "times").split(" ")
+    for i in 1..words.len() {
+        if i + 1 < words.len() && " plus minus times over ".contains(" ${words[i]} ") && is_number(words[i - 1]) && is_number(words[i + 1]) { return true }
+    }
+    count > 1
+}
+
+fn is_number(word: str) -> bool { is_digit(word) || (!word.is_empty() && NUMBER_WORDS.contains(" $word ")) }

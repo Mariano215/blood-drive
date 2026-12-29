@@ -1,0 +1,33 @@
+namespace mac_desktop
+
+test "text survives the trip through CFString" {
+    provide { Sys, std.sys.SystemFs } {
+        for text in ["", "AXButton", "5 × 8 = 40", "a\0b", "🩸"] {
+            let r = new_string(text)
+            defer Cf.release(r)
+            assert text_of(r) == text
+        }
+    }
+}
+
+test "a value that isn't a string reads as empty text" {
+    provide { Sys, std.sys.SystemFs } {
+        let list = Cf.window_list(ON_SCREEN, 0)
+        assert list.is_some()
+        let windows = created(list)
+        defer Cf.release(windows)
+        assert text_of(windows) == ""
+    }
+}
+
+test "names split into an array in order" {
+    provide { Sys, std.sys.SystemFs } {
+        let names = new_names(KEYS)
+        defer Cf.release(names)
+        assert Cf.array_count(names) == 6
+        assert text_at(names, 0) == "AXRole"
+        assert text_at(names, 5) == "AXEnabled"
+        assert name_in(names) == "AXTitle"
+        assert children_in(names).is_none()
+    }
+}

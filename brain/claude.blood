@@ -1,0 +1,76 @@
+/// Claude, over Anthropic's Messages API. The program in claude/main.swift makes the call and holds the
+/// key. This has the request and reads the answer. The sources are in docs/brain.md.
+namespace brain
+
+/// The program beside the app's own program file.
+pub const HELPER: str = "blood-drive-claude"
+/// The most that one answer may cost, in tokens. Thinking counts too. An action needs about 100.
+const MAX_OUTPUT: u64 = 4000
+/// The longest request, in bytes. Haiku 5.5 costs five times as much from 100,000 tokens on. A token has at
+/// least one byte, and Anthropic adds a little for the shape of the answer.
+const MAX_INPUT: u64 = 90000
+const ADD_KEY: str = "security add-generic-password -U -s blood-drive-anthropic -a \"$$USER\" -w"
+
+fn claude_request(model: str, system: str, prompt: str, must_end: bool) -> str {
+    // Anthropic wants to hear that no other field may come.
+    let shape = (if must_end { END_SHAPE } else { SHAPE }).replace("\"required\"", "\"additionalProperties\":false,\"required\"")
+    "{\"model\":${text_json(model)},\"max_tokens\":$MAX_OUTPUT,\"system\":${text_json(system)},\"messages\":[{\"role\":\"user\",\"content\":${text_json(prompt)}}],\"output_config\":{\"effort\":\"low\",\"format\":{\"type\":\"json_schema\",\"schema\":$shape}}}"
+}
+
+/// Reads what the helper wrote: one word, a new line and a text.
+fn read_claude(bytes: std.bytes.Bytes) -> Said fails { BadReply } {
+    let all = bytes.to_str() ?? ""
+    let word = all.split("\n")[0].clone()
+    if word.len() == all.len() { fail BadReply { message: "The program that calls Claude ended without an answer.", sent: true } }
+    let text = all[word.len() + 1..all.len()]
+    match word {
+        "200" => {}
+        "no_key" => fail BadReply { message: "There is no usable Claude key in the Keychain. Add it with: $ADD_KEY. It asks for the key, so the key is not in the command.", sent: false },
+        "no_access" => fail BadReply { message: "macOS did not give Blood Drive the Claude key from the Keychain.", sent: false },
+        "offline" => fail BadReply { message: "Anthropic can't be reached. $text", sent: false },
+        "lost" => fail BadReply { message: "The connection to Anthropic broke. $text", sent: true },
+        "timeout" => fail BadReply { message: "Claude took too long.", sent: true },
+        "too_long" => fail BadReply { message: "Claude's answer is too long.", sent: true },
+        "401" => fail BadReply { message: "Anthropic refused the Claude key. Replace it with: $ADD_KEY", sent: false },
+        "429" => fail BadReply { message: "Anthropic refused the call, because a limit of your Anthropic account is reached. ${reason(text)}", sent: false },
+        "529" => fail BadReply { message: "Anthropic has too much to do now. Try again later.", sent: false },
+        _ => fail BadReply { message: "Anthropic refused the call (status $word). ${reason(text)}", sent: !word.starts_with("3") && !word.starts_with("4") },
+    }
+    let unreadable = "Claude gave an answer that can't be read."
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail BadReply { message: unreadable, sent: true } }
+    let units: Vec<usage.Units> = []
+    if v.get_view("usage") is .Some(u) {
+        // Blood Drive asks for no cache. If Anthropic writes one all the same, its price is unknown here.
+        for pair in [("input_tokens", "input_text"), ("cache_read_input_tokens", "cached_text"), ("cache_creation_input_tokens", "other"), ("output_tokens", "output_text")] {
+            if u.get_view(pair.0) is .Some(n) { if n.as_u64() is .Some(count) { units.push(usage.Units { kind: pair.1.clone(), count: count }) } }
+        }
+    }
+    let answer = ""
+    if v.get_view("content") is .Some(blocks) {
+        for i in 0..blocks.len() {
+            if blocks.at_view(i) is .Some(b) { if text_at(b, "type") == "text" { answer.push(text_at(b, "text")) } }
+        }
+    }
+    let problem: Option<str> = match text_at(v, "stop_reason") {
+        "end_turn" => if answer.is_empty() || !is_counted(units) { .Some(unreadable) } else { .None },
+        "max_tokens" => .Some("Claude's answer is too long."),
+        "refusal" => .Some("Claude refused to do this."),
+        _ => .Some(unreadable),
+    }
+    Said { text: answer, units: units, problem: problem }
+}
+
+fn text_at(v: std.json.Value, key: str) -> str {
+    if v.is_object() { if v.get_view(key) is .Some(x) { return x.as_str() ?? "" } }
+    ""
+}
+
+/// Anthropic's own words about an error, not too many.
+fn reason(text: str) -> str {
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    if !v.is_object() { return "" }
+    let said = if v.get_view("error") is .Some(e) { text_at(e, "message") } else { "" }
+    let out = ""
+    for c in said.chars() { if out.len() < 300 { out.push_scalar(c) } }
+    out
+}

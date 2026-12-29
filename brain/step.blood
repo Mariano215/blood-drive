@@ -1,0 +1,173 @@
+/// What the model may answer, and the checks on it. Nothing here trusts the model or the screen.
+namespace brain
+
+/// The answer as JSON. The fields are those of docs/protocol.md, plus `answer`.
+@derive(std.Json)
+struct Choice {
+    op: str
+    app: Option<str>
+    names: Option<Vec<str>>
+    position: Option<u64>
+    name: Option<str>
+    text: Option<str>
+    path: Option<Vec<str>>
+    on: Option<bool>
+    window: Option<str>
+    answer: Option<str>
+}
+
+/// The same as a JSON schema. The model server keeps the model to it if it can.
+const SHAPE: str = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"open\",\"press\",\"type\",\"submit\",\"choose\",\"set\",\"wait\",\"done\",\"fail\"]},\"app\":{\"type\":\"string\"},\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"position\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"on\":{\"type\":\"boolean\"},\"window\":{\"type\":\"string\"},\"answer\":{\"type\":\"string\"}},\"required\":[\"op\"]}"
+
+/// The same for a model that may only end the task.
+const END_SHAPE: str = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"done\",\"fail\"]},\"answer\":{\"type\":\"string\"}},\"required\":[\"op\",\"answer\"]}"
+
+/// How long `wait` waits, in milliseconds.
+const WAIT_TIME: u64 = 5000
+
+enum Step { Do { request: control.Request }, Done { answer: str }, Fail { answer: str } }
+
+struct Wrong { message: str }
+
+/// What the brain knows about the app it works in.
+struct Screen { pid: Option<i64>, items: Vec<control.Item>, menus: Vec<Vec<str>> }
+
+fn read_step(text: str, screen: Screen) -> Step fails { Wrong } {
+    // Some models put the object in a code block.
+    let start = text.split("{")[0].len()
+    let c = try { std.json.decode<Choice>(std.text.trim_matches(std.text.trim(text[start..text.len()]), "`\n "))? } catch {
+        std.json.Bad { .. } => fail Wrong { message: "The answer was not one JSON object with the known fields." }
+    }
+    let answer = (c.answer ?? "").clone()
+    if c.op == "done" || c.op == "fail" {
+        if answer.is_empty() { fail Wrong { message: "${c.op} needs an answer." } }
+        return if c.op == "done" { Step.Done { answer: move answer } } else { Step.Fail { answer: move answer } }
+    }
+    let r = control.new_request(c.op)
+    match c.op {
+        "open" => { r.app = c.app.clone() }
+        "press" => {
+            // Some models put empty names between the others.
+            r.names = .Some((c.names ?? []).filter({ n => !n.is_empty() }).map({ n => n.clone() }))
+            r.position = c.position
+            // Small models press menu items. The safety question sees the menu item all the same.
+            let names = (r.names ?? []).clone()
+            if menu_for(names, screen)? is .Some(path) { r = control.new_request("choose"); r.path = .Some(path.clone()) }
+            else if is_menu(names, screen) { fail Wrong { message: no_path(names) } }
+        }
+        "type" => { r.name = c.name.clone(); r.text = c.text.clone() }
+        "submit" => { r.name = c.name.clone() }
+        "choose" => { r.path = .Some((menu_for(c.path ?? [], screen)? ?? (c.path ?? [])).clone()) }
+        "set" => { r.name = c.name.clone(); r.on = c.on }
+        "wait" => { r.name = c.name.clone(); r.window = c.window.clone(); r.timeout_ms = .Some(WAIT_TIME) }
+        // The socket knows more, such as stop and allow. The model may not use those.
+        _ => fail Wrong { message: "op must be open, press, type, submit, choose, set, wait, done or fail." },
+    }
+    if c.op != "open" {
+        if screen.pid.is_none() { fail Wrong { message: "No app is open yet. Use open first." } }
+        r.pid = screen.pid
+    }
+    // The server's own rules, so that both agree on what is a complete request.
+    try { let _ = control.parse(std.bytes.of_str(std.json.encode<control.Request>(r)))? } catch { control.Refused { message, .. } => fail Wrong { message: message.clone() } }
+    if target_problem(r, screen) is .Some(p) { fail Wrong { message: p.clone() } }
+    Step.Do { request: move r }
+}
+
+/// The full menu path that these names mean, if no button has the first name. They may leave out
+/// levels, if only one item fits. Three dots count as "…".
+fn menu_for(names: Vec<str>, screen: Screen) -> Option<Vec<str>> fails { Wrong } {
+    if names.is_empty() || screen.items.any({ i => i.role == "AXButton" && i.name == names[0] }) { return .None }
+    let wanted = names.map({ n => n.replace("...", "…") })
+    if screen.menus.any({ m => m == wanted }) { return .Some(wanted) }
+    let found = screen.menus.filter({ m => m.len() > 1 && leads_to(wanted, m) })
+    if found.len() == 1 { return .Some(found[0].clone()) }
+    if found.len() > 1 {
+        let all = found.map({ m => std.json.encode<Vec<str>>(m) })
+        all.truncate(5)
+        fail Wrong { message: "More than one menu item fits. Use one full path with choose: ${std.text.join(all, ", ")}." }
+    }
+    .None
+}
+
+/// True if these names start in a menu and not at a button.
+fn is_menu(names: Vec<str>, screen: Screen) -> bool {
+    !names.is_empty() && !screen.items.any({ i => i.role == "AXButton" && i.name == names[0] }) && screen.menus.any({ m => m.contains(names[0]) })
+}
+
+fn no_path(names: Vec<str>) -> str { "The menus have no item with the path ${std.json.encode<Vec<str>>(names)}." }
+
+/// True if `names` is `path` with some levels left out. The item itself must be there.
+fn leads_to(names: Vec<str>, path: Vec<str>) -> bool {
+    if names[names.len() - 1] != path[path.len() - 1] { return false }
+    let at: u64 = 0
+    for p in path { if at < names.len() && names[at] == p { at = at + 1 } }
+    at == names.len()
+}
+
+/// The target must be in the latest list. `wait` is for what is not there yet, and changes nothing.
+fn target_problem(r: control.Request, screen: Screen) -> Option<str> {
+    if r.names is .Some(names) {
+        for name in names {
+            let count: u64 = 0
+            for i in screen.items { if i.role == "AXButton" && i.name == name { count = count + 1 } }
+            if count == 0 { return .Some("No button in the window has the name ${text_json(name)}.") }
+            if (r.position ?? 1) > count { return .Some("Only $count buttons have the name ${text_json(name)}.") }
+        }
+    }
+    if r.op == "type" || r.op == "submit" || r.op == "set" {
+        let name = r.name ?? ""
+        let text = r.op != "set"
+        let fits = screen.items.any({ i => (if text { is_field(i.role) } else { is_switch(i.role) }) && (i.target ?? i.name) == name })
+        let there = screen.items.filter({ i => if text { is_field(i.role) } else { is_switch(i.role) } }).map({ i => quoted(i.target ?? i.name, 40) })
+        there.truncate(5)
+        if !fits { return .Some("No ${if text { "text field" } else { "checkbox" }} in the window has the name ${text_json(name)}. There is: ${if there.is_empty() { "none" } else { std.text.join(there, ", ") }}.") }
+    }
+    if r.path is .Some(path) && !screen.menus.any({ m => m == path }) { return .Some(no_path(path)) }
+    .None
+}
+
+/// Gives the only search field in the window the name "Search", if it has none and no other field has that one.
+fn name_search(mut items: Vec<control.Item>) -> bool {
+    if items.filter({ i => i.search ?? false }).len() != 1 || items.any({ i => is_field(i.role) && (i.target ?? i.name) == UNNAMED }) { return false }
+    for i in 0..items.len() {
+        if (items[i].search ?? false) && items[i].target == .Some("") { items[i].target = .Some(UNNAMED); return true }
+    }
+    false
+}
+
+const UNNAMED: str = "Search"
+
+/// The same request, but the server finds the field by its role.
+fn by_role(r: control.Request) -> control.Request {
+    if (r.op == "type" || r.op == "submit") && r.name == .Some(UNNAMED) { control.Request { name: .None, search: .Some(true), ..r.clone() } } else { r.clone() }
+}
+
+fn is_field(role: str) -> bool { role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" }
+
+fn is_switch(role: str) -> bool { role == "AXCheckBox" || role == "AXRadioButton" }
+
+/// Turns a list with depths into full paths.
+fn paths(items: Vec<control.Item>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let at: Vec<str> = []
+    for i in items {
+        while at.len() > i.depth { at.truncate(i.depth) }
+        at.push(i.name.clone())
+        out.push(at.clone())
+    }
+    out
+}
+
+/// What the terminal shows for a step. Typed text is private, so it is not shown.
+fn shown(r: control.Request) -> str {
+    let name = text_json(r.name ?? r.window ?? "")
+    match r.op {
+        "open" => "open ${text_json(r.app ?? "")}",
+        "press" => "press ${std.text.join((r.names ?? []).map({ n => text_json(n) }), ", ")}",
+        "type" => "type in $name",
+        "submit" => "press Return in $name",
+        "choose" => "choose ${std.text.join((r.path ?? []).map({ n => text_json(n) }), " > ")}",
+        "set" => "turn $name ${if r.on ?? false { "on" } else { "off" }}",
+        _ => "wait for $name",
+    }
+}

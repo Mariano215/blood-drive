@@ -1,0 +1,119 @@
+/// What the user sees: today and this month, by model and purpose.
+namespace usage
+
+@derive(std.Json)
+pub struct Row {
+    pub provider: str
+    pub model: str
+    pub purpose: str
+    pub calls: u64
+    pub failed: u64
+    /// Calls without counts from the provider. Their units are the most that they can have used.
+    pub estimates: u64
+    pub units: Vec<Units>
+    /// Null if no call had a known price.
+    pub cost_nanodollars: Option<u64>
+    pub unknown_price: u64
+    /// The cost in words.
+    pub cost: str
+    /// The mean, if any call reported it.
+    pub response_ms: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Period {
+    pub from: str
+    pub cost_nanodollars: u64
+    pub unknown_price: u64
+    pub cost: str
+    pub models: Vec<Row>
+}
+
+@derive(std.Json)
+pub struct Summary {
+    /// Always true. The provider's bill decides.
+    pub estimated: bool
+    pub today: Period
+    pub month: Period
+    pub limits: Limits
+    /// How long details are kept: "off", "30_days", "forever" or "unknown".
+    pub records: str
+    pub skipped_lines: u64
+    /// Why a file of the user is not in use.
+    @std.Json(omit_empty) pub warning: Option<str>
+}
+
+pub fn summarize(l: Ledger, spent: Spending, limits: Limits, keep: Keep, warning: Option<str>, day: str) -> Summary {
+    let month = month_of(day)
+    Summary {
+        estimated: true, today: period(l, spent.on(l, day), day), month: period(l, spent.on(l, month), "$month-01"),
+        limits: limits.clone(), records: keep.shown(), skipped_lines: l.skipped, warning: warning.clone(),
+    }
+}
+
+/// `spent` is the whole cost, also of calls without details.
+fn period(l: Ledger, spent: DayCost, from: str) -> Period {
+    let sums: Vec<Line> = []
+    for line in l.lines {
+        if !line.day.starts_with(spent.day) { continue }
+        let same = sums.find_index({ s => s.model == line.model && s.provider == line.provider && s.purpose == line.purpose })
+        let .Some(i) = same else { sums.push(line.clone()); continue }
+        sums[i].calls = sums[i].calls + line.calls
+        sums[i].failed = sums[i].failed + line.failed
+        sums[i].estimates = sums[i].estimates + line.estimates
+        add_units(mut sums[i].units, line.units)
+        sums[i].cost = plus(sums[i].cost, line.cost)
+        sums[i].unknown = sums[i].unknown + line.unknown
+        sums[i].response_ms = plus(sums[i].response_ms, line.response_ms)
+        sums[i].responses = sums[i].responses + line.responses
+    }
+    let cost = spent.cost_nanodollars
+    let unknown = spent.unknown_price
+    let models: Vec<Row> = []
+    for s in sums {
+        let nothing_known = s.unknown > 0 && s.cost == 0
+        models.push(Row {
+            provider: s.provider.clone(), model: s.model.clone(), purpose: s.purpose.clone(),
+            calls: s.calls, failed: s.failed, estimates: s.estimates, units: s.units.clone(),
+            cost_nanodollars: if nothing_known { .None } else { .Some(s.cost) }, unknown_price: s.unknown,
+            cost: if is_local(s.provider, s.model) { "no usage fee" } else { in_words(s.cost, s.unknown) },
+            response_ms: if s.responses == 0 { .None } else { .Some(s.response_ms / s.responses) },
+        })
+    }
+    Period { from: from.clone(), cost_nanodollars: cost, unknown_price: unknown, cost: in_words(cost, unknown), models: models }
+}
+
+/// A cost with its limits of knowledge: an unknown price never looks like zero.
+pub fn in_words(cost: u64, unknown: u64) -> str {
+    if unknown == 0 { return "${show_dollars(cost)} estimated" }
+    if cost == 0 { return "price unknown" }
+    "${show_dollars(cost)} estimated, plus $unknown reports with an unknown price"
+}
+
+/// The summary as text for a person.
+pub fn Summary.text(s: Summary) -> str {
+    let out = ""
+    for p in [("Today", s.today.clone()), ("This month", s.month.clone())] {
+        out.push("${p.0}: ${p.1.cost}\n")
+        for r in p.1.models {
+            out.push("  ${r.provider} ${r.model}, ${r.purpose}: ${r.cost}. Calls: ${r.calls}, failed: ${r.failed}.")
+            out.push(show_estimates(r.estimates))
+            if r.response_ms is .Some(ms) { out.push(" Mean response: $ms ms.") }
+            for u in r.units { if u.count > 0 { out.push(" ${u.kind}: ${u.count}.") } }
+            out.push("\n")
+        }
+    }
+    if s.records == "off" || s.records == "unknown" { out.push("Records are off, so there are only sums.\n") }
+    out.push("Limits: ${show_limit(s.limits.task)} a task, ${show_limit(s.limits.day)} a day, ${show_limit(s.limits.month)} a month.\n")
+    if s.skipped_lines > 0 { out.push("Damaged lines that were skipped: ${s.skipped_lines}.\n") }
+    if s.warning is .Some(w) { out.push("$w\n") }
+    out.push("These are estimates. The bill of the provider decides.\n")
+    out
+}
+
+fn show_estimates(n: u64) -> str { if n == 0 { "" } else { " Calls without counts, so estimated high: $n." } }
+
+fn show_limit(text: Option<str>) -> str {
+    let .Some(t) = text else { return "none" }
+    show_dollars(parse_dollars(t) ?? 0)
+}

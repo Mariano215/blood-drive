@@ -1,0 +1,33 @@
+/// On which days the app ran with records on, and on which they were off for some time. Without
+/// this, a day without a report could look like a day on which nothing left this Mac.
+namespace usage
+
+const DAYS: str = "record-days.json"
+
+@derive(std.Json, Eq)
+struct Days { on: Vec<str>, off: Vec<str> }
+
+/// A missing or damaged file starts with today as a day that is not fully known.
+fn read_days(dir: str, today: str) -> Days needs { std.sys.Fs } fails { std.sys.IoError } {
+    let unknown = Days { on: [], off: [today.clone()] }
+    let path = std.path.join(dir, DAYS)
+    if !std.sys.Fs.exists(path)? { return unknown }
+    try { std.json.decode<Days>(std.sys.Fs.read_text(path)?)? } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => unknown
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+/// Later than every day.
+const ALL_DAYS: str = "9999-12-31"
+
+/// Notes that records are on or off now. Details from before the day `known_from` are gone or in doubt,
+/// so nobody can call one of those days quiet later. The caller has the lock.
+fn mark_day(dir: str, today: str, on: bool, known_from: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = read_days(dir, today)?
+    let old = d.clone()
+    d.on.retain { x => x >= known_from }
+    if on { if !d.on.contains(today) { d.on.push(today.clone()) } } else if !d.off.contains(today) { d.off.push(today.clone()) }
+    let path = std.path.join(dir, DAYS)
+    if d != old || !std.sys.Fs.exists(path)? { replace_file(path, std.bytes.of_str(std.json.encode<Days>(d)))? }
+}

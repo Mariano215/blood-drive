@@ -1,0 +1,7 @@
+/// Turns a plain English request into actions, one at a time. It acts only through the control
+/// socket, so the app's safety question always applies. See docs/brain.md.
+Package {
+    name: "brain"
+    version: "0.1.0"
+    deps: [Dep { name: "control" }, Dep { name: "usage" }]
+}

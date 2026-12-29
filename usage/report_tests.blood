@@ -1,0 +1,276 @@
+namespace usage
+
+fn fresh() -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/d")?
+    Store.new("/d")
+}
+
+fn setting(value: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("/d/settings.json", "{\"keep_records\":$value,\"voice\":\"alba\"}")? }
+
+fn there(name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("/d/$name") ?? false }
+
+fn read(name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/d/$name") ?? "" }
+
+fn deed(session: str, done: u64) -> Deed { Deed { session: .Some(session.clone()), app: .Some("Notes"), done: done, ..Deed.new("press", .None) } }
+
+fn state(mut s: Store, day: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for d in s.report(About.Sent)?.days ?? [] { if d.day == day { return d.state.clone() } }
+    "absent"
+}
+
+test "off keeps no details, removes the old ones, and the limits still work" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        let s = fresh()?
+        let _ = s.record(total(units("audio_seconds", 600)))?
+        s.note(deed("s1", 1))?
+        assert there(RECORDS) && there(DEEDS)
+        setting("\"off\"")?
+        s.note(deed("s1", 1))?
+        assert !there(RECORDS) && !there(DEEDS)
+        // The session goes on: only the new part counts.
+        let m = s.record(total(units("audio_seconds", 1200)))?
+        assert m.day_nanodollars == 1800000000 && m.limit == "near" && m.session_nanodollars == .Some(1800000000) && m.task_nanodollars == .Some(1800000000)
+        assert !there(RECORDS)
+        assert s.record(total(units("audio_seconds", 1400)))?.limit == "reached"
+        let again = Store.new("/d")
+        assert again.allow(call("gemini-live-1", []))?.limit == "reached"
+        assert again.summary()?.today.cost_nanodollars == 2100000000 && again.summary()?.today.models.is_empty()
+        assert again.report(About.Session { id: "s1" })?.receipt.is_some()
+        if again.report(About.Session { id: "s1" })?.receipt is .Some(r) { assert !r.recorded && r.cost == "not recorded" && r.actions.is_none() }
+        assert state(mut again, "2026-12-29")? == "not_recorded"
+        s.set_limit("task", .Some("2.05"))?
+        s.set_limit("day", .None)?
+        assert again.allow(call("gemini-live-1", []))?.limit == "reached"
+    }
+}
+
+test "the month's sum has day 1 on day 31, when its details are gone" {
+    provide { std.sys.MemFs } {
+        let s = fresh()?
+        s.set_limit("month", .Some("1"))?
+        provide { At("2027-01-01T17:00:00Z", NEW_YORK) } { let _ = s.record(total(units("audio_seconds", 600)))?; s.note(deed("s1", 1))? }
+        // An older version wrote no sums. The details have them until they go.
+        std.sys.Fs.remove("/d/spending.json")?
+        provide { At("2027-01-31T16:00:00Z", NEW_YORK) } { let x = Store.new("/d"); assert x.report(About.Actions { last: 9 })?.actions is .Some(a) && a.len() == 1 }
+        provide { At("2027-01-31T18:00:00Z", NEW_YORK) } {
+            let later = Store.new("/d")
+            let m = later.record(Call { session: .Some("s2"), ..total(units("audio_seconds", 100)) })?
+            assert m.month_nanodollars == 1050000000 && m.limit == "reached" && m.day_nanodollars == 150000000
+            assert !read(RECORDS).contains("s1\"") && read(RECORDS).contains("s2") && !there(DEEDS)
+            assert later.summary()?.month.cost_nanodollars == 1050000000
+        }
+        // A new month starts at zero.
+        provide { At("2027-02-01T18:00:00Z", NEW_YORK) } { let x = Store.new("/d"); assert x.allow(call("gemini-live-1", []))?.month_nanodollars == 0 }
+    }
+}
+
+test "forever keeps all, and a wrong setting keeps the old and adds nothing" {
+    provide { std.sys.MemFs } {
+        let s = fresh()?
+        setting("\"forever\"")?
+        provide { At("2026-01-01T17:00:00Z", NEW_YORK) } { s.note(deed("s1", 1))? }
+        provide { At(NOON, NEW_YORK) } {
+            s.note(deed("s1", 1))?
+            let two = read(DEEDS)
+            assert two.lines().len() == 2
+            for bad in ["\"never\"", "5", "null", "\"30\"", "[]"] {
+                setting(bad)?
+                s.note(deed("s1", 1))?
+                let _ = s.record(total(units("audio_seconds", 60)))?
+                assert read(DEEDS) == two && !there(RECORDS)
+                let x = Store.new("/d")
+                let r = x.report(About.Actions { last: 9 })?
+                assert r.records == "unknown" && r.warning.is_some()
+            }
+            std.sys.write_text("/d/settings.json", "{\"keep_records\":\"forever\"")?
+            s.note(deed("s1", 1))?
+            assert read(DEEDS) == two
+            setting("\"30_days\"")?
+            s.note(deed("s1", 1))?
+            assert read(DEEDS).lines().len() == 2 && !read(DEEDS).contains("2026-01-01")
+        }
+    }
+}
+
+// control_test.py kills the app in the middle of a cleanup.
+test "a cleanup keeps damaged lines in their place and removes what a crash left" {
+    provide { std.sys.MemFs } {
+        let s = fresh()?
+        provide { At("2026-11-01T17:00:00Z", NEW_YORK) } { s.note(deed("old", 1))?; let _ = s.record(total(units("audio_seconds", 60)))? }
+        provide { At(NOON, NEW_YORK) } {
+            // Damaged lines go with the line before them.
+            std.sys.write_text("/d/actions.jsonl", "${read(DEEDS)}junk\n${std.json.encode<Deed>(Deed { at: "2026-12-28T17:00:00Z", ..deed("new", 1) })}\nnew junk\n{\"at\":\"2026")?
+            // A crash leaves its new file behind.
+            std.sys.write_text("/d/.actions.jsonl.blood-tmp-1-2", "part")?
+            std.sys.write_text("/d/.other.blood-tmp-1-2", "not ours")?
+            let again = Store.new("/d")
+            again.note(deed("next", 1))?
+            let lines = read(DEEDS).lines()
+            assert lines.len() == 4 && lines[0].contains("\"new\"") && lines[1] == "new junk" && lines[2] == "{\"at\":\"2026" && lines[3].contains("\"next\"")
+            assert !there(RECORDS) && !there(".actions.jsonl.blood-tmp-1-2") && there(".other.blood-tmp-1-2")
+        }
+    }
+}
+
+test "damaged sums stop cloud calls until the user starts again" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        let s = fresh()?
+        let _ = s.record(total(units("audio_seconds", 60)))?
+        std.sys.write_text("/d/spending.json", "{\"days\":")?
+        let m = s.allow(call("gemini-live-1", []))?
+        assert m.limit == "reached" && (m.warning ?? "").contains("spending.json")
+        assert s.allow(Call { provider: "local", ..call("qwen", []) })?.limit == "ok"
+        assert s.summary()?.warning.is_some()
+        s.delete()?
+        assert s.allow(call("gemini-live-1", []))?.limit == "ok" && !there(RECORDS)
+    }
+}
+
+test "the receipt joins the two logs by the session" {
+    provide { std.sys.MemFs } {
+        let s = fresh()?
+        provide { At("2026-12-29T17:00:00Z", NEW_YORK) } { s.note(deed("s1", 2))?; s.note(deed("xs1", 9))? }
+        provide { At("2026-12-29T17:03:10Z", NEW_YORK) } { let _ = s.record(total(units("audio_seconds", 60)))?; s.note(deed("s1", 1))? }
+        provide { At("2026-12-29T17:04:00Z", NEW_YORK) } {
+            let r = s.report(About.Session { id: "s1" })?
+            assert r.receipt is .Some(x) && x.seconds == .Some(190) && x.actions == .Some(3) && x.cost_nanodollars == .Some(90000000)
+            assert r.text() == "Session s1: 3.1 minutes, 3 actions, $$0.0900 estimated.\n"
+            // One report of ten minutes is ten minutes.
+            let _ = s.record(Call { session: .Some("s2"), ..total(units("audio_seconds", 600)) })?
+            assert s.report(About.Session { id: "s2" })?.receipt is .Some(x) && x.seconds == .Some(600) && x.actions == .Some(0)
+            assert s.report(About.Session { id: "nope" })?.text() == "Session nope: not recorded.\n"
+        }
+    }
+}
+
+test "what left this Mac: sent, nothing reported and not recorded are three things" {
+    provide { std.sys.MemFs } {
+        let s = fresh()?
+        let local = Call { provider: "local", ..call("qwen", units("input_text", 5)) }
+        // The app can have run without records before, so the first day is not fully known.
+        provide { At("2026-12-20T17:00:00Z", NEW_YORK) } { let _ = s.record(local)?; assert state(mut s, "2026-12-20")? == "not_recorded" }
+        provide { At("2026-12-21T17:00:00Z", NEW_YORK) } { let _ = s.record(local)?; assert state(mut s, "2026-12-21")? == "none_reported" }
+        provide { At("2026-12-22T17:00:00Z", NEW_YORK) } { let _ = s.record(total(units("audio_seconds", 90)))?; let _ = s.record(call("gemini-live-1", units("input_audio", 7)))? }
+        provide { At("2026-12-23T17:00:00Z", NEW_YORK) } { s.clean()?; setting("\"off\"")? }
+        // Off until after midnight, and noticed only when it was on again.
+        provide { At("2026-12-23T18:00:00Z", NEW_YORK) } { s.clean()? }
+        provide { At("2026-12-24T05:20:00Z", NEW_YORK) } { setting("\"30_days\"")?; s.clean()?; assert state(mut s, "2026-12-24")? == "not_recorded" }
+        provide { At("2026-12-26T17:00:00Z", NEW_YORK) } {
+            s.clean()?
+            assert state(mut s, "2026-12-23")? == "not_recorded"
+            // The app did not run.
+            assert state(mut s, "2026-12-25")? == "absent"
+            assert state(mut s, "2026-12-26")? == "none_reported"
+            // Off removed the details of the day, so it can't be called quiet.
+            assert state(mut s, "2026-12-22")? != "none_reported"
+            let _ = s.record(Call { session: .Some("s9"), ..total(units("audio_seconds", 90)) })?
+            let _ = s.record(call("gemini-live-1", units("input_audio", 7)))?
+            let text = s.report(About.Sent)?.text()
+            assert text.contains("2026-12-26: google gemini-live-duplex-1, connected for 1 min 30 s, also in silence.")
+            assert text.contains("2026-12-26: google gemini-live-1, connected time not reported. input_audio: 7.")
+            assert text.contains("2026-12-24: not recorded") && !text.contains("nothing\n")
+            s.delete()?
+            assert state(mut s, "2026-12-26")? == "not_recorded"
+        }
+        provide { At("2026-12-27T17:00:00Z", NEW_YORK) } {
+            let _ = s.record(local)?
+            assert state(mut s, "2026-12-27")? == "none_reported"
+            // A line that can't be read could be a cloud call.
+            std.sys.write_text("/d/model-usage.jsonl", "${read(RECORDS)}junk\n")?
+            assert state(mut s, "2026-12-27")? == "not_recorded"
+        }
+    }
+}
+
+test "a day whose details are gone is never quiet" {
+    provide { std.sys.MemFs } {
+        let s = fresh()?
+        provide { At("2026-11-01T17:00:00Z", NEW_YORK) } { s.clean()? }
+        provide { At("2026-11-02T17:00:00Z", NEW_YORK) } { let _ = s.record(total(units("audio_seconds", 90)))? }
+        provide { At("2026-11-20T17:00:00Z", NEW_YORK) } { s.clean()?; std.sys.write_text("/d/model-usage.jsonl", "${read(RECORDS)}torn\n")? }
+        provide { At("2026-11-28T17:00:00Z", NEW_YORK) } { s.clean()?; let _ = s.record(Call { session: .Some("s2"), ..total(units("audio_seconds", 5)) })? }
+        provide { At("2026-11-29T17:00:00Z", NEW_YORK) } { s.clean()?; assert state(mut s, "2026-11-29")? == "not_recorded" }
+        // The old line goes, and the torn one after it.
+        provide { At("2026-12-05T17:00:00Z", NEW_YORK) } {
+            s.clean()?
+            assert !read(RECORDS).contains("torn")
+            setting("\"forever\"")?
+            assert state(mut s, "2026-11-02")? == "absent" && state(mut s, "2026-11-20")? == "absent"
+            assert state(mut s, "2026-11-28")? == "sent" && state(mut s, "2026-11-29")? == "none_reported"
+        }
+    }
+}
+
+test "a day stays unknown when its only record is too old" {
+    provide { std.sys.MemFs } {
+        let s = fresh()?
+        provide { At("2026-11-01T17:00:00Z", NEW_YORK) } { s.clean()? }
+        provide { At("2026-11-02T17:00:00Z", NEW_YORK) } { let _ = s.record(total(units("audio_seconds", 90)))? }
+        provide { At("2026-12-05T17:00:00Z", NEW_YORK) } {
+            s.clean()?
+            setting("\"forever\"")?
+            assert !there(RECORDS) && state(mut s, "2026-11-02")? == "absent"
+        }
+    }
+}
+
+test "a cloud call after midnight with records off is not a quiet day" {
+    provide { std.sys.MemFs } {
+        let s = fresh()?
+        setting("\"off\"")?
+        provide { At("2026-12-29T04:50:00Z", NEW_YORK) } { s.clean()? }
+        provide { At("2026-12-29T05:10:00Z", NEW_YORK) } { let _ = s.record(total(units("audio_seconds", 90)))? }
+        setting("\"30_days\"")?
+        // The command line reads the files on its own.
+        provide { At("2026-12-29T05:20:00Z", NEW_YORK) } { let other = Store.new("/d"); assert state(mut other, "2026-12-29")? == "not_recorded" }
+    }
+}
+
+test "a report that can't be saved leaves no quiet day" {
+    for name in [SPENDING, RECORDS] { provide { std.sys.MemFs } {
+        let s = fresh()?
+        provide { At("2026-12-28T17:00:00Z", NEW_YORK) } { s.clean()? }
+        provide { At(NOON, NEW_YORK) } {
+            s.clean()?
+            assert state(mut s, "2026-12-29")? == "none_reported"
+            // A folder in the place of the file makes the write fail.
+            std.sys.Fs.make_dir_all("/d/$name")?
+            assert (try s.record(total(units("audio_seconds", 90)))).is_err()
+            std.sys.Fs.remove_tree("/d/$name")?
+            assert state(mut s, "2026-12-29")? == "not_recorded"
+        }
+    } }
+}
+
+test "a total goes on from the file after a start" {
+    provide { std.sys.MemFs, At(NOON, NEW_YORK) } {
+        let s = fresh()?
+        let _ = s.record(total(units("audio_seconds", 600)))?
+        let again = Store.new("/d")
+        let _ = again.record(total(units("audio_seconds", 1200)))?
+        assert again.record(total(units("audio_seconds", 1400)))?.day_nanodollars == 2100000000
+    }
+}
+
+test "names in the log are short and few" {
+    let long = ""
+    for _i in 0..500u64 { long.push("é") }
+    let d = Deed.new("press", .None)
+    d.set_names(Vec.filled<str>(60, long))
+    assert d.names is .Some(n) && n.len() == MAX_NAMES && std.text.char_count(n[0]) == MAX_NAME + 1
+    let r = Report { records: "off", warning: .None, actions: .Some([Deed { names: .Some(["a\u{1B}[2Jb"]), ..d.clone() }]), receipt: .None, days: .None }
+    assert !r.text().contains("\u{1B}")
+}
+
+test "only this user can read the new files" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, At(NOON, NEW_YORK) } {
+        let dir = std.r#test.TempDir.with_prefix("blood-drive")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.new(dir.path())
+        s.note(deed("s1", 1))?
+        let _ = s.record(total(units("audio_seconds", 60)))?
+        // A replaced file too.
+        provide { At("2027-01-28T17:30:00Z", NEW_YORK) } { s.note(deed("s2", 1))?; s.clean()? }
+        for name in [DEEDS, SPENDING, DAYS, LOCK] { assert std.sys.Fs.stat(std.path.join(dir.path(), name))?.mode & 511u16 == 384u16 }
+    }
+}

@@ -1,0 +1,232 @@
+/// Each act takes 20 ms and adds a line to the file in FAKE_LOG: the button's name, or the kind of
+/// act and its target. "slow" takes 500 ms, "missing" is not found, "later" is not found by a pin, "Send refused" is refused by macOS,
+/// and "already" needs no change. A wait finds only "here". A list takes 2 ms for each of its
+/// FAKE_CONTROLS. A question gets the answer in FAKE_ANSWER: "yes" or "no" at once, "wait" for one
+/// that stays open, or "move" for a yes after the window changed. It adds "asked" to the file.
+/// Apps are in the folders under FAKE_APPS. "Nameless" has no known program, "Asker" is the program
+/// that shows questions, "Moving" changes between two looks, "Impostor" starts another program, and
+/// "Silent" never shows a window. Process 3 has no known program.
+/// The question about an app gets the answer in FAKE_APP_ANSWER, "yes" if it is absent, and adds a line to
+/// FAKE_LOG.apps. The file FAKE_LOG.program replaces the program of process 1, FAKE_LOG.next the one
+/// after a list, a wait, a press or a question about an app, and FAKE_LOG.id every bundle identifier. "quick" takes no time.
+/// Old records are removed every FAKE_CLEAN_MS, an hour if it is absent.
+/// "Silent" never shows a window. An act or app named "fault X" fails with the code X. Process 3 has no known program.
+/// If FAKE_SCREEN names a file, lists and menus come from it: {"items":[...],"menus":[...]}. With
+/// "fault", a list fails with that code. If a file with ".seen" exists, each act waits until it holds the
+/// number of lines in FAKE_LOG, so that brain_bench.py can change the window in time. After each
+/// act or open, a file with ".next" after that name takes its place. Then the apps in REAL open too,
+/// with their real program files, and a wait finds what is in the file.
+/// The field "Library", and the one without a name, says that it is a search field, "flips" only at the first look, and "mute" can't submit.
+/// FAKE_LOG.running-code and .file-code are the code hashes of every process and program file, none if absent,
+/// and .copies has the program files of the installed apps, with "|" between them.
+/// The place of an act has the length of its name as x.
+/// Each pin adds "+" to FAKE_LOG.pins, and each unpin "-". FAKE_LOG.looks has each look for the app in front and each list.
+/// It serves, or runs one command, by the same rule as the real program.
+namespace fake_app
+
+const CALCULATOR: str = "/System/Applications/Calculator.app/Contents/MacOS/Calculator"
+
+/// Apps that brain_bench.py plays: name, process and program file. The names come from macOS.
+const REAL: [(str, i32, str); 4] = [
+    ("TextEdit", 4, "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"),
+    ("Finder", 5, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"),
+    ("System Settings", 6, "/System/Applications/System Settings.app/Contents/MacOS/System Settings"),
+    ("Dictionary", 7, "/System/Applications/Dictionary.app/Contents/MacOS/Dictionary"),
+]
+
+layer Fake(log: str, count: u64, apps: str, screen: str): control.Actions needs { std.sys.Fs, std.tasks.Tasks } {
+    fn pin(_pid: i32, act: control.Act, old: Option<control.Pin>, _ticket: control.Ticket) -> control.Pin fails { control.Fault } {
+        let name = name_of(act)
+        if name == "missing" || name.contains("later") { fail not_found() }
+        if name == "Send refused" { fail fault("fault not_trusted") }
+        let now = moves(log)
+        if old is .Some(p) && p.el != now { fail changed() }
+        add("$log.pins", "+")?
+        if name == "mute" { fail control.Fault { code: "no_submit", message: "That field does not offer Return." } }
+        control.Pin { el: now, count: 1, search: name == "Library" || name.is_empty() || (name == "flips" && old.is_none()) }
+    }
+    fn unpin(_pin: control.Pin) { add("$log.pins", "-") ?? () }
+    fn act(_pid: i32, act: control.Act, pin: Option<control.Pin>, ticket: control.Ticket) -> bool fails { control.Fault } {
+        let name = name_of(act)
+        if name.starts_with("fault ") { fail fault(name) }
+        if name == "missing" { next_program(log); fail not_found() }
+        if pin is .Some(p) && p.el != moves(log) { fail changed() }
+        if name == "already" { return false }
+        if ticket.watched() { ticket.place(control.Place { x: name.len().to_f64(), y: 2.5, width: 30.0, height: 20.0 }) }
+        pause(match name { "slow" => 500, "quick" => 0, _ => 20 })
+        add(log, match act {
+            .Press { position, .. } => match position { .Some(n) => "$name#$n", .None => name.clone() },
+            .Type { text, .. } => "type:$name:$text",
+            .Choose { .. } => "choose:$name",
+            .Submit { .. } => "submit:$name",
+            .Set { on, .. } => "set:$name:$on",
+            .Open { .. } => "never",
+        })?
+        next_program(log)
+        next_screen(screen, log)
+        true
+    }
+    fn wait(_pid: i32, sight: control.Sight, ms: u64, ticket: control.Ticket) fails { control.Fault } {
+        if sight is .Control { name } && name == "here" { next_program(log); return }
+        if !screen.is_empty() {
+            let wanted = match sight { .Control { name } => name.clone(), .Window { title } => title.clone() }
+            if read_screen(screen)?.items.any({ i => i.name == wanted }) { return }
+        }
+        for _i in 0..ms / 10 {
+            if ticket.stopped() { fail control.stopped_fault() }
+            pause(10)
+        }
+        fail control.Fault { code: "timeout", message: "It did not appear in time." }
+    }
+    fn find_app(name: str) -> control.App fails { control.Fault } {
+        if name.starts_with("fault ") { fail fault(name) }
+        if !screen.is_empty() {
+            for r in REAL { if std.text.eq_fold(name, r.0) { return control.App { bundle: r.2.split("/Contents/")[0].clone(), program: r.2.clone() } } }
+        }
+        let bundle = control.find_bundle(name, ["$apps/Applications", "$apps/Applications/Utilities", "$apps/linked"])?
+        let program = if std.text.eq_fold(name, "Calculator") { CALCULATOR } else { match name {
+            "Nameless" => "",
+            "Asker" => "/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter",
+            "Moving" => { add("$log.moving", "x")?; "$bundle/${(std.sys.Fs.read_text("$log.moving") ?? "").len()}" }
+            _ => "$bundle/program",
+        } }
+        control.App { bundle: move bundle, program: program.clone() }
+    }
+    fn open(app: control.App, ms: u64, ticket: control.Ticket) -> i32 fails { control.Fault } {
+        add(log, "open:${app.bundle.replace(apps, "")}")?
+        next_screen(screen, log)
+        if app.program == CALCULATOR { return 2 }
+        for r in REAL { if app.program == r.2 { return r.1 } }
+        if app.bundle.ends_with("Impostor.app") { return 1 }
+        // The rest never show a window.
+        for _i in 0..ms / 10 {
+            if ticket.stopped() { fail control.stopped_fault() }
+            pause(10)
+        }
+        fail control.Fault { code: "timeout", message: "It did not appear in time." }
+    }
+    fn front() -> i32 fails { control.Fault } { add("$log.looks", "front")?; 1 }
+    fn list(_pid: Option<i32>, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
+        add("$log.looks", "list")?
+        if !screen.is_empty() {
+            let s = read_screen(screen)?
+            if s.fault is .Some(code) { fail fault("fault $code") }
+            return s.items.clone()
+        }
+        let out: Vec<control.Item> = []
+        for i in 0..count {
+            if ticket.stopped() { fail control.stopped_fault() }
+            pause(2)
+            out.push(control.Item { depth: i, role: "AXButton", name: "control $i", target: .None, value: .None, search: .None })
+        }
+        next_program(log)
+        out
+    }
+    fn menus(_pid: i32, _ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
+        if screen.is_empty() { [] } else { read_screen(screen)?.menus.clone() }
+    }
+}
+
+fn next_program(log: str) needs { std.sys.Fs } { std.sys.Fs.rename("$log.next", "$log.program") ?? () }
+
+
+@derive(std.Json)
+struct Screen { items: Vec<control.Item>, menus: Vec<control.Item>, fault: Option<str> }
+
+fn read_screen(file: str) -> Screen needs { std.sys.Fs } fails { control.Fault } {
+    try { std.json.decode<Screen>(std.sys.Fs.read_text(file)?)? } catch { _ => fail control.Fault { code: "no_window", message: "That app has no window, or the screen is locked." } }
+}
+
+fn next_screen(file: str, log: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    if file.is_empty() { return }
+    std.sys.Fs.rename("$file.next", file) ?? ()
+    let lines = "${(std.sys.Fs.read_text(log) ?? "").split("\n").len() - 1}"
+    for _i in 0..500 {
+        let seen = std.sys.Fs.read_text("$file.seen") ?? lines
+        if seen == lines { return }
+        pause(2)
+    }
+}
+
+fn fault(name: str) -> control.Fault { control.Fault { code: name[6..name.len()].clone(), message: "This is the $name." } }
+
+layer FakeQuestion(log: str, answer: str, app_answer: str): control.Guard needs { std.sys.Fs, std.tasks.Tasks } {
+    fn program(pid: i32) -> str {
+        if pid == 2 { return CALCULATOR }
+        if pid == 3 { return "" }
+        for r in REAL { if pid == r.1 { return r.2.clone() } }
+        std.sys.Fs.read_text("$log.program") ?? "/Applications/Fake.app/Contents/MacOS/Fake"
+    }
+    fn bundle_id(bundle: str) -> str {
+        let parts = bundle.split("/")
+        std.sys.Fs.read_text("$log.id") ?? "test.${parts[parts.len() - 1].replace(".app", "")}"
+    }
+    fn running_code(_pid: i32) -> str { std.sys.Fs.read_text("$log.running-code") ?? "" }
+    fn file_code(_program: str) -> str { std.sys.Fs.read_text("$log.file-code") ?? "" }
+    fn copies(_id: str) -> Vec<str> { let all = std.sys.Fs.read_text("$log.copies") ?? ""; if all.is_empty() { [] } else { all.split("|") } }
+    fn ask(question: str, detail: str, ticket: control.Ticket) -> bool {
+        add("$log.questions", "$question $detail") ?? ()
+        if question.starts_with("Allow Blood Drive to use ") {
+            add("$log.apps", question) ?? ()
+            while app_answer == "wait" && !ticket.stopped() { pause(5) }
+            next_program(log)
+            return app_answer == "yes"
+        }
+        add(log, "asked") ?? ()
+        while answer == "wait" && !ticket.stopped() { pause(5) }
+        if answer == "move" { add(log, "moved") ?? () }
+        answer == "yes" || answer == "move"
+    }
+}
+
+fn name_of(act: control.Act) -> str {
+    match act { .Press { name, .. } | .Set { name, .. } => name.clone(), .Type { field, .. } | .Submit { field, .. } => field.clone(), .Choose { path } => std.text.join(path, ">"), .Open { app } => app.clone() }
+}
+
+fn moves(log: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text(log) ?? "").split("moved").len() }
+
+fn not_found() -> control.Fault { control.Fault { code: "not_found", message: "No button has that name." } }
+
+fn changed() -> control.Fault { control.Fault { code: "changed", message: "The window changed." } }
+
+fn add(file: str, line: str) needs { std.sys.Fs } fails { control.Fault } {
+    try {
+        let fd = std.sys.Fs.open(file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$line\n")?
+    } catch { std.sys.IoError { .. } => fail control.Fault { code: "log", message: "No log." } }
+}
+
+fn pause(ms: u64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms.to_i64())) ?? () }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let log = std.sys.Env.var("FAKE_LOG") ?? "/dev/null"
+        let count = std.num.parse_u64(std.sys.Env.var("FAKE_CONTROLS") ?? "100") ?? 100
+        let answer = std.sys.Env.var("FAKE_ANSWER") ?? "no"
+        let clean = (std.num.parse_u64(std.sys.Env.var("FAKE_CLEAN_MS") ?? "3600000") ?? 3600000) * 1000000
+        provide { Fake(log, count, std.sys.Env.var("FAKE_APPS") ?? "/dev/null", std.sys.Env.var("FAKE_SCREEN") ?? ""), FakeQuestion(log, answer, std.sys.Env.var("FAKE_APP_ANSWER") ?? "yes") } {
+            let status = std.sys.Env.var("BLOOD_DRIVE_STATUS") ?? ""
+            if !control.serves(std.os.args(), status) { return run_once(std.os.args(), status) }
+            try { control.start(clean)?; 0 } catch {
+                control.StartError.Running => 3
+                control.StartError.Folder { message } => { std.sys.Stdio.eprintln(message); 1 }
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("I/O error: $path"); 1 }
+            }
+        }
+    }
+}
+
+fn run_once(args: Vec<str>, status: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, control.Actions, control.Guard } {
+    try {
+        let action = control.parse_args(args)?
+        let folder = control.folder()
+        control.make_folder(folder)?
+        let note = usage.Deed.new(action.op(), .None)
+        let reply = control.perform(folder, 1, action, control.Ticket.free(std.sync.Atomic.new(0u64)), mut note)
+        std.sys.Stdio.write_out(control.describe(control.request_for(action), reply))?
+        let code: u8 = if reply.error.is_none() { 0 } else { 1 }
+        std.sys.write_text(status, "$code\n")?
+        code
+    } catch { _ => 2 }
+}

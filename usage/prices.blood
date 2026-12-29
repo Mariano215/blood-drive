@@ -1,0 +1,114 @@
+/// Money is a whole number of nano-dollars: 1,000,000,000 is one dollar. There are no floats.
+namespace usage
+
+pub const DOLLAR: u64 = 1000000000
+/// The highest price or limit that is accepted: 1,000 dollars.
+const MAX_MONEY: u64 = 1000000000000
+
+/// `usd` dollars for `per` units.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Rate { pub kind: str, pub usd: str, pub per: u64 }
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Price {
+    pub provider: str
+    pub model: str
+    pub from: str
+    pub checked: str
+    pub source: str
+    pub rates: Vec<Rate>
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct PriceList { pub version: str, pub prices: Vec<Price> }
+
+/// How many units of one kind a call used.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Units { pub kind: str, pub count: u64 }
+
+/// A file of the user that can't be used, and why.
+pub struct BadFile { pub message: str }
+
+/// Sums stop at the largest number. A trap would end the server.
+pub fn plus(a: u64, b: u64) -> u64 { if b > std.u64.MAX - a { std.u64.MAX } else { a + b } }
+
+fn times(a: u64, b: u64) -> u64 { if a != 0 && b > std.u64.MAX / a { std.u64.MAX } else { a * b } }
+
+/// Reads "2", "0.75" or "0.0375" as nano-dollars.
+pub fn parse_dollars(text: str) -> Option<u64> {
+    let parts = text.split(".")
+    if parts.len() > 2 || parts[0].is_empty() { return .None }
+    let digits = parts[0].clone()
+    let places: u64 = 0
+    if parts.len() == 2 {
+        places = parts[1].len()
+        if places == 0 || places > 9 { return .None }
+        digits.push(parts[1])
+    }
+    for b in std.bytes.of_str(digits) { if b < '0' || b > '9' { return .None } }
+    for _i in places..9 { digits.push("0") }
+    let n = try { std.num.parse_u64(digits)? } catch { _ => return .None }
+    if n > MAX_MONEY { .None } else { .Some(n) }
+}
+
+/// Dollars with four decimals. A cost that is not zero never shows as zero.
+pub fn show_dollars(nanos: u64) -> str {
+    let n = plus(nanos, 50000) / 100000
+    if n == 0 && nanos > 0 { return "less than $$0.0001" }
+    let part = "${n % 10000}"
+    let zeros = ""
+    for _i in part.len()..4 { zeros.push("0") }
+    "$$${n / 10000}.${zeros}${part}"
+}
+
+pub fn parse_prices(text: str) -> PriceList fails { BadFile } {
+    let list = try { std.json.decode<PriceList>(text)? } catch {
+        std.json.Bad { .. } => fail BadFile { message: "The price list is not in the right format." }
+    }
+    for p in list.prices {
+        let dated = try { let _ = std.time.parse_date(p.from)?; true } catch { std.Malformed { .. } => false }
+        if !dated { fail BadFile { message: "A price of ${p.model} has a wrong start date." } }
+        for r in p.rates {
+            if parse_dollars(r.usd).is_none() || r.per == 0 || r.per > 1000000 {
+                fail BadFile { message: "The price of ${r.kind} for ${p.model} is wrong." }
+            }
+        }
+    }
+    list
+}
+
+/// The price of a model on a UTC day: the newest that has started. If `mine` has the model, only
+/// `mine` counts for it. Also gives the version of the list, for the record.
+pub fn find_price(provider: str, model: str, day: str, mine: Option<PriceList>, built_in: PriceList) -> Option<(Price, str)> {
+    if mine is .Some(m) && m.prices.any({ p => p.provider == provider && p.model == model }) {
+        return newest(provider, model, day, m, "user ${m.version}")
+    }
+    newest(provider, model, day, built_in, built_in.version)
+}
+
+fn newest(provider: str, model: str, day: str, list: PriceList, version: str) -> Option<(Price, str)> {
+    let best: Option<u64> = .None
+    for i in 0..list.prices.len() {
+        let p = list.prices[i]
+        if p.provider != provider || p.model != model || p.from > day { continue }
+        if best is .Some(b) && list.prices[b].from >= p.from { continue }
+        best = .Some(i)
+    }
+    let .Some(b) = best else { return .None }
+    .Some((list.prices[b].clone(), version.clone()))
+}
+
+/// The cost, or `None` if a unit that was used has no price.
+pub fn cost_of(units: Vec<Units>, price: Price) -> Option<u64> {
+    let total: u64 = 0
+    for u in units {
+        if u.count == 0 { continue }
+        let .Some(i) = price.rates.find_index({ r => r.kind == u.kind }) else { return .None }
+        let rate = price.rates[i]
+        let .Some(nanos) = parse_dollars(rate.usd) else { return .None }
+        total = plus(total, times(u.count / rate.per, nanos))
+        // At most 1,000,000 x 1,000 dollars, which fits.
+        total = plus(total, (u.count % rate.per * nanos + rate.per / 2) / rate.per)
+    }
+    .Some(total)
+}

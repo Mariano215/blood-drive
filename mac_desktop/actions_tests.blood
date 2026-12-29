@@ -1,0 +1,648 @@
+/// The real search and rules, against a fake app. The app is a property list: each element is a
+/// dictionary with its attributes. "After" is the value that a press gives it. "Stuck" ignores
+/// changes. "Soon" is the enabled state after the first read. "Refuse" is the error code that a change gets.
+/// "Closed" is the error code that a read gets, only for the attribute in "ClosedName" if there is one. An
+/// attribute that is a dictionary with "AXError" stands for that error.
+/// In the app itself, "Untrusted" turns the general permission off, and "Chosen" says that macOS can allow single apps.
+namespace mac_desktop
+
+shareable extern service Plist {
+    fn data(alloc: Option<std.ffi.Ptr<u8>>, bytes: [u8]) -> Option<std.ffi.Ptr<u8>> = "CFDataCreate"
+    fn parse(alloc: Option<std.ffi.Ptr<u8>>, data: std.ffi.Ptr<u8>, options: u64, format: Option<std.ffi.Ptr<u8>>, error: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "CFPropertyListCreateWithData"
+    fn set(d: std.ffi.Ptr<u8>, key: std.ffi.Ptr<u8>, value: std.ffi.Ptr<u8>) = "CFDictionarySetValue"
+    fn dict_type() -> u64 = "CFDictionaryGetTypeID"
+    fn new_array(alloc: Option<std.ffi.Ptr<u8>>, size: i64, callbacks: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "CFArrayCreateMutable"
+    fn append(a: std.ffi.Ptr<u8>, value: std.ffi.Ptr<u8>) = "CFArrayAppendValue"
+    fn holders(r: std.ffi.Ptr<u8>) -> i64 = "CFGetRetainCount"
+}
+
+const PID: i32 = 2147483647
+
+layer FakeAx(root: std.ffi.Ptr<u8>): Ax needs { Cf, Plist } {
+    fn trusted() -> u8 { if dict_i32(root, "Untrusted").is_some() { 0 } else { 1 } }
+    fn chosen_apps() -> bool { dict_i32(root, "Chosen").is_some() }
+    fn error_in(value: std.ffi.Ptr<u8>) -> i32 { if Cf.type_of(value) == Plist.dict_type() { dict_i32(value, "AXError") ?? 0 } else { 0 } }
+    fn app_element(_pid: i32) -> Option<std.ffi.Ptr<u8>> { .Some(Cf.retain(root)) }
+    fn element_type() -> u64 { Plist.dict_type() }
+    fn copy_attribute(el: std.ffi.Ptr<u8>, name: std.ffi.Ptr<u8>, mut out: Option<std.ffi.Ptr<u8>>) -> i32 {
+        note_read(el, name)
+        let closed = closed(el, text_of(name))
+        if closed != 0 { return closed }
+        let .Some(value) = Cf.dict_get(el, name) else { return -25212 }
+        out = .Some(Cf.retain(value))
+        0
+    }
+    fn copy_attributes(el: std.ffi.Ptr<u8>, names: std.ffi.Ptr<u8>, mut out: Option<std.ffi.Ptr<u8>>) -> i32 {
+        let closed = closed(el, "")
+        if closed != 0 { return closed }
+        let values = created(Plist.new_array(.None, 0, .None))
+        for i in 0..Cf.array_count(names) {
+            let .Some(name) = Cf.array_at(names, i) else { continue }
+            note_read(el, name)
+            // A missing value is an object of another type, as on macOS.
+            Plist.append(values, Cf.dict_get(el, name) ?? el)
+        }
+        let soon = new_string("Soon")
+        defer Cf.release(soon)
+        let enabled = new_string("AXEnabled")
+        defer Cf.release(enabled)
+        if Cf.dict_get(el, soon) is .Some(state) { Plist.set(el, enabled, state) }
+        out = .Some(values)
+        0
+    }
+    fn set_attribute(el: std.ffi.Ptr<u8>, name: std.ffi.Ptr<u8>, value: std.ffi.Ptr<u8>) -> i32 {
+        if dict_i32(el, "Refuse") is .Some(code) { return code }
+        if dict_i32(el, "Stuck").is_none() { Plist.set(el, name, value) }
+        0
+    }
+    /// A pair is a dictionary with "a" and "b", in whole numbers.
+    fn pair(value: std.ffi.Ptr<u8>, _kind: u32, mut out: Pair) -> u8 {
+        if Cf.type_of(value) != Plist.dict_type() { return 0 }
+        out = Pair { a: (dict_i32(value, "a") ?? 0).to_f64(), b: (dict_i32(value, "b") ?? 0).to_f64() }
+        1
+    }
+    fn perform(el: std.ffi.Ptr<u8>, action: std.ffi.Ptr<u8>) -> i32 {
+        // The second try leaves another mark than the first.
+        let tried = new_string(if dict_i32(el, "Tried").is_some() { "TriedAgain" } else { "Tried" })
+        defer Cf.release(tried)
+        if dict_i32(el, "Refuse") is .Some(code) {
+            let refuse = new_string("Refuse")
+            defer Cf.release(refuse)
+            if Cf.dict_get(el, refuse) is .Some(mark) { Plist.set(el, tried, mark) }
+            return code
+        }
+        let key = new_string("Done")
+        defer Cf.release(key)
+        Plist.set(el, key, action)
+        let after = new_string("After")
+        defer Cf.release(after)
+        let value = new_string("AXValue")
+        defer Cf.release(value)
+        if Cf.dict_get(el, after) is .Some(v) { Plist.set(el, value, v) }
+        0
+    }
+    fn copy_actions(el: std.ffi.Ptr<u8>, mut out: Option<std.ffi.Ptr<u8>>) -> i32 {
+        let closed = closed(el, "Actions")
+        if closed != 0 { return closed }
+        let key = new_string("Actions")
+        defer Cf.release(key)
+        let .Some(names) = Cf.dict_get(el, key) else { return -25200 }
+        out = .Some(Cf.retain(names))
+        0
+    }
+}
+
+/// The error code for reading this attribute, or 0. An empty name means all of them at once.
+fn closed(el: std.ffi.Ptr<u8>, name: str) -> i32 needs { Cf } {
+    let .Some(code) = dict_i32(el, "Closed") else { return 0 }
+    let key = new_string("ClosedName")
+    defer Cf.release(key)
+    if Cf.dict_get(el, key) is .Some(only) { if text_of(only) != name { return 0 } }
+    code
+}
+
+/// Marks an element whose content was read.
+fn note_read(el: std.ffi.Ptr<u8>, name: std.ffi.Ptr<u8>) needs { Cf, Plist } {
+    if text_of(name) != "AXValue" { return }
+    let key = new_string("WasRead")
+    defer Cf.release(key)
+    Plist.set(el, key, name)
+}
+
+fn node(role: str, title: str, more: str) -> str {
+    "<dict><key>AXRole</key><string>$role</string><key>AXTitle</key><string>$title</string>$more</dict>"
+}
+
+fn cat(parts: Vec<str>) -> str { std.text.join(parts, "") }
+
+fn with(key: str, xml: str) -> str { "<key>$key</key>$xml" }
+
+fn text(key: str, value: str) -> str { with(key, "<string>$value</string>") }
+
+fn kids(nodes: Vec<str>) -> str { with("AXChildren", "<array>${std.text.join(nodes, "")}</array>") }
+
+const OFF: str = "<key>AXEnabled</key><false/>"
+
+fn window() -> str {
+    node("AXWindow", "Main", kids([
+        node("AXButton", "One", ""),
+        node("AXButton", "Twin", ""), node("AXGroup", "", kids([node("AXButton", "Twin", OFF), node("AXButton", "Twin", "")])),
+        node("AXButton", "Half", OFF), node("AXButton", "Half", ""),
+        node("AXButton", "Grey", OFF),
+        node("AXButton", "Broken", with("Refuse", "<integer>-25200</integer>")),
+        node("AXButton", "Slow", with("Refuse", "<integer>-25204</integer>")),
+        node("AXTextField", "", cat([with("AXTitleUIElement", node("AXStaticText", "", text("AXValue", "City:"))), text("AXValue", "Rome")])),
+        node("AXTextArea", "", cat([text("AXIdentifier", "Body"), text("AXValue", "long text")])),
+        node("AXTextField", "Fixed", cat([text("AXValue", "old"), with("Stuck", "<integer>1</integer>")])),
+        node("AXTextField", "Secret", cat([text("AXSubrole", "AXSecureTextField"), text("AXValue", "hunter2")])),
+        node("AXTextField", "", cat([text("AXSubrole", "AXSecureTextField"), text("AXIdentifier", "Pin"), text("AXValue", "1234")])),
+        node("AXCheckBox", "Wrap", cat([with("AXValue", "<integer>0</integer>"), with("After", "<integer>1</integer>")])),
+        node("AXCheckBox", "Done already", with("AXValue", "<true/>")),
+        node("AXCheckBox", "Jammed", with("AXValue", "<integer>0</integer>")),
+        node("AXCheckBox", "Unknown", ""),
+        node("AXRadioButton", "Left", with("AXValue", "<integer>1</integer>")),
+        node("AXRadioButton", "Right", cat([with("AXValue", "<integer>0</integer>"), with("After", "<integer>1</integer>")])),
+    ]))
+}
+
+fn fake_app(front: str) -> str {
+    let menu = kids([node("AXMenu", "", kids([
+        node("AXMenuItem", "New", ""), node("AXMenuItem", "Save", OFF), node("AXMenuItem", "Late", cat([OFF, with("Soon", "<true/>")])), node("AXMenuItem", "Copy", ""), node("AXMenuItem", "Copy", ""),
+        node("AXMenuItem", "Recent", kids([node("AXMenu", "", kids([node("AXMenuItem", "a.txt", "")]))])),
+    ]))])
+    let bar = node("AXMenuBar", "", kids([node("AXMenuBarItem", "Apple", kids([node("AXMenu", "", kids([node("AXMenuItem", "Restart…", "")]))])), node("AXMenuBarItem", "File", menu)]))
+    let windows = "<array>${node("AXWindow", "Other", "")}${node("AXApplication", "App", "")}</array>"
+    let attributes = cat([with("AXFocusedWindow", front), with("AXMenuBar", bar), with("AXWindows", windows)])
+    "<plist version=\"1.0\">${node("AXApplication", "App", attributes)}</plist>"
+}
+
+fn load(xml: str) -> std.ffi.Ptr<u8> needs { Cf, Plist } {
+    let data = created(Plist.data(.None, std.bytes.of_str(xml)))
+    defer Cf.release(data)
+    // 1 makes the dictionaries and arrays mutable.
+    created(Plist.parse(.None, data, 1, .None, .None))
+}
+
+/// "ok", or the error's code.
+fn outcome(r: Result<bool, Error>) -> str {
+    match r {
+        .Ok(changed) => if changed { "ok" } else { "same" },
+        .Err(e) => match e {
+            .Problem { code, .. } => code.clone(),
+            .Refused { code } => "refused $code",
+            .Stopped => "stopped",
+            .NoWindow => "no_window",
+            .NotTrusted => "not_trusted",
+            .NoAnswer => "no_answer",
+            _ => "other",
+        },
+    }
+}
+
+fn one(name: str) -> Target { Target { name: name.clone(), position: .None } }
+
+fn nth(name: str, position: u64) -> Target { Target { name: name.clone(), position: .Some(position) } }
+
+/// How many elements under `el` have `key`.
+fn count(el: std.ffi.Ptr<u8>, key: str) -> u64 needs { Cf } {
+    let name = new_string(key)
+    defer Cf.release(name)
+    let n: u64 = if Cf.dict_get(el, name).is_some() { 1 } else { 0 }
+    for part in ["AXFocusedWindow", "AXMenuBar"] {
+        let k = new_string(part)
+        defer Cf.release(k)
+        if Cf.dict_get(el, k) is .Some(child) { n = n + count(child, key) }
+    }
+    let k = new_string("AXChildren")
+    defer Cf.release(k)
+    if Cf.dict_get(el, k) is .Some(children) && Cf.type_of(children) == Cf.array_type() {
+        for i in 0..Cf.array_count(children) { if Cf.array_at(children, i) is .Some(child) { n = n + count(child, key) } }
+    }
+    n
+}
+
+fn press_it(t: Target) -> str needs { Sys } { outcome(try { press_one(PID, t, .None, { _ => () }) { => true }?; true }) }
+
+fn type_in(name: str, value: str) -> str needs { Sys, std.tasks.Tasks } { outcome(try { type_text(PID, one(name), value, .None, { _ => () }) { => true }?; true }) }
+
+fn pick_item(path: Vec<str>) -> str needs { Sys, std.tasks.Tasks } { outcome(try { choose(PID, path, .None, { _ => () }) { => true }?; true }) }
+
+fn set_to(name: str, on: bool) -> str needs { Sys, std.tasks.Tasks } { outcome(try { set_state(PID, one(name), on, .None, { _ => () }) { => true }? }) }
+
+fn wait(s: Sight, ms: u64) -> str needs { Sys, std.tasks.Tasks } { outcome(try { wait_for(PID, s, ms) { => true }?; true }) }
+
+/// Presses "One", with a stop that comes after `steps` questions.
+fn press_until(steps: u64) -> str needs { Sys } {
+    let left = std.sync.Atomic.new(steps)
+    outcome(try { press_one(PID, one("One"), .None, { _ => () }) { => tick(left) }?; true })
+}
+
+fn tick(left: std.sync.Atomic<u64>) -> bool {
+    let n = left.load(.Relaxed)
+    if n == 0 { return false }
+    left.store(n - 1, .Relaxed)
+    true
+}
+
+test "a press needs exactly one enabled button" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert press_it(one("Twin")) == "ambiguous"
+            assert press_it(one("Grey")) == "disabled"
+            assert press_it(one("Nope")) == "not_found"
+            assert press_it(nth("Twin", 2)) == "disabled"
+            assert press_it(nth("Twin", 4)) == "not_found"
+            assert press_it(one("Wrap")) == "not_found"
+            assert press_it(one("Broken")) == "refused -25200"
+            assert press_it(one("Slow")) == "no_answer"
+            assert count(root, "Done") == 0
+            assert press_it(one("One")) == "ok"
+            assert press_it(one("Half")) == "ok"
+            assert press_it(nth("Twin", 3)) == "ok"
+            assert count(root, "Done") == 3
+        }
+    }
+}
+
+test "a pin changes nothing" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert outcome(try { unpin(pin_press(PID, one("One"), .None) { => true }?); true }) == "ok"
+            assert outcome(try { unpin(pin_press(PID, one("Twin"), .None) { => true }?); true }) == "ambiguous"
+            assert outcome(try { unpin(pin_type(PID, one("City:"), "x", .None) { => true }?); true }) == "ok"
+            assert outcome(try { unpin(pin_choose(PID, ["File", "New"], .None) { => true }?); true }) == "ok"
+            assert outcome(try { unpin(pin_set(PID, one("Wrap"), true, .None) { => true }?); true }) == "ok"
+            assert count(root, "Done") == 0
+        }
+    }
+}
+
+/// Pins in one app, then acts in another. "ok" only if the target is still the same control.
+fn after_question(before: str, after: str, t: Target) -> (str, u64) needs { Cf, Plist } {
+    let first = load(fake_app(before))
+    defer Cf.release(first)
+    let second = load(fake_app(after))
+    defer Cf.release(second)
+    let pin = provide { FakeAx(first) } { try { pin_press(PID, t, .None) { => true }? } }
+    match pin {
+        .Err(e) => (outcome(Result.Err(e)), 0),
+        .Ok(p) => provide { FakeAx(second) } {
+            let r = outcome(try { press_one(PID, t, .Some(p), { _ => () }) { => true }?; true })
+            unpin(p)
+            (r, count(second, "Done"))
+        }
+    }
+}
+
+fn mail(ids: Vec<str>) -> str {
+    node("AXWindow", "Mail", kids(ids.map({ id => node("AXButton", "Delete", text("Id", id)) })))
+}
+
+test "a pin holds only while the target is the same control" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        assert after_question(mail(["a"]), mail(["a"]), one("Delete")) == ("ok", 1)
+        assert after_question(mail(["a"]), mail(["b"]), one("Delete")) == ("changed", 0)
+        assert after_question(mail(["a", "b"]), mail(["a", "b"]), nth("Delete", 2)) == ("ok", 1)
+        assert after_question(mail(["a", "b"]), mail(["b", "a"]), nth("Delete", 2)) == ("changed", 0)
+        // The second one is the same, but a third came, so the numbers can mean something else.
+        assert after_question(mail(["a", "b"]), mail(["a", "b", "c"]), nth("Delete", 2)) == ("changed", 0)
+        assert after_question(mail(["a"]), node("AXWindow", "Mail", ""), one("Delete")) == ("not_found", 0)
+    }
+}
+
+test "text goes into the named field and never into a password field" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            for name in ["Secret", "Pin"] { assert type_in(name, "x") == "password_field" }
+            assert type_in("Rome", "x") == "not_found"
+            assert count(root, "WasRead") == 0
+            assert type_in("City:", "Zürich 🩸") == "ok"
+            assert type_in("Body", "") == "ok"
+            assert type_in("Fixed", "new") == "not_confirmed"
+            for bad in ["a\nb", "a\r", "\u{2028}"] { assert type_in("City:", bad) == "line_break" }
+            let shown = controls(PID)?
+            assert shown.any({ c => c.name == "Zürich 🩸" })
+            assert shown.any({ c => c.name == "Pin" })
+            assert !shown.any({ c => c.name == "hunter2" || c.name == "1234" })
+        }
+    }
+}
+
+test "the content of a password field is never read" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let secret = node("AXTextField", "", cat([text("AXSubrole", "AXSecureTextField"), text("AXValue", "hunter2")]))
+        let root = load(fake_app(node("AXWindow", "Main", kids([secret]))))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert controls(PID)?.len() == 2
+            assert !sees(PID, Sight.Control { name: "hunter2" }) { => true }?
+            // The window has a title, so nothing at all needed its value.
+            assert count(root, "WasRead") == 0
+        }
+    }
+}
+
+test "a menu path must lead to one enabled item" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert pick_item(["File"]) == "bad_path"
+            assert pick_item(["File", "Recent"]) == "bad_path"
+            assert pick_item(["File", "Save"]) == "disabled"
+            assert pick_item(["File", "Copy"]) == "ambiguous"
+            assert pick_item(["Edit", "Copy"]) == "not_found"
+            assert pick_item(["File", "New", "More"]) == "not_found"
+            assert count(root, "Done") == 0
+            assert pick_item(["File", "New"]) == "ok"
+            assert pick_item(["File", "Recent", "a.txt"]) == "ok"
+            assert count(root, "Done") == 2
+        }
+    }
+}
+
+test "a menu item that is disabled only at the first look is chosen" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert pick_item(["File", "Late"]) == "ok"
+            assert count(root, "Done") == 1
+        }
+    }
+}
+
+test "a checkbox or radio button gets the wanted state" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert set_to("Done already", true) == "same"
+            assert set_to("Wrap", false) == "same"
+            assert set_to("Left", true) == "same"
+            assert set_to("Left", false) == "not_possible"
+            assert set_to("Unknown", true) == "no_state"
+            assert count(root, "Done") == 0
+            assert set_to("Wrap", true) == "ok"
+            assert set_to("Right", true) == "ok"
+            assert set_to("Jammed", true) == "not_confirmed"
+        }
+    }
+}
+
+test "a wait ends when it sees its target, runs out of time or is stopped" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert wait(Sight.Control { name: "One" }, 1000) == "ok"
+            assert wait(Sight.Control { name: "Half" }, 1000) == "ok"
+            assert wait(Sight.Window { title: "Other" }, 1000) == "ok"
+            assert wait(Sight.Control { name: "Grey" }, 60) == "timeout"
+            assert wait(Sight.Window { title: "App" }, 60) == "timeout"
+            let end = std.perf.now_ns() + 100000000
+            let start = std.perf.now_ns()
+            assert outcome(try { wait_for(PID, Sight.Control { name: "Nope" }, 60000) { => std.perf.now_ns() < end }?; true }) == "stopped"
+            assert std.perf.now_ns() - start < 1000000000
+        }
+    }
+}
+
+test "a stop at any step prevents the change" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            let window = focused_window(PID)?
+            let elements = count(window, "AXRole")
+            Cf.release(window)
+            for steps in 0..60u64 {
+                let r = press_until(steps)
+                assert (r == "ok") == (count(root, "Done") == 1)
+                // One question for each element in the window, and one right before the press.
+                if r == "ok" { assert steps == elements + 1; return }
+                assert r == "stopped"
+            }
+            assert false
+        }
+    }
+}
+
+test "a locked screen and this program itself are refused" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(node("AXApplication", "App", "")))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert outcome(try { press_one(PID, one("One"), .None, { _ => () }) { => true }?; true }) == "no_window"
+            assert outcome(try { choose(PID, ["File", "New"], .None, { _ => () }) { => true }?; true }) == "no_window"
+            let me = std.os.current_pid().to_i32()
+            assert outcome(try { press_one(me, one("One"), .None, { _ => () }) { => true }?; true }) == "own_window"
+            assert outcome(try { choose(me, ["File", "New"], .None, { _ => () }) { => true }?; true }) == "own_window"
+        }
+    }
+}
+
+test "every element is released, also after a failure" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        let before = all_holders(root)
+        provide { FakeAx(root) } {
+            for name in ["One", "Twin", "Grey", "Nope", "Broken"] { let _ = try { press_one(PID, one(name), .None, { _ => () }) { => true }? } }
+            for name in ["City:", "Secret", "Nope"] { let _ = try { unpin(pin_type(PID, one(name), "x", .None) { => true }?) } }
+            for name in ["New", "Save", "Copy", "Recent"] { let _ = try { choose(PID, ["File", name.clone()], .None, { _ => () }) { => true }? } }
+            for steps in 0..30u64 { let _ = press_until(steps) }
+            let _ = try { set_state(PID, one("Wrap"), true, .None, { _ => () }) { => true }? }
+            let _ = try { wait_for(PID, Sight.Window { title: "Other" }, 100) { => true }? }
+        }
+        assert all_holders(root) == before
+    }
+}
+
+const RETURN: str = "<key>Actions</key><array><string>AXShowMenu</string><string>AXConfirm</string></array>"
+
+fn search_window(kind: str) -> str {
+    node("AXWindow", "Main", kids([
+        node("AXTextField", "Library", cat([text("Id", "a"), text("AXSubrole", kind), RETURN])),
+        // The labels say something else than the fields.
+        node("AXTextField", "Search", RETURN),
+        node("AXTextArea", "Find", cat([text("AXSubrole", "AXSearchField"), RETURN])),
+        node("AXTextField", "Mute", cat([text("AXSubrole", "AXSearchField"), with("Actions", "<array><string>AXShowMenu</string></array>")])),
+        node("AXTextField", "Silent", text("AXSubrole", "AXSearchField")),
+        node("AXTextField", "Pin", cat([text("AXSubrole", "AXSecureTextField"), RETURN])),
+        node("AXTextField", "Off", cat([text("AXSubrole", "AXSearchField"), RETURN, OFF])),
+        node("AXButton", "Go", RETURN),
+    ]))
+}
+
+/// "search" or "other" for the field, or why Return is not possible there.
+fn field_kind(name: str) -> str needs { Sys } {
+    let search = false
+    let r = outcome(try { let p = pin_submit(PID, one(name), .None) { => true }?; search = p.search; unpin(p); true })
+    if r != "ok" { r } else if search { "search" } else { "other" }
+}
+
+test "only the field itself says that it is a search field" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(search_window("AXSearchField")))
+        defer Cf.release(root)
+        let before = all_holders(root)
+        provide { FakeAx(root) } {
+            assert field_kind("Library") == "search"
+            assert field_kind("Search") == "other" && field_kind("Find") == "other"
+            assert field_kind("Mute") == "no_submit" && field_kind("Silent") == "no_submit"
+            assert field_kind("Pin") == "password_field" && field_kind("Off") == "disabled" && field_kind("Go") == "not_found"
+            assert count(root, "Done") == 0 && count(root, "WasRead") == 0
+        }
+        assert all_holders(root) == before
+    }
+}
+
+/// Pins the field in one window, then submits it in another. Also what the app was told to do.
+fn submit_after(before: str, after: str, going: bool) -> (str, str) needs { Cf, Plist } {
+    let first = load(fake_app(before))
+    defer Cf.release(first)
+    let second = load(fake_app(after))
+    defer Cf.release(second)
+    let pin = provide { FakeAx(first) } { try { pin_submit(PID, one("Library"), .None) { => true }? } }
+    match pin {
+        .Err(e) => (outcome(Result.Err(e)), ""),
+        .Ok(p) => provide { FakeAx(second) } {
+            let r = outcome(try { submit(PID, one("Library"), p, { _ => () }) { => going }?; true })
+            unpin(p)
+            let window = focused_window(PID) ?? second
+            defer { if window.raw() != second.raw() { Cf.release(window) } }
+            let done = ""
+            if (attribute(window, "AXChildren") ?? .None) is .Some(all) {
+                defer Cf.release(all)
+                for i in 0..Cf.array_count(all) { if Cf.array_at(all, i) is .Some(el) { done.push(text_attribute(el, "Done") ?? "?") } }
+            }
+            (r, done)
+        }
+    }
+}
+
+test "submit confirms the field that was checked, and nothing else" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let search = search_window("AXSearchField")
+        let chat = search_window("AXUnknown")
+        assert submit_after(search, search, true) == ("ok", "AXConfirm")
+        assert submit_after(chat, chat, true) == ("ok", "AXConfirm")
+        assert submit_after(search, search, false) == ("stopped", "")
+        assert submit_after(search, search.replace("<string>a</string>", "<string>b</string>"), true) == ("changed", "")
+    }
+}
+
+/// The sum of the reference counts of all elements.
+fn all_holders(el: std.ffi.Ptr<u8>) -> i64 needs { Cf, Plist } {
+    let n = Plist.holders(el)
+    for part in ["AXFocusedWindow", "AXMenuBar"] {
+        let k = new_string(part)
+        defer Cf.release(k)
+        if Cf.dict_get(el, k) is .Some(child) { n = n + all_holders(child) }
+    }
+    let k = new_string("AXChildren")
+    defer Cf.release(k)
+    if Cf.dict_get(el, k) is .Some(children) && Cf.type_of(children) == Cf.array_type() {
+        for i in 0..Cf.array_count(children) { if Cf.array_at(children, i) is .Some(child) { n = n + all_holders(child) } }
+    }
+    n
+}
+
+test "a list gives the name to type into and what a control shows" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            let all = controls(PID)?
+            let city = all.filter({ c => c.name == "Rome" })
+            assert city.len() == 1 && (city[0].target ?? "") == "City:" && city[0].value.is_none()
+            let fixed = all.filter({ c => c.name == "Fixed" })
+            assert (fixed[0].value ?? "") == "old" && fixed[0].target.is_none()
+            assert all.any({ c => c.name == "Wrap" && (c.value ?? "") == "off" })
+            assert all.any({ c => c.name == "Done already" && (c.value ?? "") == "on" })
+            assert all.any({ c => c.name == "Unknown" && c.value.is_none() })
+            for name in ["Secret", "Pin"] {
+                let secret = all.filter({ c => c.name == name })
+                assert secret.len() == 1 && secret[0].target.is_none() && secret[0].value.is_none()
+            }
+        }
+    }
+}
+
+test "only the subrole makes a search field" {
+    let fields = kids([
+        node("AXTextField", "Find", cat([text("AXSubrole", "AXSearchField"), text("AXValue", "old")])), node("AXTextField", "Search", text("AXValue", "old")),
+        node("AXTextArea", "Chat", text("AXSubrole", "AXSearchField")), node("AXTextField", "Pin", text("AXSubrole", "AXSecureTextField")),
+    ])
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(node("AXWindow", "Main", fields)))
+        defer Cf.release(root)
+        provide { FakeAx(root) } { assert controls(PID)?.filter({ c => c.search }).map({ c => c.name.clone() }) == ["Find"] }
+    }
+}
+
+test "a menu list has every path, but not the Apple menu" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            let all = menus_while(PID) { => true }?
+            assert std.text.join(all.map({ m => "${m.depth} ${m.name}" }), ", ") == "0 File, 1 New, 1 Save, 1 Late, 1 Copy, 1 Copy, 1 Recent, 2 a.txt"
+            assert outcome(try { let _ = menus_while(PID) { => false }?; true }) == "stopped"
+        }
+    }
+}
+
+test "the only search field needs no name" {
+    let bare = node("AXTextField", "", cat([text("AXSubrole", "AXSearchField"), text("AXValue", "old"), RETURN]))
+    let other = node("AXTextField", "City", RETURN)
+    let blank = node("AXTextField", "", RETURN)
+    let named = node("AXTextField", "Find", cat([text("AXSubrole", "AXSearchField"), RETURN]))
+    let off = node("AXTextField", "", cat([text("AXSubrole", "AXSearchField"), RETURN, OFF]))
+    let cases = [(kids([bare.clone(), other.clone(), blank.clone()]), "search", "ok"), (kids([other.clone(), blank.clone()]), "not_found", "not_found"), (kids([bare.clone(), bare.clone()]), "ambiguous", "ambiguous"), (kids([bare.clone(), off.clone()]), "ambiguous", "ambiguous"),
+        (kids([bare.clone(), named.clone()]), "ambiguous", "ambiguous"), (kids([named.clone(), other.clone()]), "not_found", "not_found"), (kids([off.clone()]), "disabled", "disabled")]
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        for c in cases {
+            let root = load(fake_app(node("AXWindow", "Main", c.0)))
+            defer Cf.release(root)
+            let before = all_holders(root)
+            provide { FakeAx(root) } {
+                assert field_kind("") == c.1
+                assert outcome(try { type_text(PID, one(""), "new", .None, { _ => () }) { => true }?; true }) == c.2
+            }
+            assert all_holders(root) == before
+        }
+        let root = load(fake_app(node("AXWindow", "Main", kids([bare, named, blank]))))
+        defer Cf.release(root)
+        provide { FakeAx(root) } { assert controls(PID)?.map({ c => c.target.clone() }) == [.None, .Some(""), .None, .None] }
+    }
+}
+
+fn at(x: i64, y: i64, width: i64, height: i64) -> str {
+    cat([with("AXPosition", pair(x, y)), with("AXSize", pair(width, height))])
+}
+
+test "each change shows its place first" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let bar_item = node("AXMenuBarItem", "File", at(50, 0, 40, 24))
+        let in_menu = node("AXMenuItem", "New", with("AXParent", node("AXMenu", "", with("AXParent", bar_item))))
+        let menu = node("AXMenuBar", "", kids([node("AXMenuBarItem", "File", kids([node("AXMenu", "", kids([in_menu]))]))]))
+        let front = node("AXWindow", "Main", cat([at(-5, 10, 300, 200), kids([
+            node("AXButton", "One", at(10, 20, 30, 40)), node("AXButton", "Bare", ""), node("AXButton", "Empty", at(1, 1, 0, 9)),
+            node("AXTextField", "Name", cat([at(1, 2, 3, 4), RETURN])),
+            node("AXCheckBox", "Wrap", cat([at(5, 6, 7, 8), with("AXValue", "<integer>0</integer>"), with("After", "<integer>1</integer>")])),
+        ])]))
+        let root = load("<plist version=\"1.0\">${node("AXApplication", "App", cat([with("AXFocusedWindow", front), with("AXMenuBar", menu)]))}</plist>")
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            let seen: Vec<str> = []
+            let note = "Done"
+            press_one(PID, one("One"), .None, { el => seen.push("${shown(el)} ${count(el, note)}") }) { => true }?
+            type_text(PID, one("Name"), "x", .None, { el => seen.push("${shown(el)} ${text_attribute(el, "AXValue") ?? "?"}") }) { => true }?
+            set_state(PID, one("Wrap"), true, .None, { el => seen.push("${shown(el)} ${count(el, note)}") }) { => true }?
+            let field = pin_submit(PID, one("Name"), .None) { => true }?
+            submit(PID, one("Name"), field, { el => seen.push("${shown(el)} ${count(el, note)}") }) { => true }?
+            unpin(field)
+            // Nothing changes, so there is nothing to look at.
+            set_state(PID, one("Wrap"), true, .None, { el => seen.push(shown(el)) }) { => true }?
+            choose(PID, ["File", "New"], .None, { el => seen.push(shown(el)) }) { => true }?
+            press_one(PID, one("Bare"), .None, { el => seen.push(shown(el)) }) { => true }?
+            press_one(PID, one("Empty"), .None, { el => seen.push(shown(el)) }) { => true }?
+            assert std.text.join(seen, ", ") == "10 20 30 40 0, 1 2 3 4 , 5 6 7 8 0, 1 2 3 4 0, 50 0 40 24, none, none"
+            assert window_place(PID) == .Some(Place { x: -5.0, y: 10.0, width: 300.0, height: 200.0 })
+        }
+    }
+}
+
+fn pair(a: i64, b: i64) -> str { "<dict><key>a</key><integer>$a</integer><key>b</key><integer>$b</integer></dict>" }
+
+fn shown(el: std.ffi.Ptr<u8>) -> str needs { Sys } {
+    match place_of(el) { .Some(p) => "${p.x.to_i64()} ${p.y.to_i64()} ${p.width.to_i64()} ${p.height.to_i64()}", .None => "none" }
+}

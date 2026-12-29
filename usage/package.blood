@@ -1,0 +1,6 @@
+/// Counts what model calls cost, on this Mac only. It has no C code. The clock and the files
+/// come from the caller, so tests can replace them. See docs/usage.md.
+Package {
+    name: "usage"
+    version: "0.1.0"
+}

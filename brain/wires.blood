@@ -1,0 +1,161 @@
+/// The connections: the app, the model server and the signals. One loop waits for all of them, so a
+/// stop is seen at once, also while the model thinks or an action runs.
+namespace brain
+
+const APP: u64 = 0
+const MODEL: u64 = 1
+const SIGNAL: u64 = 2
+/// The id of the `task` request. Its reply means stop.
+const TASK: u64 = 1
+/// The longest that a model may think. Loading a large one takes most of that.
+const THINK_TIME: u64 = 300000000000
+const MAX_ANSWER: u64 = 4194304
+/// How often a call to Claude looks for a stop, in nanoseconds. Blood gives no way to wait for a program and
+/// the app at the same time.
+const GLANCE: u64 = 20000000
+
+/// Why nothing goes on.
+@derive(Copy)
+enum Ended {
+    /// Somebody sent `stop` to the app.
+    Stopped
+    /// Control-C, or the end of the terminal.
+    Interrupted
+    /// The app is gone.
+    Lost
+    /// The app does not know `task`, so a stop would not reach us in time.
+    TooOld
+}
+
+/// `sent` is true if the model may have worked, so that the call can cost something.
+struct NoModel { message: str, sent: bool }
+
+struct Wires { poll: std.sys.Poller, app: i32, inbox: std.bytes.Bytes, next: u64, asking: bool }
+
+/// What `look` saw.
+@derive(Copy)
+struct Seen { app: bool, model: bool }
+
+/// Waits for the app or the model until `end`, on the clock of `std.sys.Clock.now`.
+fn Wires.look(mut w: Wires, end: Option<u64>) -> Seen needs { std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let events: Vec<std.sys.PollEvent> = []
+    let left: Option<u64> = match end {
+        .Some(t) => { let now = std.sys.Clock.now(); .Some(if t > now { t - now } else { 0 }) }
+        .None => .None,
+    }
+    let _ = try { std.sys.Poll.wait(mut w.poll, mut events, left)? } catch { std.sys.IoError { .. } => fail Ended.Lost }
+    let seen = Seen { app: false, model: false }
+    for e in events {
+        if e.token.raw == SIGNAL { fail Ended.Interrupted }
+        if e.token.raw == APP { seen.app = true }
+        if e.token.raw == MODEL { seen.model = true }
+    }
+    seen
+}
+
+/// Sends a request and gives its id.
+fn Wires.send(mut w: Wires, move r: control.Request) -> u64 needs { std.sys.Net } fails { Ended } {
+    w.next = w.next + 1
+    let line = std.json.encode<control.Request>(control.Request { id: w.next, ..r })
+    line.push("\n")
+    let fd = std.os.from_raw(w.app)
+    let sent = try { std.sys.Net.send(fd, line)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    if !sent { fail Ended.Lost }
+    w.next
+}
+
+/// Reads what the app sent. Gives the reply to `id` if it is there.
+fn Wires.hear(mut w: Wires, id: u64) -> Option<control.Reply> needs { std.sys.Net } fails { Ended } {
+    let fd = std.os.from_raw(w.app)
+    let n = try { std.sys.Net.recv_upto(fd, mut w.inbox, 1048576)? } catch { std.sys.IoError { .. } => 0 }
+    let _ = std.os.into_raw(move fd)
+    if n == 0 { fail Ended.Lost }
+    let found: Option<control.Reply> = .None
+    let at: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(w.inbox, at, w.inbox.len(), '\n')
+        if end == w.inbox.len() { break }
+        let r = try { std.json.decode_bytes<control.Reply>(w.inbox.view_of()[at..end])? } catch { std.json.Bad { .. } => fail Ended.Lost }
+        if r.id == .Some(TASK) {
+            // The other replies to the task tell when the safety question opens and closes.
+            if r.question is .Some(state) { w.asking = state == "open" }
+            else { fail if r.error is .Some(e) && e.code == "bad_request" { Ended.TooOld } else { Ended.Stopped } }
+        }
+        if r.id == .Some(id) { found = .Some(move r) }
+        at = end + 1
+    }
+    w.inbox.consume(at)
+    found
+}
+
+/// Waits for the reply to `id`. Gives none each time the safety question opens before that.
+fn Wires.reply(mut w: Wires, id: u64) -> Option<control.Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    loop {
+        if !w.look(.None)?.app { continue }
+        w.asking = false
+        if w.hear(id)? is .Some(r) { return .Some(r) }
+        if w.asking { return .None }
+    }
+}
+
+fn Wires.ask(mut w: Wires, move r: control.Request) -> control.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let id = w.send(move r)?
+    loop { if w.reply(id)? is .Some(reply) { return reply } }
+}
+
+fn Wires.pause(mut w: Wires, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let end = std.sys.Clock.now() + ms * 1000000
+    while std.sys.Clock.now() < end { if w.look(.Some(end))?.app { let _ = w.hear(0)? } }
+}
+
+/// Sends `request` to the model server and gives all it answers. When this ends early, it closes the
+/// connection. Ollama then stops the model, and a late answer has nowhere to go.
+fn Wires.think(mut w: Wires, port: u16, request: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended, NoModel } {
+    let limit = std.os.Timespec { sec: 2, nsec: 0 }
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(limit))? } catch {
+        std.sys.IoError { .. } => fail NoModel { message: "Ollama does not answer on port $port. Is it running?", sent: false }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.send(fd, request)?
+        std.sys.Poll.register_fd(mut w.poll, fd.borrow(), std.sys.Token { raw: MODEL }, std.sys.Interest.of(.Readable))?
+    } catch { std.sys.IoError { .. } => fail NoModel { message: "The connection to the model server broke.", sent: true } }
+    defer std.sys.Poll.deregister_fd(mut w.poll, fd.borrow()) ?? ()
+    let answer = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + THINK_TIME
+    loop {
+        let seen = w.look(.Some(end))?
+        // The app first, so that a stop wins over an answer that comes at the same time.
+        if seen.app { let _ = w.hear(0)? }
+        if seen.model {
+            let n = try { std.sys.Net.recv_upto(fd, mut answer, 65536)? } catch { std.sys.IoError { .. } => fail NoModel { message: "The connection to the model server broke.", sent: true } }
+            if n == 0 { return answer }
+            if answer.len() > MAX_ANSWER { fail NoModel { message: "The model's answer is too long.", sent: true } }
+        }
+        if std.sys.Clock.now() >= end { fail NoModel { message: "The model took too long.", sent: true } }
+    }
+}
+
+/// Gives `request` to the program that calls Claude, and gives all it writes. When this ends early, it
+/// ends the program, and the call with it.
+fn Wires.think_in(mut w: Wires, helper: str, request: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Ended, NoModel } {
+    let broke = "The program that calls Claude does not work. Build Blood Drive again with ./build.sh."
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(std.sys.command(helper), options)? } catch { std.sys.IoError { .. } => fail NoModel { message: broke, sent: false } }
+    defer child.abort()
+    try { child.write_all("${request.len()}\n$request")? } catch { std.sys.IoError { .. } => fail NoModel { message: broke, sent: false } }
+    let answer = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + THINK_TIME
+    loop {
+        // The app first, so that a stop wins over an answer that comes at the same time.
+        if w.look(.Some(0))?.app { let _ = w.hear(0)?; continue }
+        let ended = try { child.read_stdout_within(mut answer, GLANCE)? == 0 } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => false
+            std.sys.IoError { .. } => fail NoModel { message: broke, sent: true }
+        }
+        if ended { return answer }
+        if answer.len() > MAX_ANSWER + 100 { fail NoModel { message: "The model's answer is too long.", sent: true } }
+        if std.sys.Clock.now() >= end { fail NoModel { message: "The model took too long.", sent: true } }
+    }
+}

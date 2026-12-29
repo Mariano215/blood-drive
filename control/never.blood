@@ -1,0 +1,76 @@
+/// The apps that Blood Drive never touches until the user takes them off the list in the settings.
+namespace control
+
+@derive(std.Json)
+pub struct NeverApp {
+    pub name: str
+    pub id: str
+    /// Where the app always is, or "".
+    pub path: str
+}
+
+/// Name, bundle identifier, path if macOS fixes it, and where the identifier was read on December 29, 2026:
+/// mac: the app on macOS 27.2. store: Apple's App Store catalog, where the maker publishes it.
+/// maker: the maker's own page or source code. cask: only Homebrew's description of the app.
+/// The banks are iPhone and iPad apps, which an Apple silicon Mac can run if the bank allows it.
+const NEVER: str = r#"Passwords|com.apple.Passwords|/System/Applications/Passwords.app|mac
+Keychain Access|com.apple.keychainaccess|/System/Library/CoreServices/Applications/Keychain Access.app|mac
+System Settings|com.apple.systempreferences|/System/Applications/System Settings.app|mac
+Terminal|com.apple.Terminal|/System/Applications/Utilities/Terminal.app|mac
+Script Editor|com.apple.ScriptEditor2|/System/Applications/Utilities/Script Editor.app|mac
+Automator|com.apple.Automator|/System/Applications/Automator.app|mac
+Shortcuts|com.apple.shortcuts|/System/Applications/Shortcuts.app|mac
+cmux|com.cmuxterm.app||mac
+iTerm|com.googlecode.iterm2||maker
+Ghostty|com.mitchellh.ghostty||maker
+Warp|dev.warp.Warp-Stable||maker
+Warp Preview|dev.warp.Warp-Preview||maker
+Alacritty|org.alacritty||maker
+kitty|net.kovidgoyal.kitty||maker
+WezTerm|com.github.wez.wezterm||maker
+Hyper|co.zeit.hyper||maker
+Tabby|org.tabby||maker
+Rio|com.raphaelamorim.rio||maker
+Wave|dev.commandline.waveterm||maker
+Termius|com.termius-dmg.mac||cask
+1Password|com.1password.1password||maker
+1Password 7|com.agilebits.onepassword7||store
+1Password for Safari|com.1password.safari||store
+Bitwarden|com.bitwarden.desktop||maker
+Dashlane|com.dashlane.dashlanephonefinal||store
+Enpass|in.sinew.Enpass-Desktop||store
+KeePassXC|org.keepassxc.keepassxc||maker
+KeePassium|com.keepassium.ios||store
+Keeper|com.callpod.keepermac.lite||store
+Keeper|com.keepersecurity.passwordmanager||cask
+LastPass for Safari|com.lastpass.lastpassforsafari||store
+LastPass|com.lastpass.lastpassmacdesktop||cask
+LastPass|com.lastpass.LastPass||cask
+MacPass|com.hicknhacksoftware.MacPass||maker
+NordPass|com.nordpass.safari.app.password.manager||store
+NordPass|com.nordsec.nordpass||cask
+Proton Pass|me.proton.pass.electron||maker
+Proton Pass for Safari|me.proton.pass.catalyst||store
+RoboForm|com.sibersystems.RoboFormMac||store
+RoboForm|com.SiberSystems.RoboForm||cask
+Secrets|com.outercorner.Secrets||store
+Strongbox|com.markmcguill.strongbox||store
+Ally|com.ally.MobileBanking||store
+Bank of America|com.bankofamerica.BofA||store
+Capital One|com.capitalone.enterprisemobilebanking||store
+Cash App|com.squareup.cash||store
+Charles Schwab|com.schwab.schwabmobile||store
+Chase|com.chase||store
+Citi Mobile|com.citigroup.citimobile||store
+Fidelity|com.fidelity.watchlist||store
+PayPal|com.yourcompany.PPClient||store
+PNC|com.pnc.pncmobile||store
+TD Bank|com.tdbank.iphoneapp||store
+Truist|com.truistmobile.truist||store
+U.S. Bank|com.usbank.icmobilebanking||store
+Venmo|net.kortina.labs.Venmo||store
+Wells Fargo|com.wf.mobilebanking||store"#
+
+pub fn never_touch() -> Vec<NeverApp> {
+    NEVER.split("\n").map({ line => { let p = line.split("|"); NeverApp { name: p[0].clone(), id: p[1].clone(), path: p[2].clone() } } })
+}

@@ -1,0 +1,206 @@
+/// Which apps Blood Drive may use. Every request passes `enter` before it reads or changes anything
+/// in an app. The answer of the user is in allowed-apps.json. See docs/safety.md.
+namespace control
+
+/// Blood Drive and its voice app, whose windows hold the settings. Both identifiers can change
+/// before the launch. The first one is also in build.sh. An identifier that starts with one of these
+/// and a dot counts too. The voice part has no identifier yet, so the names of the program files count, in any folder.
+const OWN_IDS: str = "local.blood-drive,local.blood-drive.voice"
+const OWN_PROGRAMS: str = "BloodVoice,Fang,blood_drive,blood-drive"
+
+const ALLOWED: str = "allowed-apps.json"
+
+/// One app with a remembered Yes. Both must match.
+@derive(std.Json, Eq)
+pub struct AllowedApp { pub program: str, pub bundle_id: str }
+
+/// Which program a request is about, with everything that can block it.
+@derive(Eq)
+struct Identity {
+    program: str
+    /// The identifier of the innermost app around the program, or "".
+    id: str
+    /// The app folders around the program, from the outside, and their identifiers.
+    bundles: Vec<str>
+    ids: Vec<str>
+}
+
+/// The right to use one app for one request. Only `enter` makes it.
+pub struct Entry {
+    priv subject: Subject
+    priv app: Identity
+    priv every: bool
+    priv warning: Option<str>
+}
+
+pub fn Entry.program(e: Entry) -> str { e.app.program.clone() }
+
+/// The apps around a program: each folder in its path that ends in .app.
+fn bundles_of(program: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let path = ""
+    for part in program.split("/") {
+        path.push(part)
+        if part.len() > 4 && std.text.lower(part).ends_with(".app") { out.push(path.clone()) }
+        path.push("/")
+    }
+    // The program itself is a file and no folder.
+    if out.contains(program) { let _ = out.pop() ?? "" }
+    out
+}
+
+fn identify(program: str) -> Identity needs { Guard } {
+    let bundles = bundles_of(program)
+    let ids = bundles.map { b => Guard.bundle_id(b) }
+    Identity { program: program.clone(), id: if ids.is_empty() { "" } else { ids[ids.len() - 1].clone() }, bundles: bundles, ids: ids }
+}
+
+fn program_now(s: Subject) -> str needs { Guard } { match s { .Process { pid } => Guard.program(pid), .Program { path } => path.clone() } }
+
+/// macOS makes a folder here for an iPhone app, and for a downloaded app that was never moved, and runs
+/// the app from there. The folder can be another one at the next start. The path alone proves nothing.
+const MOVED: str = "/private/var/folders/"
+
+/// True if the process runs the code of an installed app from such a folder. Both need a valid signature
+/// and the same code hash.
+fn is_same_code(pid: i32, program: str, installed: str) -> bool needs { Guard } {
+    if !program.starts_with(MOVED) { return false }
+    let code = Guard.running_code(pid)
+    !code.is_empty() && code == Guard.file_code(installed)
+}
+
+/// The app whose Yes counts: the installed one if this is its code, or else the app itself.
+fn installed(subject: Subject, app: Identity) -> Identity needs { Guard } {
+    if subject is .Process { pid } && !app.id.is_empty() && app.program.starts_with(MOVED) {
+        for program in Guard.copies(app.id) {
+            if is_same_code(pid, app.program, program) { return identify(program) }
+        }
+    }
+    app.clone()
+}
+
+/// One match is enough: the identifier, one that starts with it and a dot, or a path. The path of an
+/// app also matches an app with the same file name in any other folder, because macOS can run it from there.
+fn Identity.is(a: Identity, entry: str) -> bool {
+    if entry.is_empty() { return false }
+    if entry.starts_with("/") {
+        let path = if entry.ends_with("/") { entry[0..entry.len() - 1].clone() } else { entry.clone() }
+        return std.text.eq_fold(a.program, path) || a.bundles.any({ b => std.text.eq_fold(b, path) || (is_app(path) && std.text.eq_fold(last_part(b), last_part(path))) })
+    }
+    let small = std.text.lower(entry)
+    a.ids.any({ id => std.text.lower(id) == small || std.text.lower(id).starts_with("$small.") })
+}
+
+fn last_part(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+fn is_app(path: str) -> bool { std.text.lower(path).ends_with(".app") }
+
+fn Identity.is_own(a: Identity) -> bool {
+    let parts = a.program.split("/")
+    OWN_PROGRAMS.split(",").any({ n => std.text.eq_fold(n, parts[parts.len() - 1]) }) || OWN_IDS.split(",").any({ id => a.is(id) })
+}
+
+fn Identity.is_blocked(a: Identity, rules: Rules) -> bool needs { Guard } {
+    for entry in rules.blocked {
+        if a.is(entry) { return true }
+        // The file name can differ in the other folder, so the identifier of the blocked app counts too.
+        let around = if entry.starts_with("/") { bundles_of("$entry/") } else { [] }
+        if !around.is_empty() && (a.is(around[around.len() - 1]) || a.is(Guard.bundle_id(around[around.len() - 1]))) { return true }
+    }
+    for app in never_touch() {
+        if rules.unblocked.any({ u => std.text.eq_fold(u, app.id) }) { continue }
+        if a.is(app.id) || a.is(app.path) { return true }
+    }
+    false
+}
+
+/// Lets a request into an app, or fails. It asks the user the first time. Nothing in the app may be
+/// read or changed before this.
+pub fn enter(folder: str, subject: Subject, ticket: Ticket, mut note: usage.Deed) -> Entry needs { Guard, std.sys.Fs } fails { Fault } {
+    let program = program_now(subject)
+    // Without a path, nobody can tell which app this is, or later whether it is still the same one.
+    if program.is_empty() { fail Fault { code: "no_app", message: "That app does not run, or macOS does not say which one it is." } }
+    let app = identify(program)
+    note.app = .Some(plain_app_name(program))
+    if program.starts_with(QUESTION_WINDOWS) {
+        fail Fault { code: "declined", message: "Blood Drive never acts in the window that asks the user." }
+    }
+    if app.is_own() { fail Fault { code: "own_window", message: "Blood Drive never acts in its own windows." } }
+    let rules = read_rules(folder)?
+    if app.is_blocked(rules) { fail blocked(program) }
+    let holder = installed(subject, app)
+    note.app = .Some(plain_app_name(holder.program))
+    if holder.is_blocked(rules) { fail blocked(holder.program) }
+    if !is_allowed(folder, holder) {
+        let remembered = !holder.id.is_empty()
+        let place = if holder.bundles.is_empty() { program.clone() } else { holder.bundles[0].clone() }
+        let detail = "It is at ${quoted(place)}. ${if remembered { "Yes is remembered." } else { "It has no identifier, so Yes counts for this request only." }} No counts for this request only."
+        let answer = ask_user("Allow Blood Drive to use ${app_name(holder.program)}?", detail, ticket)
+        note.app_answer = .Some(answer.clone())
+        if answer == "stopped" { fail stopped_fault() }
+        if answer != "yes" { fail Fault { code: "declined", message: "The user did not allow Blood Drive to use this app." } }
+        // The process can end while the question is open, and another app can get its number.
+        if program_now(subject) != program || identify(program) != app || installed(subject, app) != holder { fail app_changed() }
+        // If this can't be saved, the Yes still counts for this request.
+        if remembered { remember(folder, holder) ?? () }
+    }
+    Entry { subject: subject.clone(), app: app, every: rules.every, warning: rules.warning.clone() }
+}
+
+/// Fails if the process is another program now, or gone. Its number can go to another app at any time.
+pub fn Entry.still(e: Entry) needs { Guard } fails { Fault } {
+    let now = program_now(e.subject)
+    if now.is_empty() { fail Fault { code: "no_app", message: "That app does not run any more." } }
+    if now != e.app.program { fail app_changed() }
+}
+
+fn blocked(program: str) -> Fault { Fault { code: "blocked_app", message: "${app_name(program)} is on the list of apps that Blood Drive never touches. Only you can change that, in the settings." } }
+
+fn app_changed() -> Fault { Fault { code: "changed", message: "Another app has this process ID now, so nothing more was done." } }
+
+/// Shows a question. Every question goes through here. Gives "yes", "no" or "stopped".
+fn ask_user(question: str, detail: str, ticket: Ticket) -> str needs { Guard } {
+    let yes = false
+    if !ticket.stopped() {
+        ticket.question("open")
+        yes = Guard.ask(question, detail, ticket)
+        ticket.question("closed")
+    }
+    if ticket.stopped() { "stopped" } else if yes { "yes" } else { "no" }
+}
+
+/// The remembered apps. A damaged file remembers nothing, so Blood Drive asks again.
+pub fn read_allowed(folder: str) -> Vec<AllowedApp> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<AllowedApp>>(std.sys.Fs.read_text(std.path.join(folder, ALLOWED))?)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => []
+    }
+}
+
+fn is_allowed(folder: str, app: Identity) -> bool needs { std.sys.Fs } {
+    !app.id.is_empty() && read_allowed(folder).any({ a => a.program == app.program && a.bundle_id == app.id })
+}
+
+fn remember(folder: str, app: Identity) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = usage.lock(folder)?
+    defer std.sys.Fs.close_quiet(move held)
+    let all = read_allowed(folder)
+    all.push(AllowedApp { program: app.program.clone(), bundle_id: app.id.clone() })
+    write_allowed(folder, all)?
+}
+
+/// Takes back a Yes, for a bundle identifier or a program path. False if there was none.
+/// It can only make the rules stricter, so a request may do it.
+pub fn forget(folder: str, app: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = usage.lock(folder)?
+    defer std.sys.Fs.close_quiet(move held)
+    let all = read_allowed(folder)
+    let before = all.len()
+    all.retain { a => a.bundle_id != app && a.program != app }
+    if all.len() == before { return false }
+    write_allowed(folder, all)?
+    true
+}
+
+fn write_allowed(folder: str, all: Vec<AllowedApp>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    usage.replace_file(std.path.join(folder, ALLOWED), std.bytes.of_str("${std.json.encode<Vec<AllowedApp>>(all)}\n"))?
+}

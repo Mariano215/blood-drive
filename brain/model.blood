@@ -1,0 +1,61 @@
+/// The model behind the brain. A provider is two functions: `model_request` makes the bytes to send, and
+/// `read_said` gets the answer from the bytes that came back. Claude's are in claude.blood.
+namespace brain
+
+/// What a model said and what it used. With a `problem`, the text is of no use, but the call still cost something.
+struct Said { text: str, units: Vec<usage.Units>, problem: Option<str> }
+
+/// `sent` is true if the model may have worked, so that the call can cost something.
+struct BadReply { message: str, sent: bool }
+
+/// The most tokens that Ollama may answer with.
+const OLLAMA_OUTPUT: u64 = 400
+
+/// How long Ollama keeps the model after its last use. The same as in voice (Chat.swift), or a typed request would
+/// make it leave earlier.
+const OLLAMA_STAYS: str = "30m"
+
+/// What a call costs at most if nobody told: a token has at least one byte, and the answer has a limit.
+fn at_most(s: Settings, request: str) -> Vec<usage.Units> {
+    [usage.Units { kind: "input_text", count: request.len() }, usage.Units { kind: "output_text", count: match s.provider { .Ollama => OLLAMA_OUTPUT, .Anthropic => MAX_OUTPUT } }]
+}
+
+/// Without both counts, the cost would look too low.
+fn is_counted(units: Vec<usage.Units>) -> bool { ["input_text", "output_text"].all({ k => units.any({ u => u.kind == k }) }) }
+
+fn model_request(s: Settings, system: str, prompt: str, must_end: bool) -> str {
+    match s.provider {
+        .Ollama => {
+            // The same context size as voice. Ollama loads the model again if it differs.
+            // No chance (temperature 0), because small models then make fewer mistakes in JSON.
+            let body = "{\"model\":${text_json(s.model)},\"messages\":[{\"role\":\"system\",\"content\":${text_json(system)}},{\"role\":\"user\",\"content\":${text_json(prompt)}}],\"stream\":false,\"think\":false,\"keep_alive\":\"$OLLAMA_STAYS\",\"format\":${if must_end { END_SHAPE } else { SHAPE }},\"options\":{\"num_ctx\":8192,\"num_predict\":$OLLAMA_OUTPUT,\"temperature\":0}}"
+            // HTTP 1.0, so the answer comes in one piece and ends when the connection does.
+            "POST /api/chat HTTP/1.0\r\nHost: 127.0.0.1:${s.port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        }
+        .Anthropic => claude_request(s.model, system, prompt, must_end),
+    }
+}
+
+fn read_said(s: Settings, bytes: std.bytes.Bytes) -> Said fails { BadReply } {
+    match s.provider {
+        .Ollama => {
+            let text = bytes.to_str() ?? ""
+            let parts = text.split("\r\n\r\n")
+            if parts.len() < 2 { fail BadReply { message: "The model server gave no answer.", sent: true } }
+            let status = parts[0].split(" ")
+            let body = std.text.join(parts.slice(1, parts.len()), "\r\n\r\n")
+            try {
+                let c = std.json.Cursor.new(std.bytes.of_str(body))
+                if status.len() < 2 || status[1] != "200" { fail BadReply { message: "The model server refused: ${c.str_or("error", "no reason")?}", sent: false } }
+                let units: Vec<usage.Units> = []
+                if c.opt_u64("prompt_eval_count")? is .Some(n) { units.push(usage.Units { kind: "input_text", count: n }) }
+                if c.opt_u64("eval_count")? is .Some(n) { units.push(usage.Units { kind: "output_text", count: n }) }
+                Said { text: c.field("message")?.field("content")?.as_str()?, units: units, problem: .None }
+            } catch { BadReply { message, sent } => fail BadReply { message: message.clone(), sent: sent }
+                std.json.Bad { .. } => fail BadReply { message: "The model server gave an answer that can't be read.", sent: true } }
+        }
+        .Anthropic => read_claude(bytes)?,
+    }
+}
+
+fn text_json(text: str) -> str { std.json.encode<str>(text) }

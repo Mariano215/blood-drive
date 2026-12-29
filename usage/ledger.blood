@@ -1,0 +1,123 @@
+/// Adds up the records. It keeps one sum for each day and model, so its size does not grow with
+/// each call.
+namespace usage
+
+/// The sum for one local day, model and purpose.
+pub struct Line {
+    pub day: str
+    pub provider: str
+    pub model: str
+    pub purpose: str
+    /// Calls, or sessions for reports that are totals. A session counts on its first day.
+    pub calls: u64
+    pub reports: u64
+    pub failed: u64
+    /// Reports whose units are only an estimate.
+    pub estimates: u64
+    pub units: Vec<Units>
+    pub cost: u64
+    /// Reports whose price is unknown. `cost` leaves them out.
+    pub unknown: u64
+    pub response_ms: u64
+    pub responses: u64
+}
+
+/// `first` and `last` are the times of its reports, in nanoseconds.
+pub struct Session { pub units: Vec<Units>, pub cost: u64, pub unknown: u64, pub first: i64, pub last: i64 }
+
+pub struct Ledger {
+    pub lines: Vec<Line>
+    pub sessions: Map<str, Session>
+    pub tasks: Map<str, u64>
+    /// Lines of the file that could not be read.
+    pub skipped: u64
+}
+
+pub fn Ledger.new() -> Ledger {
+    Ledger { lines: [], sessions: Map.new<str, Session>(), tasks: Map.new<str, u64>(), skipped: 0 }
+}
+
+pub fn session_key(provider: str, model: str, session: str) -> str { "$provider $model $session" }
+
+fn add_units(mut to: Vec<Units>, more: Vec<Units>) {
+    for u in more {
+        if to.find_index({ t => t.kind == u.kind }) is .Some(i) { to[i].count = plus(to[i].count, u.count) }
+        else { to.push(u.clone()) }
+    }
+}
+
+/// The part of a report that is new. A total replaces the earlier total of its session, so only
+/// the difference counts. A total that arrives late and is lower adds nothing.
+/// `old` is what is known of the session.
+fn added(old: Option<Session>, c: Call) -> Vec<Units> {
+    let units: Vec<Units> = c.units ?? []
+    if (c.counting ?? "change") != "total" { return units.clone() }
+    let .Some(old) = old else { return units.clone() }
+    let out: Vec<Units> = []
+    for u in units {
+        let before: u64 = 0
+        for o in old.units { if o.kind == u.kind { before = o.count } }
+        out.push(Units { kind: u.kind.clone(), count: if u.count > before { u.count - before } else { 0 } })
+    }
+    out
+}
+
+/// Adds a report to what is known of its session.
+fn add_session(mut to: Map<str, Session>, r: Record, at: i64) {
+    let .Some(id) = r.session else { return }
+    let key = session_key(r.provider, r.model, id)
+    let s = to.lookup(key) ?? Session { units: [], cost: 0, unknown: 0, first: at, last: at }
+    add_units(mut s.units, r.units)
+    s.cost = plus(s.cost, r.cost_nanodollars ?? 0)
+    if r.cost_nanodollars.is_none() { s.unknown = s.unknown + 1 }
+    s.first = std.num.min(s.first, at)
+    s.last = std.num.max(s.last, at)
+    to.insert(move key, move s)
+}
+
+/// Adds a record that happened at `at`, in nanoseconds, on the local day `day`.
+pub fn Ledger.add(mut l: Ledger, r: Record, day: str, at: i64) {
+    let cost = r.cost_nanodollars ?? 0
+    let is_new = true
+    if r.session is .Some(id) && r.counting == "total" { is_new = !l.sessions.contains(session_key(r.provider, r.model, id)) }
+    add_session(mut l.sessions, r, at)
+    if r.task is .Some(id) {
+        let before = l.tasks.lookup(id) ?? 0
+        l.tasks.insert(id.clone(), plus(before, cost))
+    }
+    let i = l.line_for(r, day)
+    l.lines[i].reports = l.lines[i].reports + 1
+    if is_new { l.lines[i].calls = l.lines[i].calls + 1 }
+    if r.result == "failed" { l.lines[i].failed = l.lines[i].failed + 1 }
+    if r.estimated == .Some(true) { l.lines[i].estimates = l.lines[i].estimates + 1 }
+    add_units(mut l.lines[i].units, r.units)
+    l.lines[i].cost = plus(l.lines[i].cost, cost)
+    if r.cost_nanodollars.is_none() { l.lines[i].unknown = l.lines[i].unknown + 1 }
+    if r.response_ms is .Some(ms) {
+        l.lines[i].response_ms = plus(l.lines[i].response_ms, ms)
+        l.lines[i].responses = l.lines[i].responses + 1
+    }
+}
+
+/// Finds or makes the line. It looks from the end, because records come in the order of time.
+fn Ledger.line_for(mut l: Ledger, r: Record, day: str) -> u64 {
+    let i = l.lines.len()
+    while i > 0 {
+        i = i - 1
+        let line = l.lines[i]
+        if line.day == day && line.model == r.model && line.provider == r.provider && line.purpose == r.purpose { return i }
+        if line.day < day { break }
+    }
+    l.lines.push(Line {
+        day: day.clone(), provider: r.provider.clone(), model: r.model.clone(), purpose: r.purpose.clone(),
+        calls: 0, reports: 0, failed: 0, estimates: 0, units: [], cost: 0, unknown: 0, response_ms: 0, responses: 0,
+    })
+    l.lines.len() - 1
+}
+
+/// The known cost of a day ("2026-12-29") or a month ("2026-12").
+pub fn Ledger.spent(l: Ledger, period: str) -> u64 {
+    let sum: u64 = 0
+    for line in l.lines { if line.day.starts_with(period) { sum = plus(sum, line.cost) } }
+    sum
+}

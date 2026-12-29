@@ -1,0 +1,142 @@
+/// Starts an installed app, or brings it forward, and waits for its window. Declared by hand from
+/// Apple's headers, like sys.blood.
+namespace mac_desktop
+
+/// PROC_UID_ONLY: the processes of one user. Another user can have the same app open.
+const OF_USER: u32 = 4
+const MAX_PROCESSES: u64 = 16384
+
+pub shareable extern service Launch {
+    fn url_new(alloc: Option<std.ffi.Ptr<u8>>, path: [u8], folder: u8) -> Option<std.ffi.Ptr<u8>> = "CFURLCreateFromFileSystemRepresentation"
+    fn url_path(url: std.ffi.Ptr<u8>, absolute: u8, mut buf: [u8]) -> u8 = "CFURLGetFileSystemRepresentation"
+    fn bundle_new(alloc: Option<std.ffi.Ptr<u8>>, url: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFBundleCreate"
+    fn bundle_program(b: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFBundleCopyExecutableURL"
+    // The bundle owns its identifier, and nobody releases the main bundle.
+    fn bundle_id(b: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFBundleGetIdentifier"
+    fn bundle_info(url: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFBundleCopyInfoDictionaryInDirectory"
+    fn main_bundle() -> Option<std.ffi.Ptr<u8>> = "CFBundleGetMainBundle"
+    fn apps_with(id: std.ffi.Ptr<u8>, error: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "LSCopyApplicationURLsForBundleIdentifier"
+    fn open_url(url: std.ffi.Ptr<u8>, opened: Option<std.ffi.Ptr<u8>>) -> i32 = "LSOpenCFURLRef"
+    fn processes(kind: u32, user: u32, @ptr mut buf: [i32], size: i32) -> i32 = "proc_listpids"
+    fn user() -> u32 = "getuid"
+}
+
+/// The program file that macOS runs for the app in this folder. It starts nothing.
+/// Fails for Blood Drive itself, under any file name.
+pub fn program_of(bundle: str) -> str needs { Cf, Launch } fails { Error } {
+    let url = created(Launch.url_new(.None, std.bytes.of_str(bundle), 1))
+    defer Cf.release(url)
+    let .Some(b) = Launch.bundle_new(.None, url) else { fail not_an_app() }
+    defer Cf.release(b)
+    let id = id_of(.Some(b))
+    if !id.is_empty() && id == id_of(Launch.main_bundle()) { fail own_window() }
+    let .Some(program) = Launch.bundle_program(b) else { fail not_an_app() }
+    defer Cf.release(program)
+    let path = path_of(program)
+    if path.is_empty() { fail not_an_app() }
+    path
+}
+
+/// The path of a file URL, or "".
+priv fn path_of(url: std.ffi.Ptr<u8>) -> str needs { Launch } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+    if Launch.url_path(url, 1, mut buf) == 0 { return "" }
+    let end: u64 = 0
+    while end < buf.len() && buf[end] != 0 { end = end + 1 }
+    std.text.from_utf8_lossy(buf[0..end])
+}
+
+/// The bundle identifier in the app's folder, or "" if there is none. It comes from the file each
+/// time: a CFBundle keeps the old one after another app took the folder.
+pub fn bundle_id(bundle: str) -> str needs { Cf, Launch } {
+    let .Some(url) = Launch.url_new(.None, std.bytes.of_str(bundle), 1) else { return "" }
+    defer Cf.release(url)
+    let .Some(info) = Launch.bundle_info(url) else { return "" }
+    defer Cf.release(info)
+    let key = new_string("CFBundleIdentifier")
+    defer Cf.release(key)
+    let .Some(id) = Cf.dict_get(info, key) else { return "" }
+    text_of(id)
+}
+
+priv fn not_an_app() -> Error { problem("not_found", "That app has no program that can be started.") }
+
+priv fn id_of(bundle: Option<std.ffi.Ptr<u8>>) -> str needs { Cf, Launch } {
+    let .Some(b) = bundle else { return "" }
+    let .Some(id) = Launch.bundle_id(b) else { return "" }
+    text_of(id)
+}
+
+/// Opens the app in the folder `bundle`, and gives the process that runs `program` once it has a
+/// window. For an app that runs already, the same call brings it forward and asks it for a window.
+/// An app that has started stays open after a stop, a timeout or a refusal by macOS. Opening needs no permission,
+/// and only an app that runs can say if macOS lets this program use it.
+pub fn open_app(bundle: str, program: str, ms: u64, going: () -> bool) -> i32
+    needs { Sys, AskSys, Launch, Code, std.tasks.Tasks } fails { Error } {
+    // Without any permission, nobody could tell when it has a window.
+    if !may_try() { fail .NotTrusted }
+    let url = created(Launch.url_new(.None, std.bytes.of_str(bundle), 1))
+    defer Cf.release(url)
+    if !going() { fail .Stopped }
+    let code = Launch.open_url(url, .None)
+    if code != 0 { fail Error.Refused { code: code } }
+    ready(program, ms, going)?
+}
+
+/// Waits until a process of this user runs `program`, or the same code in another folder, and has a window.
+priv fn ready(program: str, ms: u64, going: () -> bool) -> i32 needs { Sys, AskSys, Launch, Code, std.tasks.Tasks } fails { Error } {
+    let end = std.perf.now_ns() + ms * 1000000
+    loop {
+        let found = running(program)
+        if found.is_empty() { found = running_elsewhere(program) }
+        for pid in found {
+            if !going() { fail .Stopped }
+            if has_window(pid)? { return pid }
+        }
+        // 50 ms between looks, but a stop is seen sooner.
+        for _i in 0..5 {
+            if std.perf.now_ns() >= end { fail problem("timeout", "It did not appear in time.") }
+            pause(going)?
+        }
+    }
+}
+
+/// The processes of this user that run exactly this program file.
+priv fn running(program: str) -> Vec<i32> needs { AskSys, Launch } {
+    // An empty path would match every process that macOS does not describe.
+    if program.is_empty() { return [] }
+    processes() { p => p == program }
+}
+
+/// macOS runs iPhone apps, and some downloaded apps, from another folder. The
+/// file name only says which signatures to read. The code hash decides.
+priv fn running_elsewhere(program: str) -> Vec<i32> needs { Cf, AskSys, Launch, Code } {
+    let parts = program.split("/")
+    let end = "/${parts[parts.len() - 1]}"
+    let same_name = processes() { p => p.ends_with(end) }
+    if same_name.is_empty() { return [] }
+    let code = file_code(program)
+    if code.is_empty() { return [] }
+    same_name.retain { pid => running_code(pid) == code }
+    same_name
+}
+
+/// The processes of this user with a program path that `wanted` takes.
+priv fn processes(wanted: (str) -> bool) -> Vec<i32> needs { AskSys, Launch } {
+    let out: Vec<i32> = []
+    let buf: Vec<i32> = Vec.filled<i32>(MAX_PROCESSES, 0)
+    let used = Launch.processes(OF_USER, Launch.user(), mut buf, (MAX_PROCESSES * 4).to_i32())
+    if used <= 0 { return out }
+    for pid in buf[0..used.to_u64() / 4] { if pid > 0 && wanted(program(pid)) { out.push(pid) } }
+    out
+}
+
+priv fn has_window(pid: i32) -> bool needs { Sys } fails { Error } {
+    let window = try { focused_window(pid)? } catch {
+        Error.NoWindow => return false
+        e => fail e
+    }
+    defer Cf.release(window)
+    // While the screen is locked, macOS gives the app itself.
+    text_attribute(window, "AXRole")? == "AXWindow"
+}

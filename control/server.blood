@@ -1,0 +1,414 @@
+/// One thread owns the sockets and the queue. One worker runs the actions, so a slow app or an open
+/// question never keeps the server from reading `stop`. Another worker reads and writes usage.
+namespace control
+
+/// More open requests than this are refused as "busy".
+const MAX_QUEUE: u64 = 1024
+const MAX_CLIENTS: u64 = 64
+/// A client that lets this many reply bytes wait is disconnected.
+const MAX_OUTBOX: u64 = 16777216
+/// What one drain reads from one client at most.
+const MAX_DRAIN: u64 = 1048576
+/// Old records are removed this often, in nanoseconds, also when nobody asks for anything.
+pub const CLEAN_EVERY: u64 = 3600000000000
+const LISTENER: u64 = 0
+const WORKER: u64 = 1
+
+/// The right to run job `number`. A stop raises `limit` to the last job it covers.
+@derive(Copy)
+pub struct Ticket { priv number: u64, priv limit: view std.sync.Atomic<u64>, priv bell: Option<Bell> = .None }
+
+/// How the worker tells the loop about a question while its job still runs.
+@derive(Copy)
+struct Bell { client: u64, watchers: view std.sync.Atomic<u64>, results: view std.sync.Channel<Finished>, waker: view std.sys.Waker }
+
+/// `state` is "open" or "closed". The client hears it if it holds a task.
+fn Ticket.question(t: Ticket, state: str) {
+    let .Some(b) = t.bell else { return }
+    let _ = b.results.try_send(Finished { number: 0, client: b.client, news: .Question { state: state.clone() }, line: "" })
+    b.waker.wake()
+}
+
+/// True if somebody wants to know the places. Ask first, because it takes time to find one.
+pub fn Ticket.watched(t: Ticket) -> bool { t.bell is .Some(b) && any_in(b.watchers) }
+
+fn any_in(watchers: std.sync.Atomic<u64>) -> bool { watchers.load(.Relaxed) > 0 }
+
+/// Tells every watcher where the next change happens. It waits for nobody.
+pub fn Ticket.place(t: Ticket, place: Place) {
+    let .Some(b) = t.bell else { return }
+    let _ = b.results.try_send(Finished { number: 0, client: 0, line: "", news: .Place { place: place } })
+    b.waker.wake()
+}
+
+pub fn Ticket.stopped(t: Ticket) -> bool { covers(t.limit, t.number) }
+
+fn covers(limit: std.sync.Atomic<u64>, number: u64) -> bool { limit.load(.Acquire) >= number }
+
+pub fn stopped_fault() -> Fault { Fault { code: "stopped", message: "The request was stopped." } }
+
+struct Job { number: u64, client: u64, id: u64, action: Action, session: Option<str> }
+/// `number` is 0 if no job ended with it.
+struct Finished { number: u64, client: u64, line: str, news: News = .Reply }
+enum News { Reply, Question { state: str }, Place { place: Place } }
+struct UsageJob { client: u64, id: u64, ask: Ask }
+
+struct Client {
+    key: u64
+    fd: i32
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    writing: bool
+    /// The `task` request that waits for a stop.
+    task: Option<u64>
+    /// The `watch` request of a client that wants the places.
+    watch: Option<u64>
+    /// Its task was stopped, so its actions are refused until it opens a new one.
+    ended: bool
+    /// When this client last sent something, in turns of the loop.
+    turn: u64
+}
+
+/// A stop or quit that waits for the running job.
+@derive(Copy)
+struct Waiting { client: u64, id: u64, cancelled: u64 }
+
+struct State {
+    poll: std.sys.Poller
+    clients: Vec<Client>
+    next_client: u64
+    queue: Vec<Job>
+    /// The job the worker has: its number and client.
+    running: Option<(u64, u64)>
+    last_number: u64
+    waiting: Vec<Waiting>
+    quitting: bool
+    turn: u64
+}
+
+/// Serves until a client sends `quit`. The caller owns `listener` and has checked `folder`.
+pub fn serve(listener: std.os.Fd, folder: str, clean_every: u64)
+    needs { Actions, Guard, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let s = State {
+        poll: std.sys.Poll.open()?, clients: [], next_client: 2,
+        queue: [], running: .None, last_number: 0, waiting: [], quitting: false, turn: 0,
+    }
+    defer std.sys.Poll.close(mut s.poll) ?? ()
+    std.sys.Poll.register(mut s.poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let waker = s.poll.waker(std.sys.Token { raw: WORKER })?
+    defer std.sys.Waker.release(move waker)
+    let limit = std.sync.Atomic.new(0u64)
+    let watchers = std.sync.Atomic.new(0u64)
+    let jobs = std.sync.Channel.new<Job>(1)
+    defer std.sync.Channel.release(move jobs)
+    let counts = std.sync.Channel.new<UsageJob>(MAX_QUEUE)
+    defer std.sync.Channel.release(move counts)
+    let results = std.sync.Channel.new<Finished>(0)
+    defer std.sync.Channel.release(move results)
+    scope {
+        let worker = fork { work(jobs, results, counts, folder, limit, watchers, waker) }
+        let counter = fork { count(counts, results, folder, waker) }
+        run_loop(mut s, listener, jobs, counts, results, limit, watchers, clean_every)
+        std.sync.Channel.close(jobs)
+        // What clients recorded before `quit` is still written.
+        std.sync.Channel.close(counts)
+        std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move counter)
+    }
+    while !s.clients.is_empty() { drop_client(mut s, s.clients[0].key, limit) }
+}
+
+fn work(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Finished>, counts: std.sync.Channel<UsageJob>, folder: str, limit: std.sync.Atomic<u64>, watchers: std.sync.Atomic<u64>, waker: std.sys.Waker) needs { Actions, Guard, std.sys.Fs } {
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let note = usage.Deed.new(job.action.op(), job.session)
+        let reply = perform(folder, job.id, job.action, Ticket { number: job.number, limit: limit, bell: .Some(Bell { client: job.client, watchers: watchers, results: results, waker: waker }) }, mut note)
+        // Before the reply, so that a report after it has this action.
+        let _ = counts.send(UsageJob { client: 0, id: 0, ask: Ask.Note { deed: move note } })
+        let line = std.json.encode<Reply>(reply)
+        let _ = results.try_send(Finished { number: job.number, client: job.client, line: move line })
+        waker.wake()
+    }
+}
+
+fn count(counts: std.sync.Channel<UsageJob>, results: std.sync.Channel<Finished>, folder: str, waker: std.sys.Waker) needs { std.sys.Fs, std.sys.Clock } {
+    let store = usage.Store.new(folder)
+    store.clean() ?? ()
+    while true {
+        let job = try { counts.recv()? } catch { std.sync.ChannelClosed {} => return }
+        // Nobody waits for these two. A full disk must not stop the actions.
+        if job.ask is .Note { deed } { store.note(deed) ?? (); continue }
+        if job.ask is .Clean { store.clean() ?? (); continue }
+        let reply = answer(mut store, folder, job)
+        let line = std.json.encode<Reply>(reply)
+        let _ = results.try_send(Finished { number: 0, client: job.client, line: move line })
+        waker.wake()
+    }
+}
+
+fn answer(mut store: usage.Store, folder: str, job: UsageJob) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        match job.ask {
+            .Record { call } => Reply { meter: .Some(store.record(call)?), ..Reply.done(job.id) },
+            .Allow { call } => {
+                let m = store.allow(call)?
+                if m.limit != "reached" { Reply { meter: .Some(move m), ..Reply.done(job.id) } } else {
+                    let why = (m.warning ?? "A limit is reached.").clone()
+                    Reply { meter: .Some(move m), ..Reply.failed(.Some(job.id), "over_limit", why) }
+                }
+            }
+            .Report { about } => Reply { report: .Some(store.report(about)?), ..Reply.done(job.id) },
+            .Forget { app } => Reply { changed: .Some(forget(folder, app)?), ..Reply.done(job.id) },
+            .Note { .. } | .Clean => Reply.done(job.id),
+            .Summary => Reply { usage: .Some(store.summary()?), ..Reply.done(job.id) },
+        }
+    } catch { std.sys.IoError { path, .. } => Reply.failed(.Some(job.id), "storage", "Could not use the file $path.") }
+}
+
+fn run_loop(mut s: State, listener: std.os.Fd, jobs: std.sync.Channel<Job>, counts: std.sync.Channel<UsageJob>, results: std.sync.Channel<Finished>, limit: std.sync.Atomic<u64>, watchers: std.sync.Atomic<u64>, clean_every: u64)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    let cleaned = std.perf.now_ns()
+    while !(s.quitting && s.running.is_none()) {
+        s.turn = s.turn + 1
+        let _ = std.sys.Poll.wait(mut s.poll, mut events, .Some(clean_every)) ?? 0
+        // By the clock, because a busy client can keep the wait from ever running out.
+        if std.perf.now_ns() - cleaned >= clean_every || events.is_empty() { cleaned = std.perf.now_ns(); let _ = counts.try_send(UsageJob { client: 0, id: 0, ask: Ask.Clean }) }
+        // Clients first: a request that arrived before the worker finished comes before its result.
+        for e in events {
+            if e.token.raw == LISTENER { accept_all(mut s, listener, limit) }
+            else if e.token.raw != WORKER {
+                if e.writable { flush(mut s, e.token.raw, limit) }
+                if e.readable || e.hangup { read_client(mut s, e.token.raw, counts, limit, false) }
+            }
+        }
+        while true {
+            let r = match results.try_recv() { .Ok(r) => r, .Err(_) => break }
+            if r.news is .Question { state } {
+                if find(s, r.client) is .Some(i) && s.clients[i].task is .Some(id) {
+                    send(mut s, r.client, encode(Reply { question: .Some(state.clone()), ..Reply.done(id) }), limit)
+                }
+                continue
+            }
+            if r.news is .Place { place } {
+                // A slow watcher can be dropped by `send`, so the list is made first.
+                let watching = s.clients.filter { c => c.watch.is_some() }.map { c => (c.key, c.watch ?? 0) }
+                for w in watching { send(mut s, w.0, encode(Reply { place: .Some(place), ..Reply.done(w.1) }), limit) }
+                continue
+            }
+            if r.number != 0 { s.running = .None }
+            send(mut s, r.client, r.line, limit)
+        }
+        watchers.store(s.clients.filter({ c => c.watch.is_some() }).len(), .Relaxed)
+        if s.running.is_none() {
+            answer_waiting(mut s, limit)
+            if !s.queue.is_empty() {
+                let .Some(job) = (try s.queue.remove(0)).ok() else { return }
+                s.running = .Some((job.number, job.client))
+                let _ = jobs.try_send(move job)
+            }
+        }
+    }
+}
+
+fn accept_all(mut s: State, listener: std.os.Fd, limit: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    while true {
+        let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch { std.sys.IoError { .. } => return }
+        let peer = try { Option.Some(std.sys.Unix.peer(fd)?.uid()) } catch { std.sys.IoError { .. } => Option<u32>.None }
+        if peer.is_none() || peer != std.os.current_euid() || (s.clients.len() >= MAX_CLIENTS && !evict(mut s, limit)) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let raw = std.os.into_raw(move fd)
+        let key = s.next_client
+        s.next_client = key + 1
+        s.clients.push(Client { key: key, fd: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), writing: false, task: .None, watch: .None, ended: false, turn: s.turn })
+        let watched = try { std.sys.Poll.register(mut s.poll, raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+        if !watched { drop_client(mut s, key, limit) }
+    }
+}
+
+/// Disconnects the client that has been silent longest and waits for nothing.
+fn evict(mut s: State, limit: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let oldest: Option<(u64, u64)> = .None
+    for c in s.clients {
+        let key = c.key
+        let busy = c.task.is_some() || (s.running is .Some(r) && r.1 == key) || s.queue.any { j => j.client == key } || s.waiting.any { w => w.client == key }
+        if !busy {
+            if oldest is .Some(o) && o.1 <= c.turn { continue }
+            oldest = .Some((key, c.turn))
+        }
+    }
+    let .Some(o) = oldest else { return false }
+    drop_client(mut s, o.0, limit)
+    true
+}
+
+/// Closes a client. Nothing it asked for stays queued, and its running job stops.
+fn drop_client(mut s: State, key: u64, limit: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = find(s, key) else { return }
+    let .Some(c) = (try s.clients.remove(i)).ok() else { return }
+    std.sys.Poll.deregister(mut s.poll, c.fd) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+    s.queue.retain { j => j.client != key }
+    s.waiting.retain { w => w.client != key }
+    // The queue is in order, so every job up to the running one has already ended.
+    if s.running is .Some(r) && r.1 == key { raise(limit, r.0) }
+}
+
+/// An empty or full socket, or a signal, only means "later".
+fn fatal(kind: std.sys.IoKind) -> bool {
+    match kind { .WouldBlock => false, .Other { code } => code != std.os.EINTR, _ => true }
+}
+
+fn find(s: State, key: u64) -> Option<u64> {
+    for i in 0..s.clients.len() { if s.clients[i].key == key { return .Some(i) } }
+    .None
+}
+
+fn raise(limit: std.sync.Atomic<u64>, to: u64) { if limit.load(.Relaxed) < to { limit.store(to, .Release) } }
+
+/// Reads once from a client and handles every whole line. With `drain`, reads all it has sent.
+fn read_client(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, drain: bool) needs { std.sys.Net, std.sys.Poll } {
+    let ended = false
+    let got: u64 = 0
+    let .Some(i) = find(s, key) else { return }
+    s.clients[i].turn = s.turn
+    let inbox = std.mem.take(mut s.clients[i].inbox)
+    let fd = std.os.from_raw(s.clients[i].fd)
+    while true {
+        let n = try { std.sys.Net.recv_upto(fd, mut inbox, 65536)? } catch {
+            std.sys.IoError { kind, .. } => { ended = fatal(kind); break }
+        }
+        if n == 0 { ended = true; break }
+        got = got + n
+        if !drain || got >= MAX_DRAIN { break }
+    }
+    let _ = std.os.into_raw(move fd)
+    let at: u64 = 0
+    let too_long = false
+    while true {
+        let end = std.bytes.find_byte(inbox, at, inbox.len(), '\n')
+        too_long = end - at > MAX_LINE
+        if too_long || end == inbox.len() { break }
+        handle(mut s, key, inbox.view_of()[at..end], counts, limit, drain)
+        at = end + 1
+    }
+    if too_long {
+        send(mut s, key, encode(Reply.failed(.None, "too_large", "A request line can have $MAX_LINE bytes.")), limit)
+        ended = true
+    }
+    if ended { drop_client(mut s, key, limit); return }
+    inbox.consume(at)
+    if find(s, key) is .Some(j) { s.clients[j].inbox = move inbox }
+}
+
+fn encode(r: Reply) -> str { std.json.encode<Reply>(r) }
+
+fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, draining: bool) needs { std.sys.Net, std.sys.Poll } {
+    let (id, op, session) = try { parse(line)? } catch {
+        Refused { id, message } => { send(mut s, key, encode(Reply.failed(id, "bad_request", message)), limit); return }
+    }
+    match op {
+        .Ping => send(mut s, key, encode(Reply { features: .Some(FEATURES.split(",")), ..Reply.done(id) }), limit),
+        .Task => {
+            let .Some(i) = find(s, key) else { return }
+            if s.clients[i].task.is_some() { send(mut s, key, encode(Reply.failed(.Some(id), "bad_request", "A task is already open.")), limit); return }
+            s.clients[i].task = .Some(id)
+            s.clients[i].ended = false
+        }
+        .Watch => {
+            let .Some(i) = find(s, key) else { return }
+            if s.clients[i].watch.is_some() { send(mut s, key, encode(Reply.failed(.Some(id), "bad_request", "A watch is already open.")), limit); return }
+            s.clients[i].watch = .Some(id)
+            // The reply says that it started.
+            send(mut s, key, encode(Reply.done(id)), limit)
+        }
+        .Stop => stop(mut s, key, id, counts, limit, draining),
+        .Quit => { s.quitting = true; stop(mut s, key, id, counts, limit, draining) }
+        .Count { ask } => {
+            if counts.try_send(UsageJob { client: key, id: id, ask: move ask }).is_err() {
+                send(mut s, key, encode(Reply.failed(.Some(id), "busy", "Too many requests are waiting.")), limit)
+            }
+        }
+        .Run { action } => {
+            if find(s, key) is .Some(i) && s.clients[i].ended { send(mut s, key, encode(Reply.failed(.Some(id), "stopped", "The task was stopped.")), limit) }
+            else if s.quitting { send(mut s, key, encode(Reply.failed(.Some(id), "stopped", "The server is quitting.")), limit) }
+            else if s.queue.len() >= MAX_QUEUE { send(mut s, key, encode(Reply.failed(.Some(id), "busy", "Too many requests are waiting.")), limit) }
+            else {
+                s.last_number = s.last_number + 1
+                s.queue.push(Job { number: s.last_number, client: key, id: id, action: move action, session: move session })
+            }
+        }
+    }
+}
+
+/// Cancels every request that arrived before this one. The reply waits for the running job.
+fn stop(mut s: State, key: u64, id: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, draining: bool) needs { std.sys.Net, std.sys.Poll } {
+    // Requests that other clients already sent also came before the stop.
+    if !draining {
+        let others = s.clients.map { c => c.key }
+        for other in others {
+            if other != key { read_client(mut s, other, counts, limit, true) }
+        }
+    }
+    raise(limit, s.last_number)
+    end_tasks(mut s, limit)
+    let cancelled = std.mem.take(mut s.queue)
+    s.waiting.push(Waiting { client: key, id: id, cancelled: cancelled.len() })
+    for job in cancelled {
+        let r = Reply.failed(.Some(job.id), "stopped", stopped_fault().message)
+        if job.action.is_press() { r.pressed = .Some(0) }
+        send(mut s, job.client, encode(r), limit)
+    }
+}
+
+/// Tells every client with an open task at once. An action that such a client sends before it knows
+/// of the stop is refused too.
+fn end_tasks(mut s: State, limit: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Poll } {
+    let ended: Vec<(u64, u64)> = []
+    for i in 0..s.clients.len() {
+        let .Some(id) = s.clients[i].task else { continue }
+        s.clients[i].task = .None
+        s.clients[i].ended = true
+        ended.push((s.clients[i].key, id))
+    }
+    for e in ended { send(mut s, e.0, encode(Reply.failed(.Some(e.1), "stopped", stopped_fault().message)), limit) }
+}
+
+fn answer_waiting(mut s: State, limit: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Poll } {
+    for w in std.mem.take(mut s.waiting) {
+        send(mut s, w.client, encode(Reply { cancelled: .Some(w.cancelled), ..Reply.done(w.id) }), limit)
+    }
+}
+
+fn send(mut s: State, key: u64, line: str, limit: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = find(s, key) else { return }
+    s.clients[i].outbox.push_str(line)
+    s.clients[i].outbox.push_byte('\n')
+    if s.clients[i].outbox.len() > MAX_OUTBOX { drop_client(mut s, key, limit) } else { flush(mut s, key, limit) }
+}
+
+/// Writes what the socket takes now, and asks the poller about the rest.
+fn flush(mut s: State, key: u64, limit: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = find(s, key) else { return }
+    let failed = false
+    let fd = std.os.from_raw(s.clients[i].fd)
+    let at: u64 = 0
+    while at < s.clients[i].outbox.len() {
+        let n = try { std.sys.Net.send_from(fd, s.clients[i].outbox, at)? } catch {
+            std.sys.IoError { kind, .. } => { failed = fatal(kind); break }
+        }
+        at = at + n
+    }
+    let raw = std.os.into_raw(move fd)
+    s.clients[i].outbox.consume(at)
+    let writing = !s.clients[i].outbox.is_empty()
+    if !failed && writing != s.clients[i].writing {
+        s.clients[i].writing = writing
+        let interest = if writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        failed = try { std.sys.Poll.modify(mut s.poll, raw, std.sys.Token { raw: key }, interest)?; false } catch { std.sys.IoError { .. } => true }
+    }
+    if failed { drop_client(mut s, key, limit) }
+}

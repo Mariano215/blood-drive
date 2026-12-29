@@ -1,0 +1,63 @@
+/// The yes or no window, and the program file of a process. Declared by hand from Apple's
+/// headers, like sys.blood.
+namespace mac_desktop
+
+/// The caution sign. The default button is No.
+const CAUTION: u64 = 2
+/// Only this answer is a Yes. Return gives 0, and Escape gives 3.
+const SECOND_BUTTON: u64 = 1
+/// How often an open question checks for a stop, in seconds.
+const STEP: f64 = 0.02
+
+pub shareable extern service AskSys {
+    fn pid_path(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_pidpath"
+    fn data_new(alloc: Option<std.ffi.Ptr<u8>>, bytes: [u8]) -> Option<std.ffi.Ptr<u8>> = "CFDataCreate"
+    fn plist_new(alloc: Option<std.ffi.Ptr<u8>>, data: std.ffi.Ptr<u8>, options: u64, format: Option<std.ffi.Ptr<u8>>, error: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "CFPropertyListCreateWithData"
+    fn notice_new(alloc: Option<std.ffi.Ptr<u8>>, timeout: f64, flags: u64, mut error: i32, content: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFUserNotificationCreate"
+    fn notice_wait(n: std.ffi.Ptr<u8>, timeout: f64, mut answer: u64) -> i32 = "CFUserNotificationReceiveResponse"
+    fn notice_cancel(n: std.ffi.Ptr<u8>) -> i32 = "CFUserNotificationCancel"
+    fn free(r: std.ffi.Ptr<u8>) = "CFRelease"
+}
+
+/// The program file of a process, or "" if macOS does not say.
+pub fn program(pid: i32) -> str needs { AskSys } {
+    // The largest size that macOS accepts.
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let used = AskSys.pid_path(pid, mut buf, 4096)
+    if used <= 0 { return "" }
+    std.text.from_utf8_lossy(buf[0..used.to_u64()])
+}
+
+/// Shows a question with the buttons No and Yes, and waits as long as it takes. True only for
+/// Yes. It closes the window and gives false when `going` is false.
+pub fn ask(question: str, detail: str, going: () -> bool) -> bool needs { AskSys } {
+    let .Some(data) = AskSys.data_new(.None, std.bytes.of_str(content(question, detail))) else { return false }
+    defer AskSys.free(data)
+    let .Some(dict) = AskSys.plist_new(.None, data, 0, .None, .None) else { return false }
+    defer AskSys.free(dict)
+    let error: i32 = 0
+    let .Some(notice) = AskSys.notice_new(.None, 0.0, CAUTION, mut error, dict) else { return false }
+    defer AskSys.free(notice)
+    if error != 0 { return false }
+    while going() {
+        let answer: u64 = 0
+        let start = std.perf.now_ns()
+        // The low two bits say which button.
+        if AskSys.notice_wait(notice, STEP, mut answer) == 0 { return answer & 3 == SECOND_BUTTON }
+        // An early return without an answer is an error, not the end of the step. Then there may be no window.
+        if std.perf.now_ns() - start < 5000000 { break }
+    }
+    let _ = AskSys.notice_cancel(notice)
+    false
+}
+
+/// The window's texts as a property list, which CoreFoundation turns into a dictionary.
+priv fn content(question: str, detail: str) -> str {
+    let out = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>"#
+    let texts = [("AlertHeader", question.clone()), ("AlertMessage", detail.clone()), ("DefaultButtonTitle", "No"), ("AlternateButtonTitle", "Yes")]
+    for t in texts { out.push("<key>${t.0}</key><string>${escape(t.1)}</string>") }
+    out.push("<key>AlertTopMost</key><true/></dict></plist>")
+    out
+}
+
+priv fn escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }

@@ -1,0 +1,31 @@
+/// blood-drive usage                    prints today and this month, by model
+/// blood-drive usage --json             the same as JSON
+/// blood-drive usage delete             deletes the records
+/// blood-drive usage limit PERIOD AMOUNT   PERIOD is task, day or month. AMOUNT is dollars or "off"
+///
+/// Works on the files, so the app need not run. Limits can only be changed here or in limits.json.
+/// The socket has no request for it, so that a client can't raise its own limit by accident.
+namespace client
+
+fn show_usage(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let store = usage.Store.new(control.folder())
+    try {
+        if args.is_empty() { std.sys.Stdio.write_out(store.summary()?.text())? }
+        else if args.len() == 1 && args[0] == "--json" { std.sys.Stdio.write_out("${std.json.encode<usage.Summary>(store.summary()?)}\n")? }
+        else if args.len() == 1 && args[0] == "delete" {
+            store.delete()?
+            std.sys.Stdio.write_out("The usage records are deleted.\n")?
+        }
+        else if args.len() == 3 && args[0] == "limit" {
+            // 448 is 0700, which the app needs.
+            if !std.sys.Fs.exists(control.folder())? { std.sys.Fs.create_dir_mode(control.folder(), 448)? }
+            store.set_limit(args[1], if args[2] == "off" { .None } else { .Some(args[2].clone()) })?
+            std.sys.Stdio.write_out("The limit is set.\n")?
+        }
+        else { return explain("usage: blood-drive usage [--json | delete | limit (task | day | month) (DOLLARS | off)]", 2) }
+        0
+    } catch {
+        usage.BadFile { message } => explain(message, 2)
+        std.sys.IoError { path, .. } => explain("Could not use the file $path.", 1)
+    }
+}

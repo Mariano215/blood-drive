@@ -1,0 +1,199 @@
+/// blood_drive                      the same as serve, for example after a double-click
+/// blood_drive PID                  lists the controls in that process's window
+/// blood_drive PID press NAME...    presses the buttons with those names, in order
+/// blood_drive open APP             opens an installed app, or brings it forward
+/// blood_drive PID COMMAND ...      the other commands are in docs/protocol.md
+/// blood_drive serve                stays in the background and serves the control socket
+///
+/// Without arguments and with BLOOD_DRIVE_STATUS, as from run.sh, it lists the controls in the front window.
+///
+/// Several names in one run are much faster than one run for each, because macOS starts the
+/// app only once. The first press that fails stops the run.
+///
+/// Exit status: 0 success, 1 the action failed, 2 the arguments are wrong.
+/// If BLOOD_DRIVE_STATUS names a file, the exit status is also written there,
+/// because a program started by `open` can't return its status to the caller.
+/// If BLOOD_DRIVE_TIMING is set, stderr also gets "time STEP NANOSECONDS" lines.
+namespace blood_drive
+
+/// Connects the actions to macOS. It looks the window up for every action, so it never uses a
+/// window that is gone.
+/// `home` is the user's folder, for ~/Applications.
+layer Desktop(home: str): control.Actions needs { mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, mac_desktop.Code, std.tasks.Tasks, std.sys.Fs } {
+    fn front() -> i32 fails { control.Fault } { try { mac_desktop.front_pid()? } catch { e => fail fault(e, "") } }
+    fn list(pid: Option<i32>, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
+        try {
+            let target = match pid { .Some(p) => p, .None => mac_desktop.front_pid()? }
+            let found = mac_desktop.controls_while(target) { => !ticket.stopped() }?
+            let out: Vec<control.Item> = Vec.with_capacity<control.Item>(found.len())
+            for c in move found { out.push(control.Item { depth: c.depth, role: c.role, name: c.name, target: c.target, value: c.value, search: if c.search { .Some(true) } else { .None } }) }
+            out
+        } catch { e => fail fault(e, match pid { .Some(p) => mac_desktop.program(p), .None => "" }) }
+    }
+    fn menus(pid: i32, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
+        try {
+            mac_desktop.menus_while(pid) { => !ticket.stopped() }?.map({ c => control.Item { depth: c.depth, role: c.role.clone(), name: c.name.clone(), target: .None, value: .None, search: .None } })
+        } catch { e => fail fault(e, mac_desktop.program(pid)) }
+    }
+    fn pin(pid: i32, act: control.Act, old: Option<control.Pin>, ticket: control.Ticket) -> control.Pin fails { control.Fault } {
+        try {
+            let p = match act {
+                .Press { name, position } => mac_desktop.pin_press(pid, target(name, position), mac_pin(old)) { => !ticket.stopped() }?,
+                .Type { field, text } => mac_desktop.pin_type(pid, target(field, .None), text, mac_pin(old)) { => !ticket.stopped() }?,
+                .Submit { field, .. } => mac_desktop.pin_submit(pid, target(field, .None), mac_pin(old)) { => !ticket.stopped() }?,
+                .Choose { path } => mac_desktop.pin_choose(pid, path, mac_pin(old)) { => !ticket.stopped() }?,
+                .Set { name, on } => mac_desktop.pin_set(pid, target(name, .None), on, mac_pin(old)) { => !ticket.stopped() }?,
+                .Open { .. } => fail mac_desktop.Error.NotFound,
+            }
+            control.Pin { el: p.el, count: p.count, search: p.search }
+        } catch { e => fail fault(e, mac_desktop.program(pid)) }
+    }
+    fn unpin(pin: control.Pin) { mac_desktop.unpin(mac_desktop.Pin { el: pin.el, count: pin.count, search: pin.search }) }
+    fn act(pid: i32, act: control.Act, pin: Option<control.Pin>, ticket: control.Ticket) -> bool fails { control.Fault } {
+        try {
+            match act {
+                .Press { name, position } => mac_desktop.press_one(pid, target(name, position), mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
+                .Type { field, text } => mac_desktop.type_text(pid, target(field, .None), text, mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
+                .Submit { field, .. } => {
+                    // Without a pin, nobody knows which kind of field was checked.
+                    let .Some(p) = mac_pin(pin) else { fail mac_desktop.Error.NotFound }
+                    mac_desktop.submit(pid, target(field, .None), p, { el => show(el, ticket) }) { => !ticket.stopped() }?
+                }
+                .Choose { path } => mac_desktop.choose(pid, path, mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
+                .Set { name, on } => return mac_desktop.set_state(pid, target(name, .None), on, mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
+                // It has its own function below.
+                .Open { .. } => fail mac_desktop.Error.NotFound,
+            }
+            true
+        } catch { e => fail fault(e, mac_desktop.program(pid)) }
+    }
+    fn wait(pid: i32, sight: control.Sight, ms: u64, ticket: control.Ticket) fails { control.Fault } {
+        let what = match sight {
+            .Control { name } => mac_desktop.Sight.Control { name: name.clone() },
+            .Window { title } => mac_desktop.Sight.Window { title: title.clone() },
+        }
+        try { mac_desktop.wait_for(pid, what, ms) { => !ticket.stopped() }? } catch { e => fail fault(e, mac_desktop.program(pid)) }
+    }
+    fn find_app(name: str) -> control.App fails { control.Fault } {
+        let bundle = control.find_bundle(name, control.app_folders(home))?
+        let file = try { mac_desktop.program_of(bundle)? } catch { e => fail fault(e, bundle) }
+        // macOS names a process by the real file. It must be a part of the app that was found.
+        let program = std.sys.Fs.resolve(file) ?? ""
+        if !program.starts_with("$bundle/") { fail control.Fault { code: "not_found", message: "That app has no program that can be started." } }
+        control.App { bundle: move bundle, program: move program }
+    }
+    fn open(app: control.App, ms: u64, ticket: control.Ticket) -> i32 fails { control.Fault } {
+        let pid = try { mac_desktop.open_app(app.bundle, app.program, ms) { => !ticket.stopped() }? } catch { e => fail fault(e, app.program) }
+        if ticket.watched() { if mac_desktop.window_place(pid) is .Some(p) { ticket.place(shared(p)) } }
+        pid
+    }
+}
+
+/// Tells the watchers where the next change happens. Without one, it costs nothing.
+fn show(el: std.ffi.Ptr<u8>, ticket: control.Ticket) needs { mac_desktop.Sys } {
+    if ticket.watched() { if mac_desktop.place_of(el) is .Some(p) { ticket.place(shared(p)) } }
+}
+
+fn shared(p: mac_desktop.Place) -> control.Place { control.Place { x: p.x, y: p.y, width: p.width, height: p.height } }
+
+fn target(name: str, position: Option<u64>) -> mac_desktop.Target { mac_desktop.Target { name: name.clone(), position: position } }
+
+fn mac_pin(pin: Option<control.Pin>) -> Option<mac_desktop.Pin> {
+    let .Some(p) = pin else { return .None }
+    .Some(mac_desktop.Pin { el: p.el, count: p.count, search: p.search })
+}
+
+/// The question before a risky action, in macOS's own window.
+layer Question: control.Guard needs { mac_desktop.AskSys, mac_desktop.Cf, mac_desktop.Launch, mac_desktop.Code, std.sys.Fs } {
+    fn program(pid: i32) -> str { mac_desktop.program(pid) }
+    fn bundle_id(bundle: str) -> str { mac_desktop.bundle_id(bundle) }
+    fn running_code(pid: i32) -> str { mac_desktop.running_code(pid) }
+    fn file_code(program: str) -> str { mac_desktop.file_code(program) }
+    fn copies(id: str) -> Vec<str> { mac_desktop.copies(id) }
+    fn ask(question: str, detail: str, ticket: control.Ticket) -> bool {
+        mac_desktop.ask(question, detail) { => !ticket.stopped() }
+    }
+}
+
+/// `program` is the program file of the app, or "" if nobody knows it.
+fn fault(e: mac_desktop.Error, program: str) -> control.Fault needs { std.sys.Fs } {
+    match e {
+        .NotTrusted => control.Fault { code: "not_trusted", message: mac_desktop.permission_help(control.plain_app_name(program), mac_desktop.mac_version()) },
+        .NoWindow => control.Fault { code: "no_window", message: "That app has no window, or the screen is locked." },
+        .NotFound => control.Fault { code: "not_found", message: "No button has that name." },
+        .NoAnswer => control.Fault { code: "no_answer", message: "The app did not answer." },
+        .Stopped => control.stopped_fault(),
+        .Problem { code, message } => control.Fault { code: code.clone(), message: message.clone() },
+        .Refused { code } => control.Fault { code: "refused", message: "The app refused, code $code." },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if control.serves(args, std.sys.Env.var("BLOOD_DRIVE_STATUS") ?? "") {
+        return provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Clock.Live, mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, Desktop(home), Question } {
+            try { control.start(control.CLEAN_EVERY)?; 0 } catch {
+                control.StartError.Running => { std.sys.Stdio.eprintln("Blood Drive is already running."); 0 }
+                control.StartError.Folder { message } => explain(message)
+                std.sys.IoError { path, .. } => explain("Could not serve the control socket: $path")
+            }
+        }
+    }
+    let code = provide { std.tasks.PoolTasks, std.sys.Clock.Live, mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, Desktop(home), Question } {
+        try { run(args)? } catch {
+            std.sys.IoError { .. } => explain("Could not write the output.")
+        }
+    }
+    if std.sys.Env.var("BLOOD_DRIVE_STATUS") is .Some(path) {
+        try { std.sys.write_text(path, "$code\n")? } catch {
+            std.sys.IoError { .. } => { let _ = explain("Could not write the status file.") }
+        }
+    }
+    code
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, mac_desktop.Sys, control.Actions, control.Guard } fails { std.sys.IoError } {
+    let timing = !(std.sys.Env.var("BLOOD_DRIVE_TIMING") ?? "").is_empty()
+    let action = try { control.parse_args(args)? } catch { b => return usage(b) }
+    // Nothing can stop a single run, except the end of the process.
+    let limit = std.sync.Atomic.new(0u64)
+    let start = std.perf.now_ns()
+    let folder = control.folder()
+    control.make_folder(folder)?
+    let note = usage.Deed.new(action.op(), .None)
+    let reply = control.perform(folder, 1, action, control.Ticket.free(limit), mut note)
+    let request = control.request_for(action)
+    if timing {
+        report_time(request.op, start)
+        // Only an app that the user allowed. The app in front can be another one by now, so without a number there is no time.
+        if reply.error.is_none() && action is .List { pid: .Some(pid) } | .Do { pid, .. } { (try { time_window(pid)? }).ok() ?? () }
+    }
+    let store = usage.Store.new(folder)
+    store.note(note) ?? ()
+    std.sys.Stdio.write_out(control.describe(request, reply))?
+    if reply.error is .Some(e) { return explain(e.message) }
+    0
+}
+
+/// An extra search for the window. The connection to the other app is there already.
+fn time_window(pid: i32) needs { std.sys.Stdio, mac_desktop.Sys } fails { mac_desktop.Error } {
+    let start = std.perf.now_ns()
+    mac_desktop.check_window(pid)?
+    report_time("find_window", start)
+}
+
+fn report_time(step: str, start: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("time $step ${std.perf.now_ns() - start}")
+}
+
+fn explain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+fn usage(b: control.BadArgs) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(b.message())
+    std.sys.Stdio.eprintln("usage: blood_drive [serve | ${control.USAGE}]")
+    2
+}

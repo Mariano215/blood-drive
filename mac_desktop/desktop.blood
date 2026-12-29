@@ -1,0 +1,230 @@
+namespace mac_desktop
+
+const UTF8: u32 = 0x08000100
+const SINT32: i64 = 3
+/// On-screen windows only, without the desktop's own.
+const ON_SCREEN: u32 = 17
+const MAX_DEPTH: u64 = 40
+/// AXError: the app did not answer in time.
+const CANNOT_COMPLETE: i32 = -25204
+/// AXError: macOS does not let this program use that app. It must never look like something that is missing.
+const NOT_ALLOWED: i32 = -25211
+
+/// Every read is a round trip to the other app, so one call reads all of these.
+/// The value is not among them: it can be a whole document, or a password.
+const KEYS: str = "AXRole,AXChildren,AXTitle,AXDescription,AXSubrole,AXEnabled"
+
+pub enum Error {
+    /// macOS does not let this program use the app, or any app.
+    NotTrusted
+    NoWindow
+    NotFound
+    NoAnswer
+    Stopped
+    Refused { code: i32 }
+    /// A rule in actions.blood said no. `code` is one word for programs.
+    Problem { code: str, message: str }
+}
+
+/// One control: `depth` is its level in the window.
+/// `target` is the name that typing and setting take, if it is another one. A text field can show
+/// its content as its name. `value` is what a text shows, or a checkbox's state, if `name` is something
+/// else. Both are absent for a password field.
+pub struct Control { pub depth: u64, pub role: str, pub name: str, pub target: Option<str>, pub value: Option<str>, pub search: bool }
+
+/// Makes a CFString. The caller releases it.
+priv fn new_string(s: str) -> std.ffi.Ptr<u8> needs { Cf } {
+    created(Cf.string_new(.None, std.bytes.of_str(s), UTF8, 0))
+}
+
+/// Stops the program if CoreFoundation could not make an object, which means memory ran out.
+priv fn created(r: Option<std.ffi.Ptr<u8>>) -> std.ffi.Ptr<u8> requires r.is_some() {
+    r ?? std.ffi.Ptr.null<u8>()
+}
+
+/// The text of a CFString, or "" for any other type.
+priv fn text_of(r: std.ffi.Ptr<u8>) -> str needs { Cf } {
+    if Cf.type_of(r) != Cf.string_type() { return "" }
+    let len = Cf.string_len(r)
+    // UTF-8 needs at most 3 bytes for each UTF-16 unit.
+    let buf: Vec<u8> = Vec.filled<u8>((len * 3).to_u64(), 0)
+    let used: i64 = 0
+    let _ = Cf.string_bytes(r, Range { location: 0, length: len }, UTF8, 63, 0, mut buf, mut used)
+    std.text.from_utf8_lossy(buf[0..used.to_u64()])
+}
+
+/// An attribute's value, which the caller releases, or `None` if the element doesn't have it.
+priv fn attribute(el: std.ffi.Ptr<u8>, name: str) -> Option<std.ffi.Ptr<u8>> needs { Sys } fails { Error } {
+    let key = new_string(name)
+    defer Cf.release(key)
+    let out: Option<std.ffi.Ptr<u8>> = .None
+    let code = Ax.copy_attribute(el, key, mut out)
+    if code == NOT_ALLOWED { fail .NotTrusted }
+    if code != 0 { return .None }
+    out
+}
+
+priv fn text_attribute(el: std.ffi.Ptr<u8>, name: str) -> str needs { Sys } fails { Error } {
+    let .Some(value) = attribute(el, name)? else { return "" }
+    defer Cf.release(value)
+    text_of(value)
+}
+
+/// Makes a CFArray of CFStrings from names with commas between them. The caller releases it.
+priv fn new_names(names: str) -> std.ffi.Ptr<u8> needs { Cf } {
+    let text = new_string(names)
+    defer Cf.release(text)
+    let comma = new_string(",")
+    defer Cf.release(comma)
+    created(Cf.string_split(.None, text, comma))
+}
+
+/// The values of all `keys`, in the same order, which the caller releases. A missing value
+/// is an object of another type. `None` means the control is gone.
+priv fn attributes(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> needs { Sys } fails { Error } {
+    let out: Option<std.ffi.Ptr<u8>> = .None
+    let code = Ax.copy_attributes(el, keys, mut out)
+    if code == NOT_ALLOWED { fail .NotTrusted }
+    if code == CANNOT_COMPLETE { fail .NoAnswer }
+    if code != 0 { return .None }
+    let .Some(values) = out else { return .None }
+    errdefer Cf.release(values)
+    // macOS can also refuse one of them.
+    for i in 0..Cf.array_count(values) { if Cf.array_at(values, i) is .Some(v) && Ax.error_in(v) == NOT_ALLOWED { fail .NotTrusted } }
+    .Some(values)
+}
+
+priv fn text_at(values: std.ffi.Ptr<u8>, i: i64) -> str needs { Cf } {
+    let .Some(value) = Cf.array_at(values, i) else { return "" }
+    text_of(value)
+}
+
+/// What a person would call the control: the first name in `values` that has text.
+priv fn name_in(values: std.ffi.Ptr<u8>) -> str needs { Cf } {
+    for i in 2..4 {
+        let text = text_at(values, i.to_i64())
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+/// The name that a list shows. Only a control without a title or description needs a second
+/// read. The content of a password field is never read.
+priv fn list_name(el: std.ffi.Ptr<u8>, values: std.ffi.Ptr<u8>) -> str needs { Sys } fails { Error } {
+    let name = name_in(values)
+    if !name.is_empty() { return name }
+    if !is_secret(values) {
+        let value = text_attribute(el, "AXValue")?
+        if !value.is_empty() { return value }
+    }
+    text_attribute(el, "AXIdentifier")?
+}
+
+priv fn is_secret(values: std.ffi.Ptr<u8>) -> bool needs { Cf } {
+    text_at(values, 0) == "AXSecureTextField" || text_at(values, 4) == "AXSecureTextField"
+}
+
+/// The array of child controls, which `values` owns.
+priv fn children_in(values: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> needs { Cf } {
+    let .Some(children) = Cf.array_at(values, 1) else { return .None }
+    if Cf.type_of(children) != Cf.array_type() { return .None }
+    .Some(children)
+}
+
+priv fn dict_i32(dict: std.ffi.Ptr<u8>, name: str) -> Option<i32> needs { Cf } {
+    let key = new_string(name)
+    defer Cf.release(key)
+    let .Some(number) = Cf.dict_get(dict, key) else { return .None }
+    let out: i32 = 0
+    if Cf.number_get(number, SINT32, mut out) == 0 { return .None }
+    .Some(out)
+}
+
+/// False if macOS lets this program use no app at all. True does not say that it may use every app: from
+/// macOS 27.3 on, only a read in the app itself tells.
+pub fn may_try() -> bool needs { Sys } { Ax.trusted() != 0 || Ax.chosen_apps() }
+
+/// The process that owns the front window. This needs no permission.
+pub fn front_pid() -> i32 needs { Sys } fails { Error } {
+    let .Some(windows) = Cf.window_list(ON_SCREEN, 0) else { fail .NoWindow }
+    defer Cf.release(windows)
+    for i in 0..Cf.array_count(windows) {
+        let .Some(window) = Cf.array_at(windows, i) else { continue }
+        // Layer 0 holds normal windows. The menu bar and overlays are on other layers.
+        if dict_i32(window, "kCGWindowLayer") is .Some(layer) && layer == 0 {
+            if dict_i32(window, "kCGWindowOwnerPID") is .Some(pid) { return pid }
+        }
+    }
+    fail .NoWindow
+}
+
+/// Fails if the app has no window or the permission is off. For timing the search for the window.
+pub fn check_window(pid: i32) needs { Sys } fails { Error } {
+    Cf.release(focused_window(pid)?)
+}
+
+/// Lists the controls in the app's focused window, from the top down.
+pub fn controls(pid: i32) -> Vec<Control> needs { Sys } fails { Error } { controls_while(pid) { => true }? }
+
+/// The same, but asks `going` before each control, and fails with `Stopped` when it is false.
+pub fn controls_while(pid: i32, going: () -> bool) -> Vec<Control> needs { Sys } fails { Error } {
+    let window = focused_window(pid)?
+    defer Cf.release(window)
+    let keys = new_names(KEYS)
+    defer Cf.release(keys)
+    let out: Vec<Control> = []
+    collect(window, keys, 0, mut out, going)?
+    out
+}
+
+/// Presses the only enabled button with this exact name in the app's focused window.
+pub fn press(pid: i32, name: str) needs { Sys } fails { Error } { press_while(pid, name) { => true }? }
+
+/// The same, but asks `going` before each control and right before the press. It fails with
+/// `Stopped`, and presses nothing, when `going` is false.
+pub fn press_while(pid: i32, name: str, going: () -> bool) needs { Sys } fails { Error } {
+    press_one(pid, Target { name: name.clone(), position: .None }, .None, { _ => () }, going)?
+}
+
+priv fn focused_window(pid: i32) -> std.ffi.Ptr<u8> needs { Sys } fails { Error } {
+    if !may_try() { fail .NotTrusted }
+    let .Some(app) = Ax.app_element(pid) else { fail .NoWindow }
+    defer Cf.release(app)
+    if attribute(app, "AXFocusedWindow")? is .Some(window) { return window }
+    if attribute(app, "AXMainWindow")? is .Some(window) { return window }
+    fail .NoWindow
+}
+
+/// While the screen is locked, macOS gives the app itself as its own focused window.
+priv fn check_role(values: std.ffi.Ptr<u8>) needs { Sys } fails { Error } {
+    if text_at(values, 0) == "AXApplication" { fail .NoWindow }
+}
+
+priv fn collect(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, mut out: Vec<Control>, going: () -> bool) needs { Sys } fails { Error } {
+    if !going() { fail .Stopped }
+    let .Some(values) = attributes(el, keys)? else { return }
+    defer Cf.release(values)
+    if depth == 0 { check_role(values)? }
+    let role = text_at(values, 0)
+    let name = list_name(el, values)?
+    let target: Option<str> = .None
+    let value: Option<str> = .None
+    if is_secret(values) {}
+    else if is_toggle(role) { value = match state_of(el)? { .Some(0) => .Some("off"), .Some(1) => .Some("on"), .Some(_) => .Some("mixed"), .None => .None } }
+    else if (is_text(role) || role == "AXStaticText") && !name_in(values).is_empty() {
+        let text = text_attribute(el, "AXValue")?
+        if !text.is_empty() && text != name { value = .Some(move text) }
+    }
+    let search = is_search(values, role)
+    if (is_text(role) || is_toggle(role)) && !is_secret(values) {
+        let names = names_of(el, values, role)?
+        // An empty target says that a search field has no name.
+        if names.is_empty() { if search { target = .Some("") } } else if names[0] != name { target = .Some(names[0].clone()) }
+    }
+    out.push(Control { depth: depth, role: move role, name: move name, target: move target, value: move value, search: search })
+    if depth >= MAX_DEPTH { return }
+    let .Some(children) = children_in(values) else { return }
+    for i in 0..Cf.array_count(children) {
+        if Cf.array_at(children, i) is .Some(child) { collect(child, keys, depth + 1, mut out, going)? }
+    }
+}

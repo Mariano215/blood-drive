@@ -1,0 +1,167 @@
+/// What one request does to another app: first the question, if it needs one, then the acts.
+namespace control
+
+/// One control as it was before a question. Only the layer that made it can read it.
+@derive(Copy)
+pub struct Pin {
+    pub el: u64
+    pub count: u64
+    /// For `Submit`: the control says that it is a search field.
+    pub search: bool
+}
+
+/// What Blood Drive can do to other apps. The app connects this to macOS. Tests use a fake.
+/// Each call finds its target again. Long work asks `ticket.stopped()` between steps and right
+/// before a change, and fails if it is true.
+pub shareable service Actions {
+    /// The process of the app in front. It reads nothing in the app.
+    fn front() -> i32 fails { Fault }
+    fn list(pid: Option<i32>, ticket: Ticket) -> Vec<Item> fails { Fault }
+    /// The menu items below the menu bar. A path for `choose` follows their depths.
+    fn menus(pid: i32, ticket: Ticket) -> Vec<Item> fails { Fault }
+    /// Finds the target of an act and changes nothing. Fails if `old` was another control.
+    fn pin(pid: i32, act: Act, old: Option<Pin>, ticket: Ticket) -> Pin fails { Fault }
+    /// Every pin goes here once.
+    fn unpin(pin: Pin)
+    /// Does the act, unless the target is not the one in `pin`. False if there was nothing to change.
+    fn act(pid: i32, act: Act, pin: Option<Pin>, ticket: Ticket) -> bool fails { Fault }
+    fn wait(pid: i32, sight: Sight, ms: u64, ticket: Ticket) fails { Fault }
+    /// Finds the only installed app with this name. It starts nothing.
+    fn find_app(name: str) -> App fails { Fault }
+    /// Starts exactly this app or brings it forward, and gives its process once it has a window.
+    fn open(app: App, ms: u64, ticket: Ticket) -> i32 fails { Fault }
+}
+
+/// How long an app may take to show a window, in milliseconds.
+const OPEN_TIME: u64 = 15000
+
+/// What a request is about. This `match` has every kind of request, so a new one can't be added
+/// without an app for the check.
+fn subject_of(action: Action) -> (Subject, Option<App>) needs { Actions } fails { Fault } {
+    match action {
+        .List { pid } => (Subject.Process { pid: match pid { .Some(p) => p, .None => Actions.front()? } }, .None),
+        .Menus { pid } | .Wait { pid, .. } | .Do { pid, .. } => (Subject.Process { pid: pid }, .None),
+        .Open { app } => {
+            if std.text.eq_fold(app, "Blood Drive") { fail Fault { code: "own_window", message: "Blood Drive does not open itself." } }
+            let found = Actions.find_app(app)?
+            (Subject.Program { path: found.program.clone() }, .Some(found))
+        }
+    }
+}
+
+/// Does one request and makes its reply. `note` gets what the action log needs.
+pub fn perform(folder: str, id: u64, action: Action, ticket: Ticket, mut note: usage.Deed) -> Reply needs { Actions, Guard, std.sys.Fs } {
+    let done: u64 = 0
+    let changed = false
+    // The names that are in the app for sure. The others can be anything that a model made up.
+    let found: Vec<bool> = []
+    let entered: Option<Entry> = .None
+    let r = try {
+        if ticket.stopped() { fail stopped_fault() }
+        let (subject, app) = subject_of(action)?
+        let entry = enter(folder, subject, ticket, mut note)?
+        entered = .Some(entry.clone())
+        let r = Reply.done(id)
+        match action {
+            .List { .. } => {
+                let .Process { pid } = subject else { fail app_changed() }
+                let items = Actions.list(.Some(pid), ticket)?
+                entry.still()?
+                r.controls = .Some(move items)
+            }
+            .Menus { pid } => {
+                let items = Actions.menus(pid, ticket)?
+                entry.still()?
+                r.controls = .Some(move items)
+            }
+            .Open { app: name } => {
+                let .Some(a) = app else { fail app_changed() }
+                r.pid = .Some(open_app(name, a, entry, ticket, mut note)?.to_i64())
+                done = 1
+            }
+            .Wait { pid, sight, ms } => {
+                Actions.wait(pid, sight, ms, ticket)?
+                entry.still()?
+            }
+            .Do { pid, acts } => {
+                let pins: Vec<Option<Pin>> = []
+                defer unpin_all(pins)
+                allow(entry, pid, acts, mut pins, mut found, ticket, mut note)?
+                for i in 0..acts.len() {
+                    if ticket.stopped() { fail stopped_fault() }
+                    entry.still()?
+                    changed = Actions.act(pid, acts[i], if pins.is_empty() { .None } else { pins[i] }, ticket)?
+                    done = done + 1
+                }
+            }
+        }
+        if action is .Do { acts, .. } && acts[0] is .Set { .. } { r.changed = .Some(changed) }
+        r
+    } catch { Fault { code, message } => {
+        let f = Fault { code: code.clone(), message: message.clone() }
+        // The message can have names from the window, and they can be those of another app by now.
+        if entered is .Some(e) { try { e.still()? } catch { Fault { code, message } => { f = Fault { code: code.clone(), message: message.clone() } } } }
+        note.code = f.code.clone()
+        Reply.failed(.Some(id), f.code, f.message)
+    } }
+    if action.is_press() { r.pressed = .Some(done) }
+    note.done = if action is .Do { acts, .. } && acts[0] is .Set { .. } && !changed { 0 } else { done }
+    if action is .Do { acts, .. } {
+        let names: Vec<str> = []
+        for i in 0..acts.len() { if i < done || (i < found.len() && found[i]) { if acts[i].log_name() is .Some(n) { names.push(n) } } }
+        note.set_names(names)
+    }
+    r
+}
+
+/// Only buttons and menu items have a name in the log.
+fn Act.log_name(a: Act) -> Option<str> {
+    match a { .Press { name, .. } => .Some(name.clone()), .Choose { path } => .Some(std.text.join(path, " > ")), .Type { .. } | .Submit { .. } | .Set { .. } | .Open { .. } => .None }
+}
+
+fn open_app(name: str, app: App, entry: Entry, ticket: Ticket, mut note: usage.Deed) -> i32 needs { Actions, Guard } fails { Fault } {
+    check(entry, [Act.Open { app: name.clone() }], ticket, mut note)?
+    // A question can have been open, so look again, as for every other kind.
+    if Actions.find_app(name)? != app { fail Fault { code: "changed", message: "The app changed, so it was not opened." } }
+    if ticket.stopped() { fail stopped_fault() }
+    let pid = Actions.open(app, OPEN_TIME, ticket)?
+    // `enter` refused an empty path, so an unknown program never matches here.
+    let now = Guard.program(pid)
+    if now != app.program && !is_same_code(pid, now, app.program) { fail Fault { code: "wrong_app", message: "Another app opened than the one that was checked." } }
+    pid
+}
+
+/// Asks the user if a request needs it. After that, `pins` has one entry for each act. The risky
+/// ones have a pin, unless a later act has no target yet: an earlier one can open its window.
+/// `found` says which targets are in the app.
+fn allow(entry: Entry, pid: i32, acts: Vec<Act>, mut pins: Vec<Option<Pin>>, mut found: Vec<bool>, ticket: Ticket, mut note: usage.Deed) needs { Actions, Guard } fails { Fault } {
+    let program = entry.program()
+    let risky = acts.map { a => entry.every || a.risk(program).is_some() }
+    if risky.any({ r => r }) {
+        for i in 0..acts.len() {
+            // The first act is pinned too, so that a request never starts in a window that changed.
+            if i > 0 && !risky[i] { pins.push(.None); continue }
+            let pin = try { Option.Some(Actions.pin(pid, acts[i], .None, ticket)?) } catch {
+                Fault { code, message } => { if i == 0 || code == "stopped" || code == "not_trusted" { fail Fault { code: code.clone(), message: message.clone() } }; Option<Pin>.None }
+            }
+            pins.push(pin)
+        }
+    }
+    for p in pins { found.push(p.is_some()) }
+    // Only the control itself can say that Return is harmless there.
+    let known = acts.clone()
+    for i in 0..pins.len() {
+        if acts[i] is .Submit { field, .. } && pins[i] is .Some(p) { known[i] = Act.Submit { field: field.clone(), search: p.search } }
+    }
+    check(entry, known, ticket, mut note)?
+    // All targets first, so that nothing is done if one of them changed.
+    for i in 0..pins.len() {
+        if pins[i] is .Some(old) {
+            pins[i] = .Some(Actions.pin(pid, acts[i], .Some(old), ticket)?)
+            Actions.unpin(old)
+            if pins[i] is .Some(new) && new.search != old.search { fail Fault { code: "changed", message: "The field changed its kind, so nothing was done." } }
+        }
+    }
+}
+
+fn unpin_all(pins: Vec<Option<Pin>>) needs { Actions } { for p in pins { if p is .Some(pin) { Actions.unpin(pin) } } }

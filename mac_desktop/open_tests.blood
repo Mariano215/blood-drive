@@ -1,0 +1,104 @@
+/// Nothing here starts an app.
+namespace mac_desktop
+
+test "the program of an installed app, and what is not an app" {
+    provide { Cf, Launch } {
+        assert (program_of("/System/Applications/Calculator.app") ?? "") == "/System/Applications/Calculator.app/Contents/MacOS/Calculator"
+        for bad in ["/System/Applications/No Such App.app", "/usr/share"] {
+            assert outcome(try { let _ = program_of(bad)?; true }) == "not_found"
+        }
+    }
+}
+
+test "the identifier comes from the app's folder, and is empty for anything else" {
+    provide { Cf, Launch } {
+        assert bundle_id("/System/Applications/Calculator.app") == "com.apple.calculator"
+        assert bundle_id("/System/Applications/Passwords.app") == "com.apple.Passwords"
+        for bad in ["/System/Applications/No Such App.app", "/usr/share", ""] { assert bundle_id(bad) == "" }
+    }
+}
+
+test "a program is found among the processes only by its exact path" {
+    provide { AskSys, Launch } {
+        let me = std.os.current_pid().to_i32()
+        let mine = program(me)
+        assert mine != ""
+        assert running(mine).contains(me)
+        assert running("$mine ").len() == 0
+        assert running("").len() == 0
+        // It runs, but another user owns it.
+        assert running("/sbin/launchd").contains(1) == false
+    }
+}
+
+fn wait_ready(ms: u64, going: bool) -> str needs { Sys, AskSys, Launch, Code, std.tasks.Tasks } {
+    let mine = program(std.os.current_pid().to_i32())
+    outcome(try { let _ = ready(mine, ms) { => going }?; true })
+}
+
+test "opening waits for a window, and ends at a stop or the time limit" {
+    provide { Cf, Plist, AskSys, Launch, Code, std.tasks.PoolTasks } {
+        for pair in [(window(), "ok"), (node("AXApplication", "App", ""), "timeout")] {
+            let root = load(fake_app(pair.0))
+            defer Cf.release(root)
+            provide { FakeAx(root) } {
+                assert wait_ready(60, true) == pair.1
+                assert wait_ready(60000, false) == "stopped"
+            }
+        }
+    }
+}
+
+test "an app that is replaced at the same path has its new identifier at once" {
+    provide { Cf, Launch, std.sys.SystemFs } {
+        let dir = "/tmp/blood-drive-id-${std.os.current_pid()}.app"
+        std.sys.Fs.make_dir_all("$dir/Contents")?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        for id in ["com.example.one", "com.example.two"] {
+            std.sys.write_text("$dir/Contents/Info.plist", "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>$id</string></dict></plist>")?
+            assert bundle_id(dir) == id
+        }
+    }
+}
+
+test "the code hash of a process is the one of its file, and there is none without a valid signature" {
+    provide { Cf, AskSys, Launch, Code, std.sys.SystemFs } {
+        let me = std.os.current_pid().to_i32()
+        let mine = program(me)
+        let code = running_code(me)
+        assert code != "" && code == file_code(mine)
+        assert file_code("/System/Applications/Calculator.app/Contents/MacOS/Calculator") != "" && file_code("/System/Applications/Calculator.app/Contents/MacOS/Calculator") != code
+        // No such process, and no such file.
+        assert running_code(-1) == "" && file_code("/System/Applications/No Such App") == ""
+        let dir = "/tmp/blood-drive-code-${std.os.current_pid()}"
+        let parts = mine.split("/")
+        let file = "$dir/${parts[parts.len() - 1]}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        // Text has no signature.
+        std.sys.write_text(file, "hello")?
+        assert file_code(file) == "" && running_elsewhere(file).is_empty()
+        // The same code in another folder.
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.copy_file(mine, file)?
+        assert file_code(file) == code && running(file).is_empty() && running_elsewhere(file).contains(me)
+        // Other code with the same file name.
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.copy_file("/bin/ls", file)?
+        assert file_code(file) != "" && !running_elsewhere(file).contains(me)
+        // One changed letter in what Apple signed.
+        let bytes = std.sys.Fs.read(file)?
+        let name = std.bytes.of_str("com.apple.ls")
+        for i in 0..bytes.len() - name.len() { if bytes[i] == name[0] && bytes[i..i + name.len()] == name[0..name.len()] { bytes[i] = 67 } }
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.write(file, bytes)?
+        assert file_code(file) == ""
+    }
+}
+
+test "the installed apps with an identifier" {
+    provide { Cf, Launch, std.sys.SystemFs } {
+        assert copies("com.apple.calculator").contains("/System/Applications/Calculator.app/Contents/MacOS/Calculator")
+        assert copies("com.example.no-such-app").is_empty() && copies("").is_empty()
+    }
+}

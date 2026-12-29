@@ -1,0 +1,549 @@
+/// Changes to other apps, and the rules that every one follows:
+///
+/// - The target is found again for each call, so nothing old is ever used.
+/// - A target must be the only enabled control with its name, unless `position` picks one.
+/// - Password fields and this program's own windows are refused.
+/// - `going` is asked between steps and right before a change. False fails with `Stopped`.
+/// - `show` gets the control right before the change, and must be quick, because the change waits for it.
+///
+/// Each action has a `pin_` function that finds the target and applies the rules, but changes
+/// nothing. Call it before you ask the user. The action finds the target again. With the pin, it
+/// fails with "changed" if that is another control now, or if the number of matches differs.
+namespace mac_desktop
+
+/// `position` counts from 1, through all controls of that kind with this name, from the top
+/// down. It counts disabled ones too, so it does not move when one becomes enabled.
+/// For text, an empty name means the only search field in the window, if it has no name.
+pub struct Target { pub name: str, pub position: Option<u64> }
+
+/// One control as it was before a question. Give it to `unpin` once.
+@derive(Copy)
+pub struct Pin {
+    pub el: u64
+    pub count: u64
+    /// The control says that it is a search field. Its name does not count.
+    pub search: bool
+}
+
+pub fn unpin(pin: Pin) needs { Sys } { Cf.release_raw(pin.el) }
+
+pub enum Sight { Control { name: str }, Window { title: str } }
+
+/// A change has this long to show in the other app: 100 looks, 10 ms apart.
+const CONFIRM_LOOKS: u64 = 100
+const LOOK_EVERY: i64 = 10
+/// How long a menu item may stay disabled, in nanoseconds.
+const MENU_TIME: u64 = 1500000000
+/// Error messages name this many controls at most.
+const MAX_HINTS: u64 = 10
+
+@derive(Copy)
+enum Kind { Button, Text, Toggle, Any }
+
+/// One control with the name, which the holder releases. `count` is how many have the name. `named` is
+/// false for a text field without any name.
+struct Match { el: std.ffi.Ptr<u8>, role: str, enabled: bool, secret: bool, search: bool, named: bool, count: u64 }
+
+priv fn Kind.noun(k: Kind) -> str {
+    match k { .Button => "button", .Text => "text field", .Toggle => "checkbox or radio button", .Any => "control" }
+}
+
+priv fn Kind.has(k: Kind, role: str) -> bool {
+    match k {
+        .Button => role == "AXButton",
+        .Text => is_text(role),
+        .Toggle => is_toggle(role),
+        .Any => true,
+    }
+}
+
+priv fn is_text(role: str) -> bool { role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" || role == "AXSecureTextField" }
+
+priv fn is_toggle(role: str) -> bool { role == "AXCheckBox" || role == "AXRadioButton" }
+
+priv fn problem(code: str, message: str) -> Error { Error.Problem { code: code.clone(), message: message.clone() } }
+
+// Press
+
+pub fn pin_press(pid: i32, target: Target, old: Option<Pin>, going: () -> bool) -> Pin needs { Sys } fails { Error } {
+    pinned(resolve(pid, .Button, target, old, going)?)
+}
+
+pub fn press_one(pid: i32, target: Target, pin: Option<Pin>, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys } fails { Error } {
+    let m = resolve(pid, .Button, target, pin, going)?
+    defer Cf.release(m.el)
+    act(m.el, "AXPress", show, going)?
+}
+
+// Type
+
+pub fn pin_type(pid: i32, target: Target, text: str, old: Option<Pin>, going: () -> bool) -> Pin needs { Sys } fails { Error } {
+    check_text(text)?
+    pinned(resolve(pid, .Text, target, old, going)?)
+}
+
+/// Replaces the whole content of a text field, and reads it back. It posts no key events.
+pub fn type_text(pid: i32, target: Target, text: str, pin: Option<Pin>, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys, std.tasks.Tasks } fails { Error } {
+    check_text(text)?
+    let m = resolve(pid, .Text, target, pin, going)?
+    defer Cf.release(m.el)
+    let key = new_string("AXValue")
+    defer Cf.release(key)
+    let value = new_string(text)
+    defer Cf.release(value)
+    show(m.el)
+    if !going() { fail .Stopped }
+    accepted(Ax.set_attribute(m.el, key, value))?
+    for _i in 0..CONFIRM_LOOKS {
+        if text_attribute(m.el, "AXValue")? == text { return }
+        pause(going)?
+    }
+    fail not_confirmed()
+}
+
+priv fn check_text(text: str) fails { Error } {
+    for breaker in ["\n", "\r", "\u{B}", "\u{C}", "\u{85}", "\u{2028}", "\u{2029}"] {
+        if text.contains(breaker) { fail problem("line_break", "The text has a line break. Only one line can be typed.") }
+    }
+}
+
+// Submit
+
+/// `search` in the pin says if this is a search field, which decides whether to ask the user.
+pub fn pin_submit(pid: i32, target: Target, old: Option<Pin>, going: () -> bool) -> Pin needs { Sys } fails { Error } {
+    let m = resolve(pid, .Text, target, old, going)?
+    errdefer Cf.release(m.el)
+    can_submit(m, old)?
+    pinned(m)
+}
+
+/// Does what Return does in the field, with Accessibility's own action. It posts no key events. macOS does
+/// not say what happened then, so success only means that the app took it.
+pub fn submit(pid: i32, target: Target, pin: Pin, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys } fails { Error } {
+    let m = resolve(pid, .Text, target, .Some(pin), going)?
+    defer Cf.release(m.el)
+    can_submit(m, .Some(pin))?
+    act(m.el, "AXConfirm", show, going)?
+}
+
+priv fn can_submit(m: Match, pin: Option<Pin>) needs { Sys } fails { Error } {
+    // The same field can become another kind while a question is open, or right after the check.
+    if pin is .Some(p) && p.search != m.search { fail problem("changed", "The field changed its kind, so nothing was done.") }
+    if !offers(m.el, "AXConfirm")? { fail problem("no_submit", "That field does not offer Accessibility's action for Return, so nothing was submitted.") }
+}
+
+priv fn offers(el: std.ffi.Ptr<u8>, action: str) -> bool needs { Sys } fails { Error } {
+    let out: Option<std.ffi.Ptr<u8>> = .None
+    let code = Ax.copy_actions(el, mut out)
+    if code == NOT_ALLOWED { fail .NotTrusted }
+    if code != 0 { return false }
+    let .Some(names) = out else { return false }
+    defer Cf.release(names)
+    if Cf.type_of(names) != Cf.array_type() { return false }
+    for i in 0..Cf.array_count(names) { if text_at(names, i) == action { return true } }
+    false
+}
+
+// Choose
+
+pub fn pin_choose(pid: i32, path: Vec<str>, old: Option<Pin>, going: () -> bool) -> Pin needs { Sys, std.tasks.Tasks } fails { Error } {
+    pinned(ready_item(pid, path, old, going)?)
+}
+
+/// Chooses the menu item at the end of `path`, such as ["File", "New"]. macOS does not say what
+/// the item did, so success only means that the app took it.
+pub fn choose(pid: i32, path: Vec<str>, pin: Option<Pin>, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys, std.tasks.Tasks } fails { Error } {
+    let m = ready_item(pid, path, pin, going)?
+    defer Cf.release(m.el)
+    act(m.el, "AXPress", show, going)?
+}
+
+/// Some apps update their menu items up to a second after they come forward. So a disabled item
+/// gets another look for that long.
+priv fn ready_item(pid: i32, path: Vec<str>, pin: Option<Pin>, going: () -> bool) -> Match needs { Sys, std.tasks.Tasks } fails { Error } {
+    let end = std.perf.now_ns() + MENU_TIME
+    loop {
+        try { return resolve_item(pid, path, pin, going)? } catch {
+            Error.Problem { code, message } => if code != "disabled" || std.perf.now_ns() >= end { fail problem(code, message) }
+            e => fail e
+        }
+        for _i in 0..5 { pause(going)? }
+    }
+}
+
+/// The menu item, which the caller releases.
+priv fn resolve_item(pid: i32, path: Vec<str>, pin: Option<Pin>, going: () -> bool) -> Match needs { Sys } fails { Error } {
+    if path.len() < 2 { fail problem("bad_path", "A menu path needs at least two names.") }
+    let app = app_of(pid)?
+    defer Cf.release(app)
+    // The menu bar can be read while the screen is locked, so look for the lock here.
+    if attribute(app, "AXFocusedWindow")? is .Some(window) {
+        defer Cf.release(window)
+        if text_attribute(window, "AXRole")? == "AXApplication" { fail .NoWindow }
+    }
+    let .Some(bar) = attribute(app, "AXMenuBar")? else { fail problem("not_found", "That app has no menu bar.") }
+    let keys = new_names(KEYS)
+    defer Cf.release(keys)
+    let at = bar
+    let count: u64 = 0
+    for name in path {
+        let menu = at
+        defer Cf.release(menu)
+        if !going() { fail .Stopped }
+        let found: Vec<Match> = []
+        defer release_all(found)
+        items_in(menu, keys, name, mut found)?
+        let i = pick(found.map { m => m.enabled }, .None, "menu item \"$name\"")?
+        at = Cf.retain(found[i].el)
+        count = found.len()
+    }
+    errdefer Cf.release(at)
+    if has_children(at, keys)? { fail problem("bad_path", "That menu item opens a submenu. The path must go on to an item in it.") }
+    still(at, count, pin)?
+    Match { el: at, role: "AXMenuItem", enabled: true, secret: false, search: false, named: true, count: count }
+}
+
+/// Finds the items with this title in the menu bar, or in the menu that an item opens.
+priv fn items_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, name: str, mut out: Vec<Match>) needs { Sys } fails { Error } {
+    let .Some(values) = attributes(el, keys)? else { return }
+    defer Cf.release(values)
+    let .Some(children) = children_in(values) else { return }
+    for i in 0..Cf.array_count(children) {
+        let .Some(child) = Cf.array_at(children, i) else { continue }
+        let .Some(own) = attributes(child, keys)? else { continue }
+        defer Cf.release(own)
+        // An item holds its menu, and the menu holds the items.
+        if text_at(own, 0) == "AXMenu" { items_in(child, keys, name, mut out)? }
+        else if text_at(own, 2) == name {
+            out.push(Match { el: Cf.retain(child), role: text_at(own, 0), enabled: is_enabled(own), secret: false, search: false, named: true, count: 0 })
+        }
+    }
+}
+
+priv fn has_children(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>) -> bool needs { Sys } fails { Error } {
+    let .Some(values) = attributes(el, keys)? else { return false }
+    defer Cf.release(values)
+    let .Some(children) = children_in(values) else { return false }
+    Cf.array_count(children) > 0
+}
+
+// Set
+
+pub fn pin_set(pid: i32, target: Target, on: bool, old: Option<Pin>, going: () -> bool) -> Pin needs { Sys } fails { Error } {
+    let m = resolve(pid, .Toggle, target, old, going)?
+    errdefer Cf.release(m.el)
+    let _ = needs_press(m.role == "AXRadioButton", state_of(m.el)?, on)?
+    pinned(m)
+}
+
+/// Sets a checkbox or radio button and reads it back. False if it had that state already.
+pub fn set_state(pid: i32, target: Target, on: bool, pin: Option<Pin>, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) -> bool needs { Sys, std.tasks.Tasks } fails { Error } {
+    let m = resolve(pid, .Toggle, target, pin, going)?
+    defer Cf.release(m.el)
+    if !needs_press(m.role == "AXRadioButton", state_of(m.el)?, on)? { return false }
+    act(m.el, "AXPress", show, going)?
+    let want: i32 = if on { 1 } else { 0 }
+    for _i in 0..CONFIRM_LOOKS {
+        if state_of(m.el)? is .Some(now) && now == want { return true }
+        pause(going)?
+    }
+    fail not_confirmed()
+}
+
+/// 0 off, 1 on, 2 mixed.
+priv fn state_of(el: std.ffi.Ptr<u8>) -> Option<i32> needs { Sys } fails { Error } {
+    let .Some(value) = attribute(el, "AXValue")? else { return .None }
+    defer Cf.release(value)
+    if Cf.type_of(value) == Cf.boolean_type() { return .Some(if Cf.boolean_get(value) != 0 { 1 } else { 0 }) }
+    if Cf.type_of(value) != Cf.number_type() { return .None }
+    let out: i32 = 0
+    if Cf.number_get(value, SINT32, mut out) == 0 { return .None }
+    .Some(out)
+}
+
+priv fn needs_press(radio: bool, state: Option<i32>, on: bool) -> bool fails { Error } {
+    let .Some(now) = state else { fail problem("no_state", "The state of that control can't be read, so it was not pressed.") }
+    let want: i32 = if on { 1 } else { 0 }
+    if now == want { return false }
+    if radio && !on { fail problem("not_possible", "A radio button can't be set off. Set another one in its group on.") }
+    true
+}
+
+// Wait
+
+/// Waits until the control or window is there. A disabled control does not count.
+pub fn wait_for(pid: i32, sight: Sight, ms: u64, going: () -> bool) needs { Sys, std.tasks.Tasks } fails { Error } {
+    let end = std.perf.now_ns() + ms * 1000000
+    while true {
+        let seen = try { sees(pid, sight, going)? } catch {
+            // The app can still be starting, or between two windows.
+            Error.NoWindow => false
+            Error.NoAnswer => false
+            e => fail e
+        }
+        if seen { return }
+        // 50 ms between looks, but a stop is seen sooner.
+        for _i in 0..5 {
+            if std.perf.now_ns() >= end { fail problem("timeout", "It did not appear in time.") }
+            pause(going)?
+        }
+    }
+}
+
+priv fn sees(pid: i32, sight: Sight, going: () -> bool) -> bool needs { Sys } fails { Error } {
+    if !going() { fail .Stopped }
+    match sight {
+        .Control { name } => {
+            let hints: Vec<str> = []
+            let found = find(pid, .Any, name, mut hints, going)?
+            defer release_all(found)
+            found.any { m => m.enabled }
+        }
+        .Window { title } => {
+            let app = app_of(pid)?
+            defer Cf.release(app)
+            let .Some(windows) = attribute(app, "AXWindows")? else { return false }
+            defer Cf.release(windows)
+            if Cf.type_of(windows) != Cf.array_type() { return false }
+            for i in 0..Cf.array_count(windows) {
+                let .Some(w) = Cf.array_at(windows, i) else { continue }
+                if text_attribute(w, "AXTitle")? == title && text_attribute(w, "AXRole")? != "AXApplication" { return true }
+            }
+            false
+        }
+    }
+}
+
+// Shared
+
+/// The one control to use, which the caller releases. Nothing has changed yet.
+priv fn resolve(pid: i32, kind: Kind, target: Target, pin: Option<Pin>, going: () -> bool) -> Match needs { Sys } fails { Error } {
+    let hints: Vec<str> = []
+    let found = find(pid, kind, target.name, mut hints, going)?
+    defer release_all(found)
+    if kind is .Text && target.name.is_empty() { only_search(found)? }
+    if found.is_empty() && !hints.is_empty() {
+        fail problem("not_found", "No ${kind.noun()} has that name. There are: ${std.text.join(hints, ", ")}.")
+    }
+    let i = pick(found.map { m => m.enabled }, target.position, kind.noun())?
+    let m = found[i]
+    if m.secret { fail problem("password_field", "That is a password field. Blood Drive does not use those.") }
+    still(m.el, found.len(), pin)?
+    Match { el: Cf.retain(m.el), role: m.role.clone(), enabled: true, secret: false, search: m.search, named: m.named, count: found.len() }
+}
+
+/// Without a name, only the role says which field is meant. So there may be no other search field.
+priv fn only_search(found: Vec<Match>) fails { Error } {
+    if found.is_empty() { fail problem("not_found", "The window has no search field.") }
+    if found.len() > 1 { fail problem("ambiguous", "The window has more than one search field, so none was used.") }
+    if found[0].named { fail problem("not_found", "The search field has a name. Use its name.") }
+}
+
+/// The match with its hold on the element, as a pin.
+priv fn pinned(m: Match) -> Pin { Pin { el: m.el.raw(), count: m.count, search: m.search } }
+
+priv fn still(el: std.ffi.Ptr<u8>, count: u64, pin: Option<Pin>) needs { Sys } fails { Error } {
+    let .Some(p) = pin else { return }
+    if p.count != count || Cf.same(el.raw(), p.el) == 0 {
+        fail problem("changed", "The window changed while the question was open, so nothing was done.")
+    }
+}
+
+/// Which of the controls with one name to use. `enabled` has one entry for each of them.
+priv fn pick(enabled: Vec<bool>, position: Option<u64>, noun: str) -> u64 fails { Error } {
+    let count = enabled.len()
+    if count == 0 { fail problem("not_found", "No $noun has that name.") }
+    if position is .Some(p) {
+        if p == 0 || p > count { fail problem("not_found", "There is no $noun with that name at position $p. The number of matches is $count.") }
+        if !enabled[p - 1] { fail problem("disabled", "The $noun with that name at position $p is disabled.") }
+        return p - 1
+    }
+    let usable: Vec<str> = []
+    let first: u64 = 0
+    for i in 0..count {
+        if enabled[i] {
+            if usable.is_empty() { first = i }
+            usable.push("${i + 1}")
+        }
+    }
+    if usable.len() == 1 { return first }
+    if usable.is_empty() { fail problem("disabled", "Every $noun with that name is disabled. The number of matches is $count.") }
+    fail problem("ambiguous", "More than one enabled $noun has that name. Matches: ${usable.len()}. Positions: ${std.text.join(usable, ", ")}.")
+}
+
+/// Every control of this kind with this name, in list order. Text without a name gives every search field. `hints` gets the names of the
+/// text fields or toggles that were there, because a list does not show all of those.
+priv fn find(pid: i32, kind: Kind, name: str, mut hints: Vec<str>, going: () -> bool) -> Vec<Match> needs { Sys } fails { Error } {
+    if pid.to_i64() == std.os.current_pid().to_i64() { fail own_window() }
+    let window = focused_window(pid)?
+    defer Cf.release(window)
+    let keys = new_names(KEYS)
+    defer Cf.release(keys)
+    let out: Vec<Match> = []
+    errdefer release_all(out)
+    find_in(window, keys, 0, kind, name, mut out, mut hints, going)?
+    out
+}
+
+priv fn find_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, kind: Kind, name: str, mut out: Vec<Match>, mut hints: Vec<str>, going: () -> bool) needs { Sys } fails { Error } {
+    if !going() { fail .Stopped }
+    let .Some(values) = attributes(el, keys)? else { return }
+    defer Cf.release(values)
+    if depth == 0 { check_role(values)? }
+    let role = text_at(values, 0)
+    if kind.has(role) {
+        let names = names_of(el, values, role)?
+        let search = is_search(values, role)
+        if names.any({ n => n == name }) || (search && name.is_empty()) {
+            out.push(Match { el: Cf.retain(el), role: role.clone(), enabled: is_enabled(values), secret: is_secret(values), search: search, named: !names.is_empty(), count: 0 })
+        }
+        if (is_text(role) || is_toggle(role)) && !names.is_empty() && hints.len() < MAX_HINTS { hints.push(names[0].clone()) }
+    }
+    if depth >= MAX_DEPTH { return }
+    let .Some(children) = children_in(values) else { return }
+    for i in 0..Cf.array_count(children) {
+        if Cf.array_at(children, i) is .Some(child) { find_in(child, keys, depth + 1, kind, name, mut out, mut hints, going)? }
+    }
+}
+
+/// The names that find a control. Most have the one that a list shows. Text fields and toggles
+/// often have no title of their own, so their label, placeholder and identifier count too, but
+/// never the content.
+priv fn names_of(el: std.ffi.Ptr<u8>, values: std.ffi.Ptr<u8>, role: str) -> Vec<str> needs { Sys } fails { Error } {
+    let all: Vec<str> = []
+    if !is_text(role) && !is_toggle(role) {
+        all.push(list_name(el, values)?)
+        return all
+    }
+    all.push(text_at(values, 2))
+    all.push(text_at(values, 3))
+    if attribute(el, "AXTitleUIElement")? is .Some(label) {
+        defer Cf.release(label)
+        if Cf.type_of(label) == Ax.element_type() {
+            all.push(text_attribute(label, "AXValue")?)
+            all.push(text_attribute(label, "AXTitle")?)
+        }
+    }
+    all.push(text_attribute(el, "AXPlaceholderValue")?)
+    all.push(text_attribute(el, "AXIdentifier")?)
+    all.retain { n => !n.is_empty() }
+    all
+}
+
+/// The label does not count: a chat box can be called "Search".
+priv fn is_search(values: std.ffi.Ptr<u8>, role: str) -> bool needs { Cf } { role == "AXTextField" && text_at(values, 4) == "AXSearchField" }
+
+/// A control that does not say is enabled.
+priv fn is_enabled(values: std.ffi.Ptr<u8>) -> bool needs { Sys } {
+    let .Some(value) = Cf.array_at(values, 5) else { return true }
+    Cf.type_of(value) != Cf.boolean_type() || Cf.boolean_get(value) != 0
+}
+
+priv fn app_of(pid: i32) -> std.ffi.Ptr<u8> needs { Sys } fails { Error } {
+    if pid.to_i64() == std.os.current_pid().to_i64() { fail own_window() }
+    if !may_try() { fail .NotTrusted }
+    let .Some(app) = Ax.app_element(pid) else { fail .NoWindow }
+    app
+}
+
+priv fn own_window() -> Error { problem("own_window", "Blood Drive does not use its own windows.") }
+
+/// Shows where it happens. Then the last chance to stop, and the action.
+priv fn act(el: std.ffi.Ptr<u8>, name: str, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys } fails { Error } {
+    let action = new_string(name)
+    defer Cf.release(action)
+    show(el)
+    if !going() { fail .Stopped }
+    accepted(Ax.perform(el, action))?
+}
+
+/// A rectangle on the screen in points, from the top left corner of the main screen.
+@derive(Copy, Eq)
+pub struct Place { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+/// Where a control is. `None` if the app does not say. A menu item is in a menu that is closed, so its
+/// place is that of the title in the menu bar. This is only for showing it. No action depends on it.
+pub fn place_of(el: std.ffi.Ptr<u8>) -> Option<Place> needs { Sys } { (try { read_place(el)? }).ok()? }
+
+priv fn read_place(el: std.ffi.Ptr<u8>) -> Option<Place> needs { Sys } fails { Error } {
+    let at = Cf.retain(el)
+    defer Cf.release(at)
+    for _i in 0..MAX_DEPTH {
+        let role = text_attribute(at, "AXRole")?
+        if role != "AXMenuItem" && role != "AXMenu" { break }
+        let .Some(parent) = attribute(at, "AXParent")? else { return .None }
+        Cf.release(at)
+        at = parent
+    }
+    let .Some(from) = pair_of(at, "AXPosition", 1)? else { return .None }
+    let .Some(size) = pair_of(at, "AXSize", 2)? else { return .None }
+    if size.a <= 0.0 || size.b <= 0.0 { return .None }
+    .Some(Place { x: from.a, y: from.b, width: size.a, height: size.b })
+}
+
+/// Where the window of an app is.
+pub fn window_place(pid: i32) -> Option<Place> needs { Sys } {
+    let window = (try { focused_window(pid)? }).ok()?
+    defer Cf.release(window)
+    place_of(window)
+}
+
+priv fn pair_of(el: std.ffi.Ptr<u8>, name: str, kind: u32) -> Option<Pair> needs { Sys } fails { Error } {
+    let .Some(value) = attribute(el, name)? else { return .None }
+    defer Cf.release(value)
+    let out = Pair { a: 0.0, b: 0.0 }
+    if Ax.pair(value, kind, mut out) == 0 { return .None }
+    .Some(out)
+}
+
+priv fn accepted(code: i32) fails { Error } {
+    if code == NOT_ALLOWED { fail .NotTrusted }
+    if code == CANNOT_COMPLETE { fail problem("no_answer", "The app did not answer in time, so the change may or may not have happened.") }
+    if code != 0 { fail .Refused { code: code } }
+}
+
+priv fn not_confirmed() -> Error { problem("not_confirmed", "The change was sent, but the app does not show it.") }
+
+priv fn pause(going: () -> bool) needs { std.tasks.Tasks } fails { Error } {
+    if !going() { fail .Stopped }
+    std.tasks.sleep(std.time.millis(LOOK_EVERY)) ?? ()
+}
+
+priv fn release_all(found: Vec<Match>) needs { Sys } { for m in found { Cf.release(m.el) } }
+
+// Menus
+
+/// The menu items, from the left and from the top down. The Apple menu is left out, because it is
+/// the same in every app and can restart the Mac.
+pub fn menus_while(pid: i32, going: () -> bool) -> Vec<Control> needs { Sys } fails { Error } {
+    let app = app_of(pid)?
+    defer Cf.release(app)
+    let .Some(bar) = attribute(app, "AXMenuBar")? else { fail problem("not_found", "That app has no menu bar.") }
+    defer Cf.release(bar)
+    let keys = new_names(KEYS)
+    defer Cf.release(keys)
+    let out: Vec<Control> = []
+    collect_menu(bar, keys, 0, mut out, going)?
+    out
+}
+
+priv fn collect_menu(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, mut out: Vec<Control>, going: () -> bool) needs { Sys } fails { Error } {
+    if !going() { fail .Stopped }
+    if depth >= MAX_DEPTH { return }
+    let .Some(values) = attributes(el, keys)? else { return }
+    defer Cf.release(values)
+    let .Some(children) = children_in(values) else { return }
+    for i in 0..Cf.array_count(children) {
+        let .Some(child) = Cf.array_at(children, i) else { continue }
+        let .Some(own) = attributes(child, keys)? else { continue }
+        defer Cf.release(own)
+        let role = text_at(own, 0)
+        // An item holds its menu, and the menu holds the items.
+        if role == "AXMenu" { collect_menu(child, keys, depth, mut out, going)?; continue }
+        let name = text_at(own, 2)
+        // A line between items has no title.
+        if name.is_empty() || (depth == 0 && name == "Apple") { continue }
+        out.push(Control { depth: depth, role: move role, name: move name, target: .None, value: .None, search: false })
+        collect_menu(child, keys, depth + 1, mut out, going)?
+    }
+}

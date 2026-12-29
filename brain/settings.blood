@@ -1,0 +1,76 @@
+/// Which model does the thinking. The file is settings.json in Blood Drive's folder.
+namespace brain
+
+/// Voice uses the same model by default, so only one is in memory.
+const DEFAULT_MODEL: str = "gemma4:e4b-mlx"
+pub const DEFAULT_STEPS: u64 = 20
+const MAX_STEPS: u64 = 100
+
+@derive(Copy, Eq)
+pub enum Provider {
+    /// The Ollama server on this Mac. It also passes on models that run in Ollama's cloud.
+    Ollama
+    /// Claude, at Anthropic.
+    Anthropic
+}
+
+/// `port` is Ollama's, and `helper` is the program that calls Claude.
+pub struct Settings { pub provider: Provider, pub model: str, pub steps: u64, pub port: u16, pub helper: str }
+
+pub struct BadSettings { pub message: str }
+
+/// The defaults, then the file, then what the command line gave. A file or a model name that can't
+/// be used means the default. An unknown provider is an error, so that another model never steps in
+/// quietly. Claude has no default model, because each one has another price. The Settings window writes the file, and it has keys for other parts too.
+pub fn load(folder: str, provider: Option<str>, model: Option<str>) -> Settings needs { std.sys.Fs } fails { BadSettings } {
+    let s = Settings { provider: .Ollama, model: DEFAULT_MODEL, steps: DEFAULT_STEPS, port: 11434, helper: "" }
+    let named = "ollama"
+    let text = std.sys.Fs.read_text(std.path.join(folder, "settings.json")) ?? ""
+    try {
+        // This checks the whole file first, so a damaged one counts for nothing.
+        let _ = std.json.decode<std.json.Value>(text)?
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        // A value that is no text is not a provider either.
+        if c.get_field("llm_provider")? is .Some(p) { named = p.as_str() ?? "" }
+        if c.get_field("llm")? is .Some(m) {
+            let name = m.as_str() ?? ""
+            if is_model(name) { s.model = name }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    if provider is .Some(p) { named = p.clone() }
+    s.provider = match named {
+        "ollama" => .Ollama,
+        "anthropic" => .Anthropic,
+        _ => fail BadSettings { message: "The model provider is not known. Use ollama or anthropic." },
+    }
+    if model is .Some(m) {
+        if !is_model(m) { fail BadSettings { message: "The model name is not valid." } }
+        s.model = m.clone()
+    }
+    if s.provider == .Anthropic && !s.model.starts_with("claude-") {
+        fail BadSettings { message: "Choose a Claude model with --model, or with llm in the settings, for example claude-haiku-5-5. The prices are in docs/brain.md." }
+    }
+    s
+}
+
+/// The usage file takes names only, and a model that can't be counted must not run.
+fn is_model(name: str) -> bool {
+    let s = Settings { provider: .Ollama, model: name.clone(), steps: 1, port: 1, helper: "" }
+    usage.problem_to_allow(s.call("t")).is_none()
+}
+
+pub fn Settings.problem(s: Settings) -> Option<str> {
+    if s.steps == 0 || s.steps > MAX_STEPS { .Some("The number of steps must be 1 to $MAX_STEPS.") } else { .None }
+}
+
+/// True if the text leaves this Mac and the calls cost money.
+pub fn Settings.is_cloud(s: Settings) -> bool { s.provider == .Anthropic || !usage.is_local("local", s.model) }
+
+/// A call to this model, for `allow` and `record`. It holds names and numbers only.
+fn Settings.call(s: Settings, task: str) -> usage.Call {
+    let provider = match s.provider { .Ollama => if usage.is_local("local", s.model) { "local" } else { "ollama" }, .Anthropic => "anthropic" }
+    usage.Call {
+        provider: provider.clone(), model: s.model.clone(), purpose: .Some("planning"), task: .Some(task.clone()), session: .None,
+        counting: .None, units: .None, response_ms: .None, result: .None, estimated: .None,
+    }
+}

@@ -1,0 +1,63 @@
+/// What the user chose in settings.json. It is read again for each request. Only the user's own
+/// programs write it: no request can change it. See docs/safety.md.
+namespace control
+
+pub struct Rules {
+    /// Ask before every action, and not only before a risky one.
+    pub every: bool
+    /// Bundle identifiers, or paths of an app or a program, that are never touched.
+    pub blocked: Vec<str>
+    /// Identifiers that the user took off the built-in list.
+    pub unblocked: Vec<str>
+    /// Why the stricter choice applies.
+    pub warning: Option<str>
+}
+
+const BAD: str = "Blood Drive's settings.json is damaged, so nobody knows which apps you blocked. No app is touched until it is repaired."
+
+/// A missing file or value gives the default. A wrong one gives the stricter choice.
+/// If the user's own blocks can't be read, this fails, because guessing could open a blocked app.
+pub fn read_rules(folder: str) -> Rules needs { std.sys.Fs } fails { Fault } {
+    let path = std.path.join(folder, "settings.json")
+    let r = Rules { every: false, blocked: [], unblocked: [], warning: .None }
+    let bad = Fault { code: "bad_settings", message: BAD }
+    let all = try {
+        if !std.sys.Fs.exists(path)? { return r }
+        std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail bad }
+    if !all.is_object() { fail bad }
+    if all.get_view("blocked_apps") is .Some(v) {
+        let .Some(list) = texts(v) else { fail bad }
+        r.blocked = move list
+    }
+    if all.get_view("unblocked_apps") is .Some(v) {
+        match texts(v) {
+            .Some(list) => { r.unblocked = move list }
+            .None => { r.warning = .Some("unblocked_apps in settings.json is not valid, so the whole never-touch list applies.") }
+        }
+    }
+    if all.get_view("confirm") is .Some(v) {
+        match v.as_str() ?? "" {
+            "risky" => {}
+            "every" => { r.every = true }
+            _ => {
+                r.every = true
+                r.warning = .Some("confirm in settings.json is not valid, so Blood Drive asks before every action.")
+            }
+        }
+    }
+    r
+}
+
+/// A list of texts that are not empty, or `None` for anything else.
+fn texts(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { return .None }
+        let .Some(t) = item.as_str() else { return .None }
+        if std.text.trim(t).is_empty() { return .None }
+        out.push(std.text.trim(t))
+    }
+    .Some(move out)
+}

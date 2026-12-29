@@ -1,0 +1,104 @@
+/// blood-drive [PID [COMMAND ...]]      the same commands, output and exit status as run.sh
+/// blood-drive open APP                 opens an installed app, or brings it forward
+/// blood-drive stop                     cancels everything that runs or waits
+/// blood-drive ping | quit              checks or ends the background app
+/// blood-drive ask REQUEST              does what a plain English request asks, see ask.blood
+/// blood-drive usage ...                shows what model calls cost, see usage.blood
+/// blood-drive report ... | apps ...    shows the records and the allowed apps, see report.blood
+///
+/// Talks to the background app, and starts it if it does not run. The app must be beside this
+/// program, or BLOOD_DRIVE_APP must name it. Exit status 70 means there was no result.
+namespace client
+
+/// How long the background app may take to start, in steps of 5 ms.
+const START_STEPS: u64 = 2000
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "usage" { return provide { std.sys.SystemFs, std.sys.Clock.Live } { show_usage(args.slice(1, args.len())) } }
+    if args.len() > 0 && args[0] == "report" { return provide { std.sys.SystemFs, std.sys.Clock.Live } { show_report(args.slice(1, args.len())) } }
+    if args.len() > 0 && args[0] == "apps" { return provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } { show_apps(args.slice(1, args.len())) } }
+    if args.len() > 0 && args[0] == "ask" {
+        return provide { std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+            provide { std.sys.Signals.Live } { ask(args.slice(1, args.len())) }
+        }
+    }
+    let start = !(args.len() == 1 && (args[0] == "stop" || args[0] == "ping" || args[0] == "quit"))
+    let request = if !start { control.new_request(args[0]) } else {
+        try { control.request_for(control.parse_args(args)?) } catch { b => return usage(b) }
+    }
+    if std.json.encode<control.Request>(request).len() >= control.MAX_LINE { return explain("The request is too long.", 2) }
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let path = control.socket_path()
+        let fd = try { std.sys.Unix.connect(path)? } catch { std.sys.IoError { .. } => {
+            if !start {
+                let code: u8 = if request.op == "ping" { 1 } else { 0 }
+                return explain("Blood Drive is not running.", code)
+            }
+            let found = provide { std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { launch(path) }
+            let .Some(fd) = found else { return explain("Blood Drive did not start.", 70) }
+            fd
+        } }
+        defer std.sys.Net.close_quiet(move fd)
+        let reply = try { exchange(fd, request)? } catch { NoResult {} => return explain("Blood Drive gave no result.", 70) }
+        show(request, reply)
+    }
+}
+
+struct NoResult {}
+
+/// Sends one request and reads its reply.
+fn exchange(fd: std.os.Fd, request: control.Request) -> control.Reply needs { std.sys.Net } fails { NoResult } {
+    let answer = std.bytes.Bytes.new()
+    try {
+        std.sys.Net.send(fd, "${std.json.encode<control.Request>(request)}\n")?
+        while !(answer.len() > 0 && answer.view_of()[answer.len() - 1] == '\n') {
+            if std.sys.Net.recv_upto(fd, mut answer, 1048576)? == 0 { fail NoResult {} }
+        }
+        std.json.decode_bytes<control.Reply>(answer)?
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } | NoResult {} => fail NoResult {} }
+}
+
+/// Prints a reply the way run.sh prints it.
+fn show(request: control.Request, reply: control.Reply) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(control.describe(request, reply))? } catch { std.sys.IoError { .. } => return explain("Could not write the output.", 1) }
+    if reply.error is .Some(e) { return explain(e.message, if e.code == "bad_request" { 2 } else { 1 }) }
+    0
+}
+
+/// Starts the app in the background and waits for its socket.
+fn launch(path: str) -> Option<std.os.Fd>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.tasks.Tasks } {
+    let .Some(app) = app_path() else { return .None }
+    let open = std.sys.command("/usr/bin/open")
+    // The folder goes along, so a test server and its client agree on the socket.
+    open.args = ["-g", "-n", app, "--env", "BLOOD_DRIVE_DIR=${control.folder()}", "--args", "serve"]
+    let opened = try { std.sys.Process.run(open)?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+    if !opened { return .None }
+    for _i in 0..START_STEPS {
+        if (try std.sys.Unix.connect(path)).ok() is .Some(fd) { return .Some(move fd) }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    .None
+}
+
+fn app_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let set = std.sys.Env.var("BLOOD_DRIVE_APP") ?? ""
+    if !set.is_empty() { return .Some(set) }
+    try {
+        let .Some(raw) = std.os.argv0_bytes() else { return .None }
+        let name = raw.to_str()?
+        let program = if name.contains("/") { name } else { std.sys.which(name, .AllowScripts) ?? "" }
+        .Some(std.path.join(std.path.parent(std.sys.Fs.resolve(program)?)?, "Blood Drive.app"))
+    } catch { std.sys.IoError { .. } | std.NotFound { .. } | std.Malformed { .. } => .None }
+}
+
+fn explain(message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    code
+}
+
+fn usage(b: control.BadArgs) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(b.message())
+    explain("usage: blood-drive [ask REQUEST | stop | ping | quit | usage | report | apps | ${control.USAGE}]", 2)
+}

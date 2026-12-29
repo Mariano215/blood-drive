@@ -1,0 +1,255 @@
+namespace control
+
+const NOTES: str = "/System/Applications/Notes.app/Contents/MacOS/Notes"
+
+/// Says `app_yes` to the question about an app, and `yes` to one about an action. A question about an app
+/// replaces the program with the file /next, if it is there, and the identifier with /next-id.
+layer Scene(program: str, app_yes: bool, yes: bool): Guard needs { std.sys.Fs } {
+    fn program(_pid: i32) -> str { std.sys.Fs.read_text("/program") ?? program.clone() }
+    fn bundle_id(bundle: str) -> str { test_id(bundle) }
+    fn running_code(_pid: i32) -> str { std.sys.Fs.read_text("/running") ?? "" }
+    fn file_code(_program: str) -> str { std.sys.Fs.read_text("/file") ?? "" }
+    fn copies(_id: str) -> Vec<str> { let all = std.sys.Fs.read_text("/copies") ?? ""; if all.is_empty() { [] } else { all.split("|") } }
+    fn ask(question: str, detail: str, _ticket: Ticket) -> bool {
+        std.sys.write_text("/asked", "${asked()}$question $detail\n") ?? ()
+        if !question.starts_with("Allow Blood Drive to use ") { return yes }
+        std.sys.Fs.rename("/next", "/program") ?? ()
+        std.sys.Fs.rename("/next-id", "/id") ?? ()
+        std.sys.Fs.rename("/next-file", "/file") ?? ()
+        app_yes
+    }
+}
+
+/// One request that presses `names`. Gives the code of the fault or "ok". The files stay for the next one.
+fn go(program: str, app_yes: bool, yes: bool, names: Vec<str>) -> str needs { std.sys.Fs } {
+    std.sys.Fs.remove("/asked") ?? ()
+    provide { Scene(program, app_yes, yes) } {
+        let limit = std.sync.Atomic.new(0u64)
+        let ticket = Ticket { number: 1, limit: limit }
+        let note = usage.Deed.new("press", .None)
+        try {
+            let entry = enter("/", Subject.Process { pid: 7 }, ticket, mut note)?
+            check(entry, presses(names), ticket, mut note)?
+            entry.still()?
+            "ok"
+        } catch { Fault { code, .. } => code.clone() }
+    }
+}
+
+fn save(name: str, text: str) needs { std.sys.Fs } { std.sys.write_text("/$name", text) ?? () }
+
+fn count_asked() -> u64 needs { std.sys.Fs } { asked().split("\n").len() - 1 }
+
+test "the first use asks, Yes is remembered, and No counts for one request" {
+    provide { std.sys.MemFs } {
+        assert go(NOTES, false, true, ["OK"]) == "declined" && count_asked() == 1
+        assert asked().starts_with("Allow Blood Drive to use “Notes”? ")
+        assert read_allowed("/").is_empty()
+        assert go(NOTES, true, true, ["OK"]) == "ok" && count_asked() == 1
+        assert read_allowed("/") == [AllowedApp { program: NOTES, bundle_id: "test.Notes" }]
+        assert go(NOTES, false, true, ["OK"]) == "ok" && count_asked() == 0
+        assert (forget("/", "test.Notes") ?? false) && !(forget("/", "test.Notes") ?? true)
+        assert go(NOTES, false, true, ["OK"]) == "declined" && count_asked() == 1
+    }
+}
+
+test "a remembered Yes needs the same path and the same identifier" {
+    provide { std.sys.MemFs } {
+        assert go(NOTES, true, true, ["OK"]) == "ok"
+        // Another app at the same path.
+        save("id", "com.example.other")
+        assert go(NOTES, false, true, ["OK"]) == "declined" && count_asked() == 1
+        // The same identifier at another path.
+        save("id", "test.Notes")
+        assert go("/tmp/Notes.app/Contents/MacOS/Notes", false, true, ["OK"]) == "declined" && count_asked() == 1
+        assert go(NOTES, false, true, ["OK"]) == "ok" && count_asked() == 0
+    }
+}
+
+test "an app without an identifier asks each time" {
+    provide { std.sys.MemFs } {
+        save("id", "")
+        for program in [NOTES, "/usr/local/bin/tool"] {
+            assert go(program, true, true, ["OK"]) == "ok" && count_asked() == 1
+            assert asked().contains("Yes counts for this request only")
+            assert go(program, false, true, ["OK"]) == "declined" && count_asked() == 1
+        }
+        assert read_allowed("/").is_empty()
+    }
+}
+
+test "an app that changes while the question is open gets nothing" {
+    provide { std.sys.MemFs } {
+        save("next", "/Applications/Other.app/Contents/MacOS/Other")
+        assert go(NOTES, true, true, ["OK"]) == "changed" && read_allowed("/").is_empty()
+        std.sys.Fs.remove("/program") ?? ()
+        save("next-id", "com.example.other")
+        assert go(NOTES, true, true, ["OK"]) == "changed" && read_allowed("/").is_empty()
+    }
+}
+
+test "the never-touch list refuses without a question, also an app with a remembered Yes" {
+    provide { std.sys.MemFs } {
+        for app in never_touch() {
+            save("id", app.id)
+            assert go("/Applications/Any.app/Contents/MacOS/Any", true, true, ["OK"]) == "blocked_app" && count_asked() == 0
+            assert app.path.is_empty() || app.path.ends_with(".app")
+        }
+        // The path is enough too, and capitals don't matter.
+        save("id", "com.example.fake")
+        assert go("/System/Applications/passwords.app/Contents/MacOS/Passwords", true, true, ["OK"]) == "blocked_app"
+        save("id", "COM.Apple.PASSWORDS")
+        assert go(NOTES, true, true, ["OK"]) == "blocked_app"
+        // A helper has the identifier of its app and one more part.
+        save("id", "com.1password.1password.helper")
+        assert go(NOTES, true, true, ["OK"]) == "blocked_app"
+        // It is only a name that starts the same.
+        save("id", "com.chaser")
+        assert go(NOTES, true, true, ["OK"]) == "ok"
+        save("id", "com.chase")
+        save("allowed-apps.json", "[{\"program\":\"$NOTES\",\"bundle_id\":\"com.chase\"}]")
+        assert go(NOTES, true, true, ["OK"]) == "blocked_app" && count_asked() == 0
+    }
+}
+
+test "the user can take an app off the list and block others" {
+    provide { std.sys.MemFs } {
+        save("id", "com.apple.Terminal")
+        save("settings.json", "{\"unblocked_apps\":[\"com.apple.terminal\"],\"voice\":\"alba\"}")
+        // Off the list means that Blood Drive asks. It does not mean Yes.
+        assert go(NOTES, false, true, ["OK"]) == "declined" && count_asked() == 1
+        save("settings.json", "{\"unblocked_apps\":[\"com.apple.Terminal\"],\"blocked_apps\":[\"com.apple.Terminal\"]}")
+        assert go(NOTES, true, true, ["OK"]) == "blocked_app"
+        save("id", "com.example.x")
+        for block in ["com.example.x", "com.example", "COM.EXAMPLE.X", "/System/Applications/Notes.app", "/System/Applications/Notes.app/", NOTES] {
+            save("settings.json", "{\"blocked_apps\":[\"$block\"]}")
+            assert go(NOTES, true, true, ["OK"]) == "blocked_app" && count_asked() == 0
+        }
+        // A helper app inside a blocked app is blocked too.
+        std.sys.Fs.remove("/id") ?? ()
+        save("settings.json", "{\"blocked_apps\":[\"test.Outer\"]}")
+        assert go("/Applications/Outer.app/Contents/Library/Helper.app/Contents/MacOS/Helper", true, true, ["OK"]) == "blocked_app"
+        save("settings.json", "{\"blocked_apps\":[\"com.exam\",\"/System/Applications/Note\"]}")
+        assert go(NOTES, true, true, ["OK"]) == "ok"
+    }
+}
+
+test "Blood Drive and its voice app are refused, whatever the settings say" {
+    provide { std.sys.MemFs } {
+        save("settings.json", "{\"unblocked_apps\":[\"local.blood-drive\",\"local.blood-drive.voice\"]}")
+        for id in ["local.blood-drive", "local.blood-drive.voice", "local.blood-drive.voice.helper"] {
+            save("id", id)
+            assert go(NOTES, true, true, ["OK"]) == "own_window" && count_asked() == 0
+        }
+        save("id", "com.example.x")
+        for program in ["/tmp/x/BloodVoice", "/Applications/A.app/Contents/MacOS/bloodvoice", "/opt/blood_drive", "/opt/blood-drive"] {
+            assert go(program, true, true, ["OK"]) == "own_window" && count_asked() == 0
+        }
+        assert go("/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter", true, true, ["OK"]) == "declined" && count_asked() == 0
+        assert go("", true, true, ["OK"]) == "no_app" && count_asked() == 0
+    }
+}
+
+test "damaged settings give the stricter choice" {
+    provide { std.sys.MemFs } {
+        assert go(NOTES, true, true, ["OK"]) == "ok"
+        for bad in ["", "{", "[]", "null", "{\"blocked_apps\":\"x\"}", "{\"blocked_apps\":[5]}", "{\"blocked_apps\":[\"\"]}", "{\"blocked_apps\":null}"] {
+            save("settings.json", bad)
+            assert go(NOTES, true, true, ["OK"]) == "bad_settings" && count_asked() == 0
+        }
+        for wrong in ["\"never\"", "5", "null", "\"\"", "\"Every\""] {
+            save("settings.json", "{\"confirm\":$wrong}")
+            assert go(NOTES, true, false, ["OK"]) == "declined" && count_asked() == 1
+            assert asked().contains("confirm in settings.json is not valid")
+        }
+        save("settings.json", "{\"unblocked_apps\":5}")
+        save("id", "com.apple.Terminal")
+        assert go(NOTES, true, true, ["OK"]) == "blocked_app"
+        // Nobody knows what the user allowed, so Blood Drive asks again.
+        std.sys.Fs.remove("/settings.json") ?? ()
+        save("id", "test.Notes")
+        for bad in ["", "{", "{}", "[{\"program\":\"$NOTES\"}]"] {
+            save("allowed-apps.json", bad)
+            assert go(NOTES, false, true, ["OK"]) == "declined" && count_asked() == 1
+        }
+    }
+}
+
+test "every asks once for each request and shows all its actions" {
+    provide { std.sys.MemFs } {
+        assert go(NOTES, true, true, ["OK"]) == "ok"
+        save("settings.json", "{\"confirm\":\"every\"}")
+        assert go(NOTES, true, false, ["OK"]) == "declined" && count_asked() == 1
+        assert go(NOTES, true, true, ["5", "5", "Delete", "Send"]) == "ok" && count_asked() == 1
+        assert asked() == "Allow Blood Drive to delete something and send something in “Notes”? It wants to press the button “5”, 2 times, then press the button “Delete”, then press the button “Send”.\n"
+        let many: Vec<str> = []
+        for i in 0..200u64 { many.push("Button $i") }
+        assert go(NOTES, true, true, many) == "too_long" && count_asked() == 0
+        save("settings.json", "{\"confirm\":\"risky\"}")
+        assert go(NOTES, true, false, ["OK"]) == "ok" && count_asked() == 0
+        assert go(NOTES, true, false, ["Delete"]) == "declined" && count_asked() == 1
+    }
+}
+
+/// An iPhone app that macOS runs from another folder, and the file of the installed one.
+const PHONE: str = "/private/var/folders/a/b/X/1/d/Wrapper/Inner.app/Inner"
+const INSTALLED: str = "/Applications/Phone.app/Wrapper/Inner.app/Inner"
+
+test "a Yes covers the same code in the folder that macOS makes, and nothing else" {
+    provide { std.sys.MemFs } {
+        save("copies", INSTALLED)
+        save("running", "c1")
+        save("file", "c1")
+        assert go(PHONE, true, true, ["OK"]) == "ok" && count_asked() == 1
+        // The question and the file have the installed app.
+        assert asked().starts_with("Allow Blood Drive to use “Phone”? It is at “/Applications/Phone.app”. ")
+        assert read_allowed("/") == [AllowedApp { program: INSTALLED, bundle_id: "test.Inner" }]
+        // The next start can have another folder.
+        for program in [PHONE, PHONE.replace("/1/", "/2/"), INSTALLED] { assert go(program, false, true, ["OK"]) == "ok" && count_asked() == 0 }
+        // Other code, no valid signature on one side or both, and the same code in a folder that macOS did not make.
+        for pair in [("c2", "c1"), ("", "c1"), ("c1", ""), ("", "")] {
+            save("running", pair.0)
+            save("file", pair.1)
+            assert go(PHONE, false, true, ["OK"]) == "declined" && count_asked() == 1
+            assert asked().contains(" It is at “/private/var/folders/")
+        }
+        save("running", "c1")
+        save("file", "c1")
+        assert go("/tmp/Wrapper/Inner.app/Inner", false, true, ["OK"]) == "declined" && count_asked() == 1
+        // No installed app has this identifier.
+        save("copies", "")
+        assert go(PHONE, false, true, ["OK"]) == "declined"
+        save("copies", INSTALLED)
+        assert go(PHONE, false, true, ["OK"]) == "ok" && (forget("/", INSTALLED) ?? false)
+        assert go(PHONE, false, true, ["OK"]) == "declined" && count_asked() == 1
+        // An update replaces the installed app while the question is open.
+        save("next-file", "c2")
+        assert go(PHONE, true, true, ["OK"]) == "changed" && read_allowed("/").is_empty()
+    }
+}
+
+test "a blocked path also blocks the app in another folder" {
+    provide { std.sys.MemFs } {
+        for block in ["/Applications/Inner.app", "/Applications/inner.app/", "/Applications/Inner.app/Contents/MacOS/Main"] {
+            save("settings.json", "{\"blocked_apps\":[\"$block\"]}")
+            assert go(PHONE, true, true, ["OK"]) == "blocked_app" && count_asked() == 0
+        }
+        // Also when no identifier can be read.
+        save("id", "")
+        assert go(PHONE, true, true, ["OK"]) == "blocked_app" && count_asked() == 0
+        std.sys.Fs.remove("/id") ?? ()
+        // The file name differs, but the code or the identifier is the one of the blocked app.
+        save("settings.json", "{\"blocked_apps\":[\"/Applications/Phone.app\"]}")
+        assert go(PHONE, true, true, ["OK"]) == "ok"
+        save("copies", INSTALLED)
+        save("running", "c1")
+        save("file", "c1")
+        assert go(PHONE, true, true, ["OK"]) == "blocked_app" && count_asked() == 0
+        std.sys.Fs.remove("/running") ?? ()
+        save("id", "com.example.phone")
+        assert go(PHONE, true, true, ["OK"]) == "blocked_app" && count_asked() == 0
+        // The built-in list has paths too.
+        std.sys.Fs.remove("/settings.json") ?? ()
+        assert go("/private/var/folders/a/b/X/1/d/Passwords.app/Contents/MacOS/Passwords", true, true, ["OK"]) == "blocked_app" && count_asked() == 0
+    }
+}

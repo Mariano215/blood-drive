@@ -1,0 +1,182 @@
+/// What the user can read back: the actions, one session, and what left this Mac. A gap in the
+/// records is never shown as zero.
+namespace usage
+
+pub const MAX_LAST: u64 = 1000
+
+@derive(Eq)
+pub enum About {
+    /// The last actions, at most this many.
+    Actions { last: u64 }
+    Session { id: str }
+    Sent
+}
+
+/// Exactly one of the three parts is there.
+@derive(std.Json)
+pub struct Report {
+    /// How long details are kept now: "off", "30_days", "forever" or "unknown".
+    pub records: str
+    @std.Json(omit_empty) pub warning: Option<str>
+    @std.Json(omit_empty) pub actions: Option<Vec<Deed>>
+    @std.Json(omit_empty) pub receipt: Option<Receipt>
+    @std.Json(omit_empty) pub days: Option<Vec<Sent>>
+}
+
+@derive(std.Json)
+pub struct Receipt {
+    pub session: str
+    /// False if there is no record of it. Then the numbers are absent.
+    pub recorded: bool
+    @std.Json(omit_empty) pub seconds: Option<u64>
+    @std.Json(omit_empty) pub actions: Option<u64>
+    @std.Json(omit_empty) pub cost_nanodollars: Option<u64>
+    @std.Json(omit_empty) pub unknown_price: Option<u64>
+    pub cost: str
+}
+
+/// One local day. `state` is "sent": a cloud service was recorded. "none_reported": records were
+/// on, and no program reported one. "not_recorded": records were off for some time, or nobody knows.
+@derive(std.Json)
+pub struct Sent { pub day: str, pub state: str, pub services: Vec<Service> }
+
+@derive(std.Json)
+pub struct Service {
+    pub provider: str
+    pub model: str
+    /// The time that the connection was open, also in silence. Absent if it was not reported.
+    @std.Json(omit_empty) pub connected_seconds: Option<u64>
+    pub units: Vec<Units>
+    pub reports: u64
+    /// Reports whose units are only an estimate, and high.
+    pub estimates: u64
+}
+
+pub fn Store.report(mut s: Store, about: About) -> Report needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    s.clean()?
+    s.refresh()?
+    let (keep, warning) = read_keep(s.dir)
+    let r = Report { records: keep.shown(), warning: warning, actions: .None, receipt: .None, days: .None }
+    let (deeds, skipped) = if about is .Sent { (Vec.new<Deed>(), 0u64) } else { read_deeds(s.dir)? }
+    if skipped > 0 { r.warning = .Some("Damaged lines in the action log that were skipped: $skipped.") }
+    match about {
+        .Actions { last } => { r.actions = .Some(deeds.slice(if deeds.len() > last { deeds.len() - last } else { 0 }, deeds.len())) }
+        .Session { id } => { r.receipt = .Some(s.receipt(id, deeds)) }
+        .Sent => { r.days = .Some(s.sent(keep)?) }
+    }
+    r
+}
+
+/// The time goes from the first to the last sign of the session, or it is the connected time if that is longer.
+fn Store.receipt(s: Store, id: str, deeds: Vec<Deed>) -> Receipt {
+    let times: Vec<i64> = []
+    let actions: u64 = 0
+    for d in deeds {
+        if (d.session ?? "") != id { continue }
+        actions = plus(actions, d.done)
+        times.push(time_of(d.at))
+    }
+    let cost: u64 = 0
+    let unknown: u64 = 0
+    let connected: u64 = 0
+    s.ledger.sessions.for_each { (key: str, x: Session) -> () =>
+        if key.ends_with(" $id") {
+            cost = plus(cost, x.cost)
+            unknown = plus(unknown, x.unknown)
+            let open = connected_in(x.units) ?? 0
+            connected = plus(connected, open)
+            times.push(x.first)
+            times.push(x.last)
+        }
+    }
+    if times.is_empty() { return Receipt { session: id.clone(), recorded: false, seconds: .None, actions: .None, cost_nanodollars: .None, unknown_price: .None, cost: "not recorded" } }
+    let first = times[0]
+    let last = times[0]
+    for t in times { first = std.num.min(first, t); last = std.num.max(last, t) }
+    let seconds = std.num.max(((last - first) / 1000000000).to_u64(), connected)
+    Receipt { session: id.clone(), recorded: true, seconds: .Some(seconds), actions: .Some(actions), cost_nanodollars: .Some(cost), unknown_price: .Some(unknown), cost: in_words(cost, unknown) }
+}
+
+fn time_of(at: str) -> i64 { try { std.time.parse_rfc3339(at)?.ns } catch { std.Malformed { .. } => 0 } }
+
+fn connected_in(units: Vec<Units>) -> Option<u64> {
+    let sum: Option<u64> = .None
+    for u in units {
+        if u.kind == "audio_seconds" || u.kind == "audio_video_seconds" || u.kind == "standby_seconds" { sum = .Some(plus(sum ?? 0, u.count)) }
+    }
+    sum
+}
+
+fn Store.sent(s: Store, keep: Keep) -> Vec<Sent> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let day = today()?
+    let known = read_days(s.dir, day)?
+    let days = s.ledger.days()
+    for d in known.on { if !days.contains(d) { days.push(d.clone()) } }
+    for d in known.off { if !days.contains(d) { days.push(d.clone()) } }
+    if !days.contains(day) { days.push(day.clone()) }
+    days.sort()
+    // A part of the oldest day can be deleted already.
+    if keep == .Month { let first = first_whole_day(std.sys.Clock.wall().ns - KEEP_TIME)?; days.retain { d => d >= first } }
+    let out: Vec<Sent> = []
+    for d in days {
+        let services: Vec<Service> = []
+        for l in s.ledger.lines {
+            if l.day != d || is_local(l.provider, l.model) { continue }
+            if services.find_index({ x => x.provider == l.provider && x.model == l.model }) is .Some(i) {
+                add_units(mut services[i].units, l.units)
+                services[i].reports = services[i].reports + l.reports
+                services[i].estimates = services[i].estimates + l.estimates
+            } else { services.push(Service { provider: l.provider.clone(), model: l.model.clone(), connected_seconds: .None, units: l.units.clone(), reports: l.reports, estimates: l.estimates }) }
+        }
+        for x in mut services { x.connected_seconds = connected_in(x.units) }
+        // A damaged line can be from any day, and from any service.
+        let sure = known.on.contains(d) && !known.off.contains(d) && s.ledger.skipped == 0 && keep.writes()
+        let state = if !services.is_empty() { "sent" } else if sure { "none_reported" } else { "not_recorded" }
+        out.push(Sent { day: d.clone(), state: state, services: move services })
+    }
+    out
+}
+
+/// The report as text for a person.
+pub fn Report.text(r: Report) -> str {
+    let out = ""
+    if r.actions is .Some(deeds) {
+        for d in deeds {
+            out.push("${d.at} ${d.app ?? "unknown app"}: ${d.action}")
+            if d.names is .Some(names) { out.push(" ${std.text.join(names.map({ n => "“$n”" }), ", ")}") }
+            out.push(", ${d.code}")
+            if d.app_answer is .Some(a) { out.push(". May Blood Drive use the app: $a") }
+            if d.action_answer is .Some(a) { out.push(". May it do this: $a") }
+            out.push("\n")
+        }
+        if deeds.is_empty() { out.push("No action is recorded.\n") }
+    }
+    if r.receipt is .Some(x) {
+        if x.recorded {
+            let tenths = (x.seconds ?? 0) / 6
+            out.push("Session ${x.session}: ${tenths / 10}.${tenths % 10} minutes, ${x.actions ?? 0} actions, ${x.cost}.\n")
+        } else { out.push("Session ${x.session}: not recorded.\n") }
+    }
+    if r.days is .Some(days) {
+        for d in days {
+            if d.state != "sent" { out.push("${d.day}: ${if d.state == "none_reported" { "nothing reported" } else { "not recorded" }}\n"); continue }
+            for x in d.services {
+                out.push("${d.day}: ${x.provider} ${x.model}, ")
+                if x.connected_seconds is .Some(n) { out.push("connected for ${n / 60} min ${n % 60} s, also in silence.") } else { out.push("connected time not reported.") }
+                for u in x.units { if u.count > 0 { out.push(" ${u.kind}: ${u.count}.") } }
+                out.push("${show_estimates(x.estimates)}\n")
+            }
+        }
+        out.push("Only what programs reported to Blood Drive is here. A day that is absent was not recorded.\n")
+    }
+    if r.records == "off" { out.push("Records are off.\n") }
+    if r.warning is .Some(w) { out.push("$w\n") }
+    clean_text(out)
+}
+
+/// Without characters that could control the terminal. A button's name comes from another app.
+fn clean_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c == '\n' || !(c < 32 || std.text.is_term_hazard(c)) { out.push_scalar(c) } else { out.push("�") } }
+    out
+}

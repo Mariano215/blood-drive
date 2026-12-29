@@ -1,0 +1,8 @@
+Package {
+    name: "blood_drive"
+    version: "0.1.0"
+    entry: "blood_drive.main"
+    // The Desktop layer calls C through mac_desktop. The app declares no C function itself.
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "control" }, Dep { name: "usage" }, Dep { name: "mac_desktop", allow_ffi: true }]
+}

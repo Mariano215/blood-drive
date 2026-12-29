@@ -1,0 +1,76 @@
+/// blood-drive report actions [N] [--json]   the last N actions, 100 if there is no N
+/// blood-drive report session ID [--json]    the time, actions and estimated cost of one session
+/// blood-drive report sent [--json]          for each day, what was reported as sent to a cloud service
+/// blood-drive apps [--json]                 the apps with a remembered Yes, and those that are never touched
+/// blood-drive apps forget APP               takes back a Yes. APP is a bundle identifier or a program path
+///
+/// Nothing here can allow an app. That takes the question window, or the user's own change of the settings.
+namespace client
+
+fn show_report(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let json = args.len() > 0 && args[args.len() - 1] == "--json"
+    let words = args.slice(0, if json { args.len() - 1 } else { args.len() })
+    let about: Option<usage.About> = .None
+    if words.len() == 1 && words[0] == "sent" { about = .Some(usage.About.Sent) }
+    if words.len() == 2 && words[0] == "session" && usage.is_session(words[1]) { about = .Some(usage.About.Session { id: words[1].clone() }) }
+    if words.len() > 0 && words.len() < 3 && words[0] == "actions" {
+        let last = if words.len() == 1 { 100 } else { std.num.parse_u64(words[1]) ?? 0 }
+        if last > 0 && last <= usage.MAX_LAST { about = .Some(usage.About.Actions { last: last }) }
+    }
+    let .Some(what) = about else { return explain("usage: blood-drive report (actions [1-${usage.MAX_LAST}] | session ID | sent) [--json]", 2) }
+    let store = usage.Store.new(control.folder())
+    try {
+        control.make_folder(control.folder())?
+        let r = store.report(what)?
+        std.sys.Stdio.write_out(if json { "${std.json.encode<usage.Report>(r)}\n" } else { r.text() })?
+        0
+    } catch { std.sys.IoError { path, .. } => explain("Could not use the file $path.", 1) }
+}
+
+@derive(std.Json)
+struct Apps {
+    allowed: Vec<control.AllowedApp>
+    /// The built-in list. `unblocked` says what the user took off it.
+    never: Vec<control.NeverApp>
+    blocked: Vec<str>
+    unblocked: Vec<str>
+    @std.Json(omit_empty) warning: Option<str>
+}
+
+fn show_apps(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let folder = control.folder()
+    if args.len() == 2 && args[0] == "forget" { return forget_app(folder, args[1]) }
+    if args.len() > 1 || (args.len() == 1 && args[0] != "--json") { return explain("usage: blood-drive apps [--json | forget APP]", 2) }
+    let rules = try { control.read_rules(folder)? } catch { control.Fault { message, .. } => return explain(message, 1) }
+    let a = Apps { allowed: control.read_allowed(folder), never: control.never_touch(), blocked: rules.blocked.clone(), unblocked: rules.unblocked.clone(), warning: rules.warning.clone() }
+    let out = ""
+    if args.len() == 1 { out = "${std.json.encode<Apps>(a)}\n" } else {
+        out.push("Allowed:\n")
+        for x in a.allowed { out.push("  ${x.bundle_id}  ${x.program}\n") }
+        out.push("Never touched:\n")
+        for x in a.never { if !a.unblocked.any({ u => std.text.eq_fold(u, x.id) }) { out.push("  ${x.id}  ${x.name}\n") } }
+        for x in a.blocked { out.push("  $x\n") }
+        if a.warning is .Some(w) { out.push("$w\n") }
+    }
+    try { std.sys.Stdio.write_out(out)?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
+/// The background app changes the file. If it does not run, this does, under the same lock.
+fn forget_app(folder: str, app: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let gone = try {
+        match (try std.sys.Unix.connect(control.socket_path())).ok() {
+            .Some(fd) => {
+                defer std.sys.Net.close_quiet(move fd)
+                let r = exchange(fd, control.Request { app: .Some(app.clone()), ..control.new_request("forget") })?
+                if r.error is .Some(e) { return explain(e.message, 1) }
+                r.changed ?? false
+            }
+            .None => std.sys.Fs.exists(folder)? && control.forget(folder, app)?
+        }
+    } catch {
+        NoResult {} => return explain("Blood Drive gave no result.", 70)
+        std.sys.IoError { path, .. } => return explain("Could not use the file $path.", 1)
+    }
+    if !gone { return explain("That app has no remembered Yes.", 1) }
+    explain("Blood Drive asks again before it uses that app.", 0)
+}

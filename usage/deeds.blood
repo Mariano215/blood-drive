@@ -1,0 +1,67 @@
+/// The action log: what Blood Drive did in other apps. It never has typed text, or the name or
+/// content of a field.
+namespace usage
+
+const DEEDS: str = "actions.jsonl"
+/// The longest name in the log, in characters, and the most names of one request.
+const MAX_NAME: u64 = 80
+const MAX_NAMES: u64 = 50
+
+/// One request. An answer is "yes", "no" or "stopped", and absent if nobody was asked.
+@derive(std.Json)
+pub struct Deed {
+    pub at: str
+    @std.Json(omit_empty) pub session: Option<str>
+    @std.Json(omit_empty) pub app: Option<str>
+    pub action: str
+    /// Buttons and menu items that were found in the app.
+    @std.Json(omit_empty) pub names: Option<Vec<str>>
+    /// How many actions were done. A list and a wait are none.
+    pub done: u64
+    @std.Json(omit_empty) pub app_answer: Option<str>
+    @std.Json(omit_empty) pub action_answer: Option<str>
+    /// "ok" or the code of the error.
+    pub code: str
+}
+
+pub fn Deed.new(action: str, session: Option<str>) -> Deed {
+    Deed { at: "", session: session.clone(), app: .None, action: action.clone(), names: .None, done: 0, app_answer: .None, action_answer: .None, code: "ok" }
+}
+
+/// Keeps the names short, and few.
+pub fn Deed.set_names(mut d: Deed, names: Vec<str>) {
+    if names.is_empty() { return }
+    let out: Vec<str> = []
+    for n in names { if out.len() < MAX_NAMES { out.push(short(n)) } }
+    d.names = .Some(move out)
+}
+
+fn short(name: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in name.chars() {
+        if count == MAX_NAME { out.push("…"); break }
+        out.push_scalar(c)
+        count = count + 1
+    }
+    out
+}
+
+/// A session id, by the same rule as in `record`.
+pub fn is_session(id: str) -> bool { is_name(id) }
+
+/// The deeds in the file, the oldest first, and how many lines are damaged.
+fn read_deeds(dir: str) -> (Vec<Deed>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, DEEDS)
+    let out: Vec<Deed> = []
+    let skipped: u64 = 0
+    if !std.sys.Fs.exists(path)? { return (out, 0) }
+    let bytes = std.sys.Fs.read(path)?
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        try { out.push(std.json.decode_bytes<Deed>(bytes.view_of()[at..end])?) } catch { std.json.Bad { .. } => { skipped = skipped + 1 } }
+        at = end + 1
+    }
+    (out, skipped)
+}

@@ -1,0 +1,323 @@
+/// The loop: ask the model for one action, check it, run it, look at the window again.
+namespace brain
+
+pub enum End {
+    Done { answer: str }
+    /// The task did not get done, and why.
+    Failed { message: str }
+    Stopped
+    Interrupted
+}
+
+/// What `run` tells while it works.
+pub enum Event {
+    /// `result` says what went wrong if `ok` is false. A refused answer has no action.
+    Step { number: u64, action: Option<str>, ok: bool, result: str, thinking_ms: u64, doing_ms: u64 }
+    /// The safety question is on the screen. The user must answer it there.
+    Waiting
+}
+
+/// A step may fail this often. The next time, the task ends.
+const MAX_TRIES: u64 = 2
+
+/// The model may not end a task before it looked.
+const LOOK_FIRST: str = "You did not look yet. Open the app that REQUEST needs, then read WINDOW."
+
+struct Task {
+    wires: Wires
+    settings: Settings
+    /// A random name for the usage records.
+    id: str
+    screen: Screen
+    window: str
+    menus: str
+    steps: Vec<str>
+    failed: Vec<str>
+    /// Steps that worked but changed nothing in the window.
+    idle: Vec<str>
+    /// The same step failed or changed nothing twice, so the model may only end the task now. This is the step
+    /// or the problem.
+    must_end: Option<str>
+    /// The app that was opened last, also if that failed.
+    app: Option<str>
+    sum: Sum
+    /// True after a digit was pressed in Calculator. Another open does not reset it.
+    entered: bool
+    /// The last text that went into a field, other than a search.
+    typed: Option<str>
+    /// True after an action that can have changed something, also if it failed halfway.
+    acted: bool
+    /// True if the document held the word that REQUEST wants to replace.
+    had_old: bool
+    /// Each Replace All that ran or can have run. A second one would change "northern" to "northernern".
+    swaps: Vec<Swap>
+    /// The window's only search field has no name, so the model knows it as "Search".
+    unnamed: bool
+}
+
+/// Does what `request` asks. `app` is a connection to the control socket, which the caller closes.
+/// `show` gets every event. If it returns false, nobody listens any more, and the task ends. The request and the screen go to the model only.
+pub fn run(app: std.os.Fd, move settings: Settings, request: str, show: (Event) -> bool) -> End
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process } {
+    if took_back(request) { return End.Stopped }
+    try {
+        let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let t = Task {
+            wires: Wires { poll: std.sys.Poll.open()?, app: app.borrow().raw_fd(), inbox: std.bytes.Bytes.new(), next: 0, asking: false },
+            settings: move settings, id: std.enc.hex_str(std.sys.Random.bytes(8)?),
+            screen: Screen { pid: .None, items: [], menus: [] }, window: "No app is open yet. Open the app that REQUEST needs.", menus: "", steps: [], failed: [],
+            idle: [], must_end: .None, app: .None, sum: new_sum(), entered: false, typed: .None, acted: false, had_old: false, swaps: [], unnamed: false,
+        }
+        defer std.sys.Poll.close(mut t.wires.poll) ?? ()
+        let readable = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register(mut t.wires.poll, t.wires.app, std.sys.Token { raw: APP }, readable)?
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut t.wires.poll, fd, std.sys.Token { raw: SIGNAL }, readable)? }
+        // The first request, so its id is TASK.
+        let _ = t.wires.send(control.new_request("task"))?
+        // An app that does not know `task` says so before it answers this. So no model is called.
+        let _ = t.wires.ask(control.new_request("ping"))?
+        t.work(request, show)?
+    } catch {
+        Ended.Stopped => End.Stopped
+        Ended.Interrupted => End.Interrupted
+        Ended.TooOld => End.Failed { message: "The Blood Drive that runs now is too old for this. Quit it with: blood-drive quit. Then try again." }
+        Ended.Lost => End.Failed { message: "The connection to Blood Drive broke." }
+        NoModel { message, .. } => End.Failed { message: message.clone() }
+        std.sys.IoError { .. } | std.os.Errno { .. } => End.Failed { message: "macOS refused a connection or a random number." }
+    }
+}
+
+fn Task.work(mut t: Task, request: str, show: (Event) -> bool) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Ended, NoModel } {
+    for n in 1..t.settings.steps + 1 {
+        let start = std.sys.Clock.now()
+        if t.over_limit()? is .Some(message) { return End.Failed { message: message.clone() } }
+        let said = t.think(request)?
+        let thought = std.sys.Clock.now()
+        let step = try {
+            let s = read_step(said, t.screen)?
+            if t.problem(s, request) is .Some(p) { fail Wrong { message: p.clone() } }
+            Result<Step, str>.Ok(move s)
+        } catch { Wrong { message } => Result<Step, str>.Err(message.clone()) }
+        // Set if code can see for sure that the task is done.
+        let sure: Option<str> = .None
+        // The match gives what happened: the action, whether it worked, and the result.
+        let (action, ok, result) = match step {
+            .Ok(.Done { answer }) => return End.Done { answer: answer.clone() },
+            .Ok(.Fail { answer }) => return End.Failed { message: answer.clone() },
+            // One more try after the first such answer, then the truth.
+            .Err(message) if unconfirmed(message).is_some() && (t.must_end.is_some() || t.tries(message) > 0) => return End.Failed { message: unconfirmed(message) ?? "" },
+            _ if t.must_end.is_some() => return gave_up(t.must_end ?? ""),
+            .Ok(.Do { request: wanted }) => {
+                if t.tries(shown(wanted)) >= MAX_TRIES { t.must_end = .Some(shown(wanted)); continue }
+                let swap = if replaces_all(wanted, t.screen.items) > 0 { Option<Swap>.Some(swap_in(t.screen)) } else { Option<Swap>.None }
+                let r = t.ask(if t.unnamed { by_role(wanted) } else { wanted.clone() }, show)?
+                if swap is .Some(w) && may_have_replaced(wanted, r, t.screen.items) { t.swaps.push(w.clone()) }
+                let result = if r.ok { "ok" } else { "It failed." }
+                if r.error is .Some(e) {
+                    match e.code {
+                        "stopped" => fail Ended.Stopped,
+                        "declined" => return End.Failed { message: "You did not allow this: ${shown(wanted)}. The task ended." },
+                        c if is_final(c) => return End.Failed { message: e.message.clone() },
+                        _ => {}
+                    }
+                    result = e.message.clone()
+                    if r.pressed is .Some(p) && p > 0 { result.push(" The first $p were pressed.") }
+                }
+                if !r.ok { t.failed.push(shown(wanted)) }
+                if wanted.op == "open" { t.app = wanted.app.clone(); t.sum = new_sum() }
+                if wanted.names is .Some(names) {
+                    if r.ok { let _ = t.sum.enter(names, []) } else { t.sum.known = false }
+                    if r.ok && std.text.eq_fold(t.app ?? "", "Calculator") && names.any({ n => is_digit(n) }) { t.entered = true }
+                }
+                if r.ok && wanted.op == "type" && !is_search(wanted.name ?? "") { t.typed = wanted.text.clone() }
+                let before = t.window.clone()
+                let was = t.screen.pid
+                if r.pid is .Some(pid) { t.screen = Screen { pid: .Some(pid), items: [], menus: [] } }
+                if t.look_again(request, r.ok, wanted.op, show)? is .Some(message) { return End.Failed { message: message.clone() } }
+                let same = r.ok && wanted.op != "wait" && t.window == before
+                if same {
+                    t.idle.push(shown(wanted))
+                    if t.idle.filter({ i => i == shown(wanted) }).len() >= MAX_TRIES { t.must_end = .Some(shown(wanted)) }
+                }
+                let app = t.app ?? ""
+                if r.ok && (wanted.op == "type" || (wanted.op == "open" && !t.acted)) && exact_text(request, app) is .Some(text) && document(t.screen.items) == .Some(text) {
+                    sure = .Some(if t.acted || wanted.op == "type" { "The document now has exactly this text." } else { "The document had exactly this text already. Nothing was changed." })
+                }
+                if wanted.op != "open" && wanted.op != "wait" { t.acted = true }
+                let fact = if r.ok { replaced(request, t.had_old, t.screen.items) } else { "" }
+                if holds_old(request, t.screen.items) { t.had_old = true }
+                let again = same && wanted.op == "open" && was.is_some() && was == t.screen.pid
+                // The selection can't be read, so this makes no claim about it.
+                let hint = if r.ok && wanted.op == "choose" && plain_words((wanted.path ?? [])[(wanted.path ?? []).len() - 1]) == " select all " { ". Blood Drive can't see what is selected. If text must be written, use type now. It replaces the whole content of a field" } else { "" }
+                t.steps.push("${shown(wanted)}: ${if !r.ok { "failed: $result" } else if again { open_already(app, t.screen) } else if same { "ok, but WINDOW did not change$hint" } else if wanted.op == "open" { "ok" } else { "ok. ${changes(before, t.window)}" }}$fact")
+                (Option<str>.Some(shown(wanted)), r.ok, move result)
+            }
+            .Err(message) => {
+                if t.tries(message) >= MAX_TRIES {
+                    // Without a window, there is nothing to end the task with.
+                    if t.screen.pid.is_none() { return gave_up(message) }
+                    t.must_end = .Some(message.clone())
+                    continue
+                }
+                t.failed.push(message.clone())
+                let holds = ""
+                if message == REPLACED_ALREADY {
+                    // The app can show the result late.
+                    if t.look_again(request, true, "wait", show)? is .Some(m) { return End.Failed { message: m.clone() } }
+                    if document(t.screen.items) is .Some(text) { holds = " The document holds now: ${quoted(text, MAX_VALUE)}." }
+                }
+                t.steps.push("Your answer was refused: $message$holds")
+                (Option<str>.None, false, message.clone())
+            }
+        }
+        let event = Event.Step {
+            number: n, action: move action, ok: ok, result: move result,
+            thinking_ms: (thought - start) / 1000000, doing_ms: (std.sys.Clock.now() - thought) / 1000000,
+        }
+        if !show(event) { fail Ended.Interrupted }
+        if sure is .Some(answer) { return End.Done { answer: answer.clone() } }
+    }
+    End.Failed { message: "The task was not done after ${t.settings.steps} steps." }
+}
+
+/// Sends a request about an app. The first one for an app can ask the user, also to read a window.
+fn Task.ask(mut t: Task, move r: control.Request, show: (Event) -> bool) -> control.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let id = t.wires.send(move r)?
+    loop {
+        if t.wires.reply(id)? is .Some(reply) { return reply }
+        if !show(Event.Waiting) { fail Ended.Interrupted }
+    }
+}
+
+/// Errors that no other step can solve. A No to reading the window ends the task too.
+fn is_final(code: str) -> bool { code == "declined" || code == "not_trusted" || code == "blocked_app" || code == "bad_settings" }
+
+/// What is wrong with a step that looks right by itself.
+fn Task.problem(t: Task, step: Step, request: str) -> Option<str> {
+    match step {
+        .Done { .. } => if t.screen.pid.is_none() { .Some(LOOK_FIRST) } else if !t.entered && std.text.eq_fold(t.app ?? "", "Calculator") && is_sum(request) { .Some(NOT_ENTERED) } else { write_problem(request, t.typed, t.screen.items) },
+        // A model that insists may fail, because that does no harm.
+        .Fail { .. } => if t.app.is_none() && t.tries(LOOK_FIRST) < MAX_TRIES { .Some(LOOK_FIRST) } else { .None },
+        .Do { request: r } => {
+            if clipboard_problem(r, request, t.app ?? "", t.screen.items) is .Some(p) { return .Some(p.clone()) }
+            if detour(r, request, t.screen.items) is .Some(p) { return .Some(p.clone()) }
+            if finds_itself(r, t.screen) { return .Some(REPLACE_FINDS_ITSELF) }
+            let all = replaces_all(r, t.screen.items)
+            if all > 1 { return .Some(REPLACE_ONCE) }
+            if all == 1 { let now = swap_in(t.screen); if t.swaps.any({ w => is_same(w, now) }) { return .Some(REPLACED_ALREADY) } }
+            if r.op == "type" { return overwrites(r, request, t.screen.items) }
+            let .Some(names) = r.names else { return .None }
+            if !std.text.eq_fold(t.app ?? "", "Calculator") { return .None }
+            let next = t.sum.clone()
+            if next.enter(names, numbers_for(request, t.screen.items)) is .Some(p) { .Some("$p${t.sum.advice()}") } else { .None }
+        }
+    }
+}
+
+/// Text that is there already may only give way to text from the request. A small model otherwise
+/// types its question into the user's document. An old word in a real search field is no document.
+fn overwrites(r: control.Request, request: str, items: Vec<control.Item>) -> Option<str> {
+    let name = r.name ?? ""
+    let text = std.text.trim(r.text ?? "")
+    let fields = items.filter({ i => is_field(i.role) && (i.target ?? i.name) == name && !(i.value ?? i.name).is_empty() })
+    if fields.any({ i => (i.value ?? i.name) == text }) { return .Some("${text_json(name)} has exactly this text already. Nothing was typed. If WINDOW shows that REQUEST is fulfilled, use done.") }
+    let given = request.contains(text) && text.len() < std.text.trim(request).len()
+    if given || fields.all({ i => i.search ?? false }) { return .None }
+    .Some("${text_json(name)} has text, and REQUEST does not say to replace it with this. Nothing was typed. If REQUEST is a question, read WINDOW and use done.")
+}
+
+/// True for a request that ends with "never mind". The user took it back, whatever a model thinks.
+fn took_back(request: str) -> bool {
+    let text = " ${std.text.trim(plain_words(request))}"
+    text.ends_with(" never mind") || text.ends_with(" nevermind")
+}
+
+/// The words in small letters, with one space before and after each.
+fn plain_words(request: str) -> str {
+    let words = " "
+    for c in request.chars() {
+        let capital = c >= 'A' && c <= 'Z'
+        // Letters and digits of all languages stay, so only punctuation and spaces are left out.
+        if capital { words.push_scalar(c + 32) }
+        else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 0xC0 && !(c >= 0x2000 && c < 0x3040) && c != 0xFE0F && c < 0x1F000) { words.push_scalar(c) }
+        else if !words.ends_with(" ") { words.push(" ") }
+    }
+    if !words.ends_with(" ") { words.push(" ") }
+    words
+}
+
+fn gave_up(what: str) -> End { End.Failed { message: "The same step did not help $MAX_TRIES times: $what" } }
+
+fn Task.tries(t: Task, step: str) -> u64 { t.failed.filter({ f => f == step }).len() }
+
+/// Asks before a call that can cost money. A message means no.
+fn Task.over_limit(mut t: Task) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    if !t.settings.is_cloud() { return .None }
+    let r = t.wires.ask(control.Request { call: .Some(t.settings.call(t.id)), ..control.new_request("allow") })?
+    if r.error is .Some(e) { return .Some(e.message.clone()) }
+    // The limit can't stop a call whose cost nobody knows.
+    if !(if r.meter is .Some(m) { m.price_known } else { false }) {
+        return .Some("The price of ${t.settings.model} is unknown, so your spending limit can't work. It was not called. Choose another model, or add the price to prices.json. See docs/usage.md.")
+    }
+    .None
+}
+
+/// One model call and its record, whatever happens.
+fn Task.think(mut t: Task, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Ended, NoModel } {
+    let start = std.sys.Clock.now()
+    let call = t.settings.call(t.id)
+    let bytes = model_request(t.settings, SYSTEM, prompt(request, t.menus, t.steps, t.window, t.must_end.is_some()), t.must_end.is_some())
+    if t.settings.provider == .Anthropic && bytes.len() > MAX_INPUT { fail NoModel { message: "The window and the steps so far are too long for one call to Claude. It was not called.", sent: false } }
+    let result = "failed"
+    let sent = true
+    defer {
+        // After a stop or a timeout nobody tells the counts, but the provider can still charge.
+        if sent && t.settings.is_cloud() && !is_counted(call.units ?? []) { call.units = .Some(at_most(t.settings, bytes)); call.estimated = .Some(true) }
+        call.result = .Some(result.clone())
+        call.response_ms = .Some((std.sys.Clock.now() - start) / 1000000)
+        // Nobody waits for the reply, so this costs no time.
+        let _ = try { t.wires.send(control.Request { call: .Some(call.clone()), ..control.new_request("record") })? } catch { Ended.Stopped | Ended.Interrupted | Ended.Lost | Ended.TooOld => 0 }
+    }
+    let answer = try { match t.settings.provider { .Ollama => t.wires.think(t.settings.port, bytes)?, .Anthropic => t.wires.think_in(t.settings.helper, bytes)? } } catch {
+        NoModel { message, sent: s } => { sent = s; fail NoModel { message: message.clone(), sent: s } }
+        e => { result = "stopped"; fail e }
+    }
+    let said = try { read_said(t.settings, answer)? } catch { BadReply { message, sent: s } => { sent = s; fail NoModel { message: message.clone(), sent: s } } }
+    call.units = .Some(said.units.clone())
+    if said.problem is .Some(p) { fail NoModel { message: p.clone(), sent: true } }
+    result = "ok"
+    said.text.clone()
+}
+
+/// Reads the window and, for a new app, its menus. An app can show the result of an action a little
+/// later, so this looks up to four times if nothing changed. A message means that no step can work.
+fn Task.look_again(mut t: Task, request: str, worked: bool, op: str, show: (Event) -> bool) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    if t.screen.pid.is_none() { return .None }
+    let before = t.window.clone()
+    if t.screen.menus.is_empty() || (op == "choose" && !worked) {
+        let r = t.ask(control.Request { pid: t.screen.pid, ..control.new_request("menus") }, show)?
+        if r.error is .Some(e) && is_final(e.code) { return .Some(e.message.clone()) }
+        t.screen.menus = paths(r.controls ?? [])
+    }
+    for look in 0..4 {
+        if look > 0 { t.wires.pause(100)? }
+        let r = t.ask(control.Request { pid: t.screen.pid, ..control.new_request("list") }, show)?
+        if r.error is .Some(e) {
+            if e.code == "stopped" { fail Ended.Stopped }
+            if is_final(e.code) { return .Some(e.message.clone()) }
+            t.screen.items = []
+            t.unnamed = false
+            t.window = "It can't be read: ${e.message}"
+        } else {
+            t.screen.items = (r.controls ?? []).clone()
+            t.unnamed = name_search(mut t.screen.items)
+            t.window = window_text(t.screen.items)
+        }
+        if t.window != before || !worked || op == "wait" { break }
+    }
+    // The model is not offered a way that the checks refuse.
+    let hide = writes_all(request, t.screen.items)
+    t.menus = menus_text(t.screen.menus.filter({ m => (!hide || !is_detour_menu(m)) && may_use(m, request, t.app ?? "") }).map({ m => m.clone() }))
+    .None
+}

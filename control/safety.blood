@@ -1,0 +1,263 @@
+/// Asks the user before an action that looks like sending, buying, deleting or publishing.
+/// The question is a window that this app makes. No request can answer it, because an AI client
+/// could then approve its own action. See docs/safety.md for what this can miss.
+namespace control
+
+/// What a request is about to do.
+@derive(Eq)
+pub enum Act {
+    /// `position` says which one, from 1, if several buttons share the name.
+    Press { name: str, position: Option<u64> }
+    /// A menu item with the menus above it, from the top.
+    Choose { path: Vec<str> }
+    /// `text` is used here and in the question, and nowhere else. Never store or log it.
+    /// An empty `field`, here and in `Submit`, is the only search field in the window, which has no name.
+    Type { field: str, text: str }
+    /// Return in a text field. `search` is true only if the control itself says that it is a search
+    /// field. Before anybody looked, it is false, and then it asks.
+    Submit { field: str, search: bool }
+    Set { name: str, on: bool }
+    /// Never looks risky. `enter` has asked about the app.
+    Open { app: str }
+}
+
+/// Which app the acts are for.
+@derive(Eq)
+pub enum Subject {
+    Process { pid: i32 }
+    /// An app that may not run yet, so it has no process. Its program file is its identity.
+    Program { path: str }
+}
+
+/// What the check needs from the Mac. The app connects this to macOS. Tests use a fake.
+pub shareable service Guard {
+    /// The program file of a process, or "" if it has none that can be read.
+    fn program(pid: i32) -> str
+    /// The bundle identifier of the app in this folder, or "". It is read from the app each time.
+    fn bundle_id(bundle: str) -> str
+    /// The code hash of a running process or of a program file, or "" if it has no valid signature or
+    /// it can't be read.
+    fn running_code(pid: i32) -> str
+    fn file_code(program: str) -> str
+    /// The program files of the installed apps with this identifier.
+    fn copies(id: str) -> Vec<str>
+    /// Shows the question and waits. True only for Yes: a window that can't be shown is a No.
+    /// Ends with false soon after `ticket.stopped()`.
+    fn ask(question: str, detail: str, ticket: Ticket) -> bool
+}
+
+@derive(Copy)
+enum Risk { Send, Pay, Delete, Publish, Move }
+
+// Whole words, in small letters. A phrase has spaces.
+const SEND: str = "send,resend,submit,reply"
+const PAY: str = "buy,pay,purchase,checkout,check out,subscribe,donate,transfer,place order,order now,place your order,complete order,confirm order,preorder,pre order,place bid"
+const DELETE: str = "delete,erase,trash,bin,remove,discard,clear,wipe,destroy,uninstall,don t save"
+const PUBLISH: str = "publish,republish,post,repost,tweet,retweet,deploy,go live,share now"
+
+/// In Finder these words move, rename or overwrite files. In other apps they are mostly harmless,
+/// so they count only there. They come from the titles in Finder's own files on macOS 27.2.
+/// Undo and Redo can move files back, and New Folder with Selection moves them.
+const FINDER_WORDS: str = "move,rename,replace,merge,keep both,put back,undo,redo,new folder with"
+const FINDER_PROGRAM: str = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+
+/// The only exemption. In Calculator these keys only change the number on the display. The path
+/// is on the sealed system volume, so another app can't take it.
+const CALCULATOR: str = "/System/Applications/Calculator.app/Contents/MacOS/Calculator"
+const CALCULATOR_KEYS: str = "Clear,All Clear,Delete"
+/// macOS shows our question in this program. A client must not press Yes there.
+const QUESTION_WINDOWS: str = "/System/Library/CoreServices/UserNotificationCenter.app/"
+/// The longest name or text in a question, in characters.
+const MAX_SHOWN: u64 = 120
+/// The longest list of actions in one question, in bytes. A longer one could hide the buttons.
+const MAX_DETAIL: u64 = 1500
+
+pub fn declined_fault() -> Fault { Fault { code: "declined", message: "The user did not allow this action." } }
+
+/// A ticket for work that nothing can stop, such as a single run of the app.
+pub fn Ticket.free(limit: std.sync.Atomic<u64>) -> Ticket { Ticket { number: std.u64.MAX, limit: limit } }
+
+/// Call this once for each request, with everything it will do, before the first action. Only `enter`
+/// gives an `Entry`, so the app is always checked first.
+/// It returns if nothing needs a question, or after a Yes to each question. After any fault, do
+/// nothing at all.
+/// The window can change while a question is open. So find each target again before you act on it,
+/// by its exact name in the same app, and do nothing if it is gone or different.
+pub fn check(entry: Entry, acts: Vec<Act>, ticket: Ticket, mut note: usage.Deed) needs { Guard } fails { Fault } {
+    let program = entry.program()
+    let asked = false
+    if entry.every {
+        confirm("Allow Blood Drive to ${all_risks(acts, program)} in ${app_name(program)}?", all_shown(acts, entry.warning)?, ticket, mut note)?
+        asked = true
+    } else { for i in 0..acts.len() {
+        let .Some(risk) = acts[i].risk(program) else { continue }
+        // The same button many times in one request is one question.
+        let times: u64 = 0
+        let first = i
+        for j in 0..acts.len() {
+            if acts[j] == acts[i] { times = times + 1; first = std.num.min(first, j) }
+        }
+        if first < i { continue }
+        let what = acts[i].shown()
+        let detail = if times == 1 { "It wants to $what." } else { "It wants to $what, $times times." }
+        confirm("Allow Blood Drive to ${risk.shown()} in ${app_name(program)}?", detail, ticket, mut note)?
+        asked = true
+    } }
+    // The process can end while the question is open, and another app can get its number.
+    // An app without a process is found again by the caller, which compares the program file.
+    if asked && program_now(entry.subject) != program { fail declined_fault() }
+}
+
+fn confirm(question: str, detail: str, ticket: Ticket, mut note: usage.Deed) needs { Guard } fails { Fault } {
+    let answer = ask_user(question, detail, ticket)
+    note.action_answer = .Some(answer.clone())
+    if answer == "stopped" { fail stopped_fault() }
+    if answer != "yes" { fail declined_fault() }
+}
+
+/// Each risk once, or plain words if there is none.
+fn all_risks(acts: Vec<Act>, program: str) -> str {
+    let out: Vec<str> = []
+    for a in acts { if a.risk(program) is .Some(r) && !out.contains(r.shown()) { out.push(r.shown()) } }
+    if out.is_empty() { "do this" } else { std.text.join(out, " and ") }
+}
+
+/// All acts in their order. The same one several times in a row is one part.
+fn all_shown(acts: Vec<Act>, warning: Option<str>) -> str fails { Fault } {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < acts.len() {
+        let end = i + 1
+        while end < acts.len() && acts[end] == acts[i] { end = end + 1 }
+        parts.push(if end - i == 1 { acts[i].shown() } else { "${acts[i].shown()}, ${end - i} times" })
+        i = end
+    }
+    let out = "It wants to ${std.text.join(parts, ", then ")}."
+    if out.len() > MAX_DETAIL { fail Fault { code: "too_long", message: "You are asked before every action, and these do not fit in one question. Send fewer at once." } }
+    if warning is .Some(w) { out.push(" $w") }
+    out
+}
+
+/// The press of each name, for `check`.
+pub fn presses(names: Vec<str>) -> Vec<Act> { names.map({ n => Act.Press { name: n.clone(), position: .None } }) }
+
+fn Act.risk(a: Act, program: str) -> Option<Risk> {
+    match a {
+        .Press { name, .. } => {
+            if program == CALCULATOR && CALCULATOR_KEYS.split(",").contains(name) { return .None }
+            risk_in(program, name)
+        }
+        .Choose { path } => {
+            for name in path { if risk_of(name) is .Some(r) { return .Some(r) } }
+            // The Window menu has Move & Resize and Merge All Windows, which touch no file.
+            if path[0] == "Window" { return .None }
+            for name in path { if risk_in(program, name) is .Some(r) { return .Some(r) } }
+            .None
+        }
+        // Words in a text do nothing by themselves. A line break can send a message or run a command.
+        .Type { field, text } => {
+            if has_control(text) { return .Some(Risk.Send) }
+            // A file name in a Finder window is a text field too, and typing there renames the file.
+            if program == FINDER_PROGRAM && field != "Search" { return .Some(risk_of(field) ?? Risk.Move) }
+            risk_of(field)
+        }
+        // Return can send a message or a form. The field's name can lie, so it can only add a question.
+        .Submit { field, search } => if search { risk_in(program, field) } else { .Some(risk_of(field) ?? Risk.Send) },
+        .Set { name, .. } => risk_in(program, name),
+        .Open { .. } => .None,
+    }
+}
+
+fn risk_in(program: str, name: str) -> Option<Risk> {
+    if risk_of(name) is .Some(r) { return .Some(r) }
+    if program == FINDER_PROGRAM && has_any(words_of(name), FINDER_WORDS) { .Some(Risk.Move) } else { .None }
+}
+
+fn risk_of(name: str) -> Option<Risk> {
+    let words = words_of(name)
+    if has_any(words, DELETE) { return .Some(Risk.Delete) }
+    if has_any(words, PAY) { return .Some(Risk.Pay) }
+    if has_any(words, PUBLISH) { return .Some(Risk.Publish) }
+    if has_any(words, SEND) { return .Some(Risk.Send) }
+    .None
+}
+
+fn has_any(words: str, list: str) -> bool { list.split(",").any({ w => words.contains(" $w ") }) }
+
+/// The words in small letters with a space around each. A capital after a small letter starts a
+/// word too, because some buttons only have a name like "deleteButton".
+fn words_of(name: str) -> str {
+    let out = " "
+    let after_small = false
+    for c in name.chars() {
+        let small = c >= 'a' && c <= 'z'
+        let capital = c >= 'A' && c <= 'Z'
+        let digit = c >= '0' && c <= '9'
+        // Latin letters with accents. They keep a word whole, so "sénd" does not end in "nd".
+        let accented = c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7
+        let letter = small || capital || digit || accented
+        if (!letter || (capital && after_small)) && !out.ends_with(" ") { out.push(" ") }
+        if accented { out.push("?") }
+        else if capital { out.push_scalar(c + 32) }
+        else if letter { out.push_scalar(c) }
+        after_small = small
+    }
+    out.push(" ")
+    out
+}
+
+fn has_control(text: str) -> bool {
+    for c in text.chars() { if c < 32 || c == 127 || c == 0x85 || c == 0x2028 || c == 0x2029 { return true } }
+    false
+}
+
+fn Risk.shown(r: Risk) -> str {
+    match r {
+        .Send => "send something",
+        .Pay => "spend money",
+        .Delete => "delete something",
+        .Publish => "publish something",
+        .Move => "move or change files",
+    }
+}
+
+fn Act.shown(a: Act) -> str {
+    match a {
+        .Press { name, position } => match position {
+            .Some(n) => "press the button ${quoted(name)}, number $n with that name",
+            .None => "press the button ${quoted(name)}",
+        },
+        .Choose { path } => "choose the menu item ${std.text.join(path.map({ p => quoted(p) }), " > ")}",
+        .Type { field, text } => "type ${quoted(text)} in ${field_shown(field)}",
+        .Submit { field, .. } => "press Return in ${field_shown(field)}",
+        .Set { name, on } => "turn ${quoted(name)} ${if on { "on" } else { "off" }}",
+        .Open { app } => "open ${quoted(app)}",
+    }
+}
+
+fn field_shown(field: str) -> str { if field.is_empty() { "the search field without a name" } else { "the field ${quoted(field)}" } }
+
+/// The exact text, but short, and without characters that could disguise the question.
+fn quoted(text: str) -> str {
+    let out = "“"
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == MAX_SHOWN { out.push("…"); break }
+        count = count + 1
+        if c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 { out.push("⏎") }
+        else if c < 32 || std.text.is_term_hazard(c) { out.push("�") }
+        else if c == 0x201C || c == 0x201D { out.push("'") }
+        else { out.push_scalar(c) }
+    }
+    out.push("”")
+    out
+}
+
+/// The app's name from its path: the outermost folder that ends in .app.
+fn app_name(program: str) -> str { quoted(plain_app_name(program)) }
+
+pub fn plain_app_name(program: str) -> str {
+    let parts = program.split("/")
+    for part in parts { if part.ends_with(".app") { return part.replace(".app", "") } }
+    parts[parts.len() - 1].clone()
+}

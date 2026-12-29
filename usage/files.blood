@@ -1,0 +1,128 @@
+/// How the files in the private folder change safely, and how long records are kept.
+namespace usage
+
+const SETTINGS: str = "settings.json"
+const LOCK: str = "records.lock"
+/// 384 is 0600: only this user can read or write.
+const PRIVATE: u32 = 384
+/// 30 days in nanoseconds.
+const KEEP_TIME: i64 = 2592000000000000
+
+/// `keep_records` in settings.json.
+@derive(Copy, Eq)
+pub enum Keep {
+    Off
+    Month
+    Forever
+    /// The setting can't be read. Nothing new is written, and nothing is deleted by a mistake.
+    Unknown
+}
+
+pub fn Keep.shown(k: Keep) -> str { match k { .Off => "off", .Month => "30_days", .Forever => "forever", .Unknown => "unknown" } }
+
+fn Keep.writes(k: Keep) -> bool { k == .Month || k == .Forever }
+
+/// The setting, and a warning if it can't be used.
+pub fn read_keep(dir: str) -> (Keep, Option<str>) needs { std.sys.Fs } {
+    let path = std.path.join(dir, SETTINGS)
+    let bad: (Keep, Option<str>) = (Keep.Unknown, .Some("settings.json has no usable keep_records, so no new details are recorded, and nothing is deleted."))
+    try {
+        if !std.sys.Fs.exists(path)? { return (Keep.Month, .None) }
+        let all = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        if !all.is_object() { return bad }
+        let .Some(v) = all.get_view("keep_records") else { return (Keep.Month, .None) }
+        match v.as_str() ?? "" { "off" => (Keep.Off, .None), "30_days" => (Keep.Month, .None), "forever" => (Keep.Forever, .None), _ => bad }
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => bad }
+}
+
+/// Only one program or thread at a time changes the files. Closing the file gives the lock back,
+/// and so does the end of the process.
+pub fn lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(dir, LOCK)), .ReadWriteCreateNoFollow, PRIVATE)?
+    let locked = try std.sys.Fs.lock(fd, .Exclusive)
+    if locked is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+    }
+    fd
+}
+
+/// Puts a whole new file in the place of the old one. After a crash or a power cut, the old or the
+/// new one is there, never a part.
+pub fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, PRIVATE)?
+    let written = try f.write_all(bytes)
+    if written is .Err(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+    }
+    std.sys.AtomicFile.commit_durable(move f, .Ordered)?
+}
+
+/// Adds a line at the end. If a crash left half a line there, this starts a new one.
+fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = if ends_whole(path)? { "" } else { "\n" }
+    text.push(line)
+    text.push("\n")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, PRIVATE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+fn ends_whole(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return true }
+    let len = std.sys.Fs.stat(path)?.len
+    if len == 0 { return true }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let last = std.sys.Fs.read_exact_at(fd, len - 1, 1)?
+    last[0] == '\n'
+}
+
+@derive(std.Json)
+struct Dated { at: str }
+
+/// The time of a line in nanoseconds, or `None` if the line is damaged.
+fn line_time(line: [u8]) -> Option<i64> {
+    try { .Some(std.time.parse_rfc3339(std.json.decode_bytes<Dated>(line)?.at)?.ns) } catch { std.json.Bad { .. } | std.Malformed { .. } => .None }
+}
+
+/// What a file keeps. `doubt` is there if damaged lines go: they are from before this time, but
+/// nobody knows from when, or which service they name.
+struct Kept { bytes: std.bytes.Bytes, all: bool, doubt: Option<i64> }
+
+/// Finds the lines that are not older than `oldest`. A damaged line has no time, so it goes with the
+/// line before it. Changes nothing.
+fn find_kept(path: str, oldest: i64) -> Kept needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return Kept { bytes: std.bytes.Bytes.new(), all: true, doubt: .None } }
+    let bytes = std.sys.Fs.read(path)?
+    let kept = std.bytes.Bytes.new()
+    let keep = true
+    let doubt: Option<i64> = .None
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(std.bytes.find_byte(bytes, at, bytes.len(), '\n') + 1, bytes.len())
+        let line = bytes.view_of()[at..end]
+        if line_time(line) is .Some(t) {
+            keep = t >= oldest
+            if doubt == .Some(std.i64.MAX) { doubt = .Some(t) }
+        } else if !keep { doubt = .Some(std.i64.MAX) }
+        if keep { kept.push_bytes(line) }
+        at = end
+    }
+    let all = kept.len() == bytes.len()
+    Kept { bytes: move kept, all: all, doubt: doubt }
+}
+
+fn keep_only(path: str, kept: Kept) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kept.all { return }
+    if kept.bytes.is_empty() { std.sys.Fs.remove(path)? } else { replace_file(path, kept.bytes)? }
+}
+
+/// Removes the files that a crash left in the middle of `replace_file`. The caller has the lock.
+fn drop_leftovers(dir: str, names: Vec<str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if names.any({ n => e.name.starts_with(".$n.blood-tmp-") }) { std.sys.Fs.remove(std.path.join(dir, e.name)) ?? () }
+    }
+}

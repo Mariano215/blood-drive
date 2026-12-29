@@ -1,0 +1,46 @@
+/// Which macOS this is, and what a person has to do so that it lets Blood Drive control an app.
+namespace mac_desktop
+
+/// The first file always has the real version. macOS can show an older one in the second to a program
+/// that was built for an older macOS.
+const VERSION_FILES: [str; 2] = ["/System/Library/CoreServices/.SystemVersionPlatform.plist", "/System/Library/CoreServices/SystemVersion.plist"]
+
+@derive(Copy, Eq)
+pub struct Version { pub major: u64, pub minor: u64 }
+
+/// The version of this macOS, or `None` if it can't be read.
+pub fn mac_version() -> Option<Version> needs { std.sys.Fs } {
+    for file in VERSION_FILES { if version_in(std.sys.Fs.read_text(file) ?? "") is .Some(v) { return .Some(v) } }
+    .None
+}
+
+priv fn version_in(plist: str) -> Option<Version> {
+    let after = plist.split("<key>ProductVersion</key>")
+    if after.len() != 2 { return .None }
+    let numbers = std.text.trim(after[1].split("</string>")[0].replace("<string>", "")).split(".")
+    let major = std.num.parse_u64(numbers[0]) ?? 0
+    if major == 0 { return .None }
+    .Some(Version { major: major, minor: if numbers.len() > 1 { std.num.parse_u64(numbers[1]) ?? 0 } else { 0 } })
+}
+
+/// Since macOS 27.3 a person can allow single apps. Then only the app itself can say if it may be used.
+/// An unknown version counts too, because a try does no harm: macOS refuses it.
+priv fn has_chosen_apps(v: Option<Version>) -> bool {
+    let .Some(v) = v else { return true }
+    v.major > 27 || (v.major == 27 && v.minor >= 3)
+}
+
+/// A running app can miss a permission that it got after its start.
+const RESTART: str = "If it is already allowed, quit Blood Drive and open it again."
+
+/// What to tell the person. `app` can be empty.
+pub fn permission_help(app: str, v: Option<Version>) -> str {
+    let name = if app.is_empty() { "that app" } else { app.clone() }
+    let start = "macOS does not let Blood Drive control $name."
+    let .Some(known) = v else { return "$start Allow it in System Settings, under Privacy & Security. $RESTART" }
+    if has_chosen_apps(v) {
+        return "$start In System Settings, open System & App Protection Override. Click +, add Blood Drive, click Choose Apps, and add $name. $RESTART"
+    }
+    let page = if known.major == 27 { "Device Control and Data Access" } else { "Accessibility" }
+    "$start In System Settings, open Privacy & Security, then $page, and turn on Blood Drive. $RESTART"
+}
