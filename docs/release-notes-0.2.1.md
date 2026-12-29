@@ -44,5 +44,4 @@ macOS asks again because the new app has another signature. Later versions will 
 
 This is still early software. It has been tried in very few apps, and by voice it presses buttons only in Calculator. Don't use it for anything you can't undo.
 
-<!-- Fill in after the signed build. -->
-SHA-256 of the disk image: not there yet
+SHA-256 of the disk image: `82b4ff58f58146c97b18c3d73aba0ae1ed3378c68098035f64a1d5f2dd6cf1cf`
