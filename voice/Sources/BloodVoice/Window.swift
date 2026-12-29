@@ -1,4 +1,5 @@
 import AppKit
+import Packaged
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -125,6 +126,11 @@ final class SettingsModel: ObservableObject {
         newer = Updates.available()
         updateNote = answered ? newer == nil ? "You have the newest version" : "" : "Couldn't check"
         checking = false
+    }
+
+    func getUpdate() {
+        guard OneApp.current != nil, ProcessInfo.processInfo.environment[Updates.asks] != nil else { NSWorkspace.shared.open(Updates.page); return }
+        print(Updates.request)
     }
 
     func choice(_ name: String, _ value: @escaping (Settings) -> String) -> Binding<String> {
@@ -317,7 +323,7 @@ private struct UpdateNotice: View {
 
     var body: some View {
         if let newer = model.newer {
-            Section { LabeledContent("Version \(newer) is available") { Button("Get the update") { NSWorkspace.shared.open(Updates.page) } } }
+            Section { LabeledContent("Version \(newer) is available") { Button(Updates.button) { model.getUpdate() } } }
         }
     }
 }

@@ -1,5 +1,7 @@
 import AppKit
 import AVFoundation
+import Packaged
+import Updating
 
 /// The voice as an app: one icon in the menu bar. The microphone is on only between Start and Stop,
 /// and the icon shows it. The same code runs `BloodVoice` in a terminal, where the talk starts at once.
@@ -68,7 +70,38 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
     /// nobody could see that the app runs, or start a talk.
     private lazy var front = FrontWindow(self, startStop: #selector(flip), settings: #selector(openSettings), update: #selector(getUpdate))
 
-    func applicationDidFinishLaunching(_ notification: Notification) { openFront() }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        openFront()
+        guard let app = OneApp.current else { return }
+        // The watcher of an update waits for this. See Trial.swift.
+        Trial.started(app)
+        if let note = Trial.takeNote() { tell(note, title: "The update was not installed") }
+        if let misplaced = app.misplaced { tell(misplaced, title: "Blood Drive is not in Applications") } else { offerMove(to: app) }
+    }
+
+    /// Offers to take the place of what install.sh put on this Mac. Both together would only confuse.
+    private func offerMove(to app: OneApp) {
+        guard let old = OldInstall() else { return }
+        let alert = NSAlert()
+        alert.messageText = "Replace the Blood Drive that you built yourself?"
+        alert.informativeText = """
+            It is in the folder "Blood Drive" in Applications. This one takes its place and can update itself. \
+            Your settings, records and keys stay. macOS will ask for its permissions again.
+            """
+        alert.addButton(withTitle: "Replace")
+        alert.addButton(withTitle: "Not Now")
+        NSApplication.shared.activate()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task {
+            do { try await Task.detached { try old.replace(with: app) }.value } catch { tell("\(error)", title: "The old Blood Drive was not replaced") }
+            // The one inside this app ended at once if the old one ran.
+            let how = NSWorkspace.OpenConfiguration()
+            how.arguments = ["serve"]
+            how.activates = false
+            how.createsNewApplicationInstance = true
+            _ = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: how)
+        }
+    }
 
     /// The user opened the app while it already ran.
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -92,7 +125,14 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         }
     }
 
-    @objc private func getUpdate() { NSWorkspace.shared.open(Updates.page) }
+    /// Only the downloaded app can update itself. With a source build, the person gets the new code from the web page.
+    private lazy var oneClick = OneApp.current.map { app in OneClick(app) { [weak self] in self?.tell($0, title: "Blood Drive was not updated") } }
+
+    @objc private func getUpdate() {
+        guard let oneClick else { NSWorkspace.shared.open(Updates.page); return }
+        guard state == .off else { return tell("Stop talking first. Then click \(Updates.button) again.", title: "Blood Drive was not updated") }
+        oneClick.install()
+    }
 
     func menuWillOpen(_ menu: NSMenu) {
         show()
@@ -194,6 +234,8 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
 
     private func start() {
         guard state == .off else { return }
+        // The installer ends this app soon.
+        guard oneClick?.isBusy != true else { return tell("Blood Drive is updating. You can talk when it opens again.") }
         let settings = inTerminal ?? Settings.load()
         used = settings
         session += 1
@@ -310,9 +352,11 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         state = .off
     }
 
+    /// With a window left open, macOS thinks that the app still runs and does not start it again.
+    func applicationWillTerminate(_ notification: Notification) { windows.filter(\.isRunning).forEach { $0.terminate() } }
+
     @objc private func quit() {
         work?.cancel()
-        // With a window left open, macOS thinks that the app still runs and does not start it again.
         windows.filter(\.isRunning).forEach { $0.terminate() }
         let wasOn = state == .on
         if state != .off { finish() }
@@ -344,6 +388,15 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         window.executableURL = Bundle.main.executableURL
         window.arguments = ["window"] + page
         window.standardInput = FileHandle.nullDevice
+        // The window is a program of its own. Its button for the update asks this one.
+        let words = Pipe()
+        window.standardOutput = words
+        window.environment = ProcessInfo.processInfo.environment.merging([Updates.asks: "1"]) { $1 }
+        words.fileHandleForReading.readabilityHandler = { [weak self] file in
+            let said = file.availableData
+            if said.isEmpty { file.readabilityHandler = nil }
+            if said == Data("\(Updates.request)\n".utf8) { DispatchQueue.main.async { MainActor.assumeIsolated { self?.getUpdate() } } }
+        }
         do { try window.run() } catch { return log("Could not open the settings: \(error)") }
         windows = windows.filter(\.isRunning) + [window]
         // The click made this app the one in use, so it may hand that on.
@@ -374,7 +427,7 @@ struct FrontWindow {
         text.preferredMaxLayoutWidth = 360
         note.textColor = .secondaryLabelColor
         news.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
-        update = NSStackView(views: [news, NSButton(title: "Get the update", target: target, action: getUpdate)])
+        update = NSStackView(views: [news, NSButton(title: Updates.button, target: target, action: getUpdate)])
         update.isHidden = true
         let buttons = NSStackView(views: [NSButton(title: "Settings…", target: target, action: settings), button])
         let all = NSStackView(views: [title, text, closing, note, buttons, update])
