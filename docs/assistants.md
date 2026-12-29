@@ -35,8 +35,8 @@ The assistant is one more client of the background app. All of [safety](safety.m
 
 - Risky actions, such as Send or Delete, ask you first. The question says which assistant asked. No tool can answer it.
 - The never-touch list applies: password managers, terminals, System Settings, banking apps and the rest.
-- An assistant never gets into the Claude app, ChatGPT, Codex, VS Code, VSCodium, Zed, Xcode or JetBrains editors, whatever the
-  settings say. There it could approve its own requests or run commands. Blood Drive itself may still use them for you.
+- An assistant never gets into the Claude app, ChatGPT, Codex, VS Code, VSCodium, Cursor, Windsurf, Zed, Xcode, Android Studio or
+  JetBrains editors, whatever the settings say. There it could approve its own requests or run commands. Blood Drive itself may still use them for you.
 - `blood-drive stop` ends what runs. For 10 seconds after it, no call from the assistant goes through, and it is told to wait for you.
   If you cancel a call in the assistant, an open question closes and counts as No.
 - Typed text and field names are never in the action log. Buttons, menu items and the name of the assistant are.

@@ -14,8 +14,8 @@ const ALLOWED_FOR: str = "allowed-for-assistants.json"
 
 /// Apps in which an assistant can ask for a permission or run a command: Claude, ChatGPT with Codex, and code editors
 /// with a terminal. An assistant that acts there could approve itself, so none may, whatever the settings say.
-/// The identifiers are from Homebrew's descriptions of the apps, except the last three.
-const ASSISTANT_APPS: str = "com.anthropic.claudefordesktop,com.openai.codex,com.microsoft.VSCode,com.microsoft.VSCodeInsiders,com.vscodium,dev.zed.Zed,com.openai.chat,com.apple.dt.Xcode,com.jetbrains"
+/// The identifiers are from Homebrew's descriptions of the apps, except the last four. The first two are Cursor and Windsurf.
+const ASSISTANT_APPS: str = "com.todesktop.230313mzl4w4u92,com.exafunction.windsurf,com.anthropic.claudefordesktop,com.openai.codex,com.microsoft.VSCode,com.microsoft.VSCodeInsiders,com.vscodium,dev.zed.Zed,com.openai.chat,com.apple.dt.Xcode,com.jetbrains,com.google.android.studio"
 
 /// One app with a remembered Yes. Both must match.
 @derive(std.Json, Eq)

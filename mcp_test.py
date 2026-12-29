@@ -244,7 +244,8 @@ def test_a_risky_action_asks_and_nothing_can_answer(s):
 
 def test_blocked_apps(s):
     a = Assistant(s)
-    for id, always in (("com.apple.Terminal", False), ("com.1password.1password", False), ("com.anthropic.claudefordesktop", True), ("com.microsoft.VSCode", True), ("com.jetbrains.intellij", True), ("com.openai.codex", True)):
+    for id, always in (("com.apple.Terminal", False), ("com.1password.1password", False), ("com.anthropic.claudefordesktop", True), ("com.microsoft.VSCode", True), ("com.jetbrains.intellij", True), ("com.openai.codex", True),
+                       ("com.todesktop.230313mzl4w4u92", True), ("com.exafunction.windsurf", True), ("com.google.android.studio", True)):
         save(s, "../log.id", id)
         save(s, "settings.json", {})
         text, bad = a.use("read_window", pid=1)
@@ -300,6 +301,20 @@ def test_a_cancelled_call_ends(s):
     until(lambda: lines(s) == ["asked", "c", "asked"])
     a.end()
     assert s.client().ask(1, "press", pid=1, names=["d"])["ok"] and lines(s) == ["asked", "c", "asked", "d"]
+
+
+def test_a_stop_after_a_cancelled_call_counts(s):
+    # A user in a hurry does both. The cancel ends the connection that hears the stop, so there must be a new one.
+    with_screen(s, FAKE_ANSWER="wait")
+    a = Assistant(s)
+    id = a.begin("press_buttons", pid=1, names=["Delete"])
+    until(lambda: lines(s) == ["asked"])
+    a.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}})
+    assert a.ask("ping")["result"] == {}
+    assert s.client().ask(1, "stop")["ok"]
+    text, bad = a.use("press_buttons", pid=1, names=["a"])
+    assert bad and "The user stopped" in text and lines(s) == ["asked"], (text, lines(s))
+    a.end()
 
 
 def test_it_tells_that_a_question_is_open(s):

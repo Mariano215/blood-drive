@@ -246,7 +246,10 @@ fn Bridge.handle(mut b: Bridge, m: Message) needs { std.sys.Stdio, std.sys.Env, 
             // Nobody waits for the answer to a call that was taken back.
             if !b.cancelled { say_result(id, "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode<str>(text)}}],\"isError\":$bad$tail") }
             b.current = .None
+            let taken_back = b.cancelled && !b.over && b.app.is_none() && b.stopped.is_none()
             b.cancelled = false
+            // Taking a call back closed the connection. Without a new one, this would not hear a stop before the next call.
+            if taken_back { let _ = b.reach() }
         }
         _ => say_error(id, -32601, "The method is not known.", ""),
     }
