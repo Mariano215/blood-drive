@@ -8,6 +8,19 @@ You can talk to it, and it talks back. Interrupt it whenever you like.
 
 > **Early software.** So far it has been tested on two Macs, mostly in Calculator. It is written in [Blood](https://github.com/anomalyco/blood), a language labeled early pre-alpha. Expect things to break, and don't use it for anything you can't undo.
 
+https://github.com/user-attachments/assets/a151d623-594d-411e-8e47-5e9acd5ab71c
+
+This video is animated, not a recording of the app. The narrator is an AI copy of Mariano's voice.
+
+<details>
+<summary><b>Watch the longer version (89 seconds)</b></summary>
+
+https://github.com/user-attachments/assets/5b822e54-2159-4e2a-ab55-bb7c415bb793
+
+Also animated, with the same AI voice. It shows typing, privacy, costs and limits.
+
+</details>
+
 ## What it does
 
 - **Presses buttons by name.** It uses the Mac's Accessibility features, not pictures of the screen.
