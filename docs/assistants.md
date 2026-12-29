@@ -14,6 +14,15 @@ Type one of these in Terminal. It tells you what leaves your Mac, and goes on af
 | Claude Code | `blood-drive connect claude-code` | `claude mcp remove --scope user blood-drive` |
 | The Claude app | `blood-drive connect claude-app`, then click Install | Settings > Extensions in the Claude app |
 
+Or, for Claude Code, install the [plugin](../plugins/blood-drive/README.md). It needs the Blood Drive app too, and shows no question about what
+leaves your Mac, so read the next section first:
+
+```sh
+claude plugin install blood-drive --marketplace Mariano215/blood-drive
+```
+
+Use one of the two ways. With both, Claude Code gets each tool twice.
+
 Then start a new session and ask: "Use Blood Drive to work out 6 times 7 in Calculator."
 
 For another assistant, add a local server with the full path of `blood-drive` as the command and `mcp` as its argument.
@@ -63,3 +72,5 @@ Each action also gives the window after it.
 `client/mcp.blood` speaks the protocol, version 2026-07-28 and the older ones with `initialize`, over standard input and output.
 `client/tools.blood` has the tools. Each call becomes one request on the [control socket](protocol.md), with the field `caller`.
 `./mcp_test.py` tests all of it with a fake Mac behind the real server.
+The plugin is in `plugins/blood-drive`, and `.claude-plugin/marketplace.json` lists it. `./plugin_test.py` tests both. Raise `version` in its
+`plugin.json` with each change, or nobody gets the change.
