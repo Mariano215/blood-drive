@@ -96,7 +96,7 @@ func type(_ settings: Settings) async throws {
 /// package.sh runs this, because a voice that misses its files ends the whole program at its first word.
 func checkParts() throws {
     let name = "Qwen3Speech_KokoroTTS.bundle"
-    guard let inside = Bundle.main.resourceURL?.path, let found = Bundle(path: "/nowhere/\(name)"), found.bundlePath.hasPrefix(inside) else {
+    guard let found = Bundle(path: "/nowhere/\(name)"), found.bundleURL.resolvingSymlinksInPath().path.hasPrefix(Bundle.main.bundleURL.resolvingSymlinksInPath().path + "/") else {
         throw Problem("\(name) is not in this app.")
     }
     // Every sound gets a number of its own, so that the answer shows if the library used the list.
