@@ -1,0 +1,44 @@
+# Blood Drive 0.2.0
+
+Blood Drive is now a normal Mac download. You no longer have to build it yourself.
+
+## Install
+
+1. Download `Blood-Drive-0.2.0.dmg` below.
+2. Open it, drag **Blood Drive** to **Applications**, and open it from there.
+3. Give it its permission in System Settings. The [README](https://github.com/Mariano215/blood-drive#give-the-permission) shows the page for your macOS.
+
+It needs an Apple silicon Mac with macOS 15 or later. Plain English requests and local voice also need [Ollama](https://ollama.com) and an AI model of about 9.5 GB.
+
+## If you have version 0.1
+
+Your version can only open this page, so you make this move by hand, once:
+
+1. Download and open the new app, as above.
+2. Click **Replace** when it asks about the Blood Drive that you built yourself. Your settings, records and API keys stay.
+3. In System Settings, remove the old **Blood Drive** entry, and give the new app its permission. Allow the microphone again when macOS asks.
+
+macOS asks again because the new app has another signature. Later versions will have the same one, so this should be the last time. To be safe, copy the folder `/Applications/Blood Drive` before you start.
+
+## What is new
+
+- One app, **Blood Drive**, in place of two. One permission covers all of it.
+- Signed by the developer and checked by Apple for malicious software.
+- **Update Now** installs later versions with one click. Nothing is downloaded before you click. If a new version doesn't start, the old one comes back.
+- You can still build it from source, as before.
+
+## What was tested
+
+- On macOS 27.2, with test copies built the same way: pressing buttons in Calculator, the microphone, and a one-click update that kept both permissions.
+- In automatic tests with a small stand-in app: damaged or wrongly signed updates, a loss of power during an update, and going back to the old version.
+<!-- RESULT 27.3.1: write here what the test of this download on the MacBook Pro showed, and shorten the list below. -->
+
+## Not tested yet
+
+- This download on macOS 27.3.1, and the move from version 0.1 with a real installation.
+- An update of this download to a later version. There is none yet.
+- A Mac that never had Blood Drive, and macOS 15 to 27.1.
+
+This is still early software. It has been tried in very few apps, and by voice it presses buttons only in Calculator. Don't use it for anything you can't undo.
+
+SHA-256 of the disk image: `1711edcf12769309c6e39150f158b231b81d32e648b20e49a0b62dedcb77dd9a`
