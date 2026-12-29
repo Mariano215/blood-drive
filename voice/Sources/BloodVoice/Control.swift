@@ -176,6 +176,10 @@ final class SocketControl: Control {
     var session: String?
     /// Nil until it is asked. An older background app refuses an action with a session.
     private var takesSession: Bool?
+    /// Gets the app that macOS refused. If it is set, a window shows what to do.
+    var refused: ((String) -> Void)?
+    /// An action worked.
+    var worked: (() -> Void)?
 
     init(path: String, target: @escaping () -> Int32? = SocketControl.calculator) throws {
         requests = try LineSocket(path: path)
@@ -205,7 +209,7 @@ final class SocketControl: Control {
                     guard lock.withLock({ stopCount == start }) else { return "stopped after \(pressed) of \(names.count) presses" }
                     let reply = send(["op": "press", "pid": Int(pid), "names": [name]])
                     if reply["ok"] as? Bool == true { cleared = true }
-                    else if (reply["error"] as? [String: Any])?["code"] as? String != "not_found" { return failure(reply) }
+                    else if (reply["error"] as? [String: Any])?["code"] as? String != "not_found" { return failure(reply, "Calculator") }
                 }
                 if !cleared { return "error: Calculator has no clear button now" }
                 pressed += 1
@@ -214,8 +218,9 @@ final class SocketControl: Control {
             guard lock.withLock({ stopCount == start }) else { return "stopped after \(pressed) of \(names.count) presses" }
             let reply = send(["op": "press", "pid": Int(pid), "names": part.element])
             pressed += reply["pressed"] as? Int ?? 0
-            if reply["ok"] as? Bool != true { return failure(reply) + " \(pressed) of \(names.count) buttons were pressed" }
+            if reply["ok"] as? Bool != true { return failure(reply, "Calculator") + " \(pressed) of \(names.count) buttons were pressed" }
         }
+        worked?()
         return "pressed \(pressed) buttons" + (display(pid).map { ". Calculator now shows \($0)" } ?? "")
     }
 
@@ -229,13 +234,19 @@ final class SocketControl: Control {
     /// Blood Drive replies when the app has a window. Stop ends the wait, but not an app that already started.
     func open(_ app: String) -> String {
         let reply = send(["op": "open", "app": app])
-        return reply["ok"] as? Bool == true ? "\(app) is open and in front" : failure(reply)
+        guard reply["ok"] as? Bool == true else { return failure(reply, app) }
+        worked?()
+        return "\(app) is open and in front"
     }
 
-    private func failure(_ reply: [String: Any]) -> String {
+    private func failure(_ reply: [String: Any], _ app: String) -> String {
         let error = reply["error"] as? [String: Any]
+        if error?["code"] as? String == "not_trusted" {
+            refused?(app)
+            return Permission.result(app, shows: refused != nil)
+        }
         // Only the user can change these, so another try can't help.
-        let final = ["declined", "not_trusted", "blocked_app", "bad_settings"].contains(error?["code"] as? String)
+        let final = ["declined", "blocked_app", "bad_settings"].contains(error?["code"] as? String)
         return "error: \(error?["message"] ?? "it failed")" + (final ? " Do not try again." : "")
     }
 
@@ -264,11 +275,17 @@ final class SocketControl: Control {
 }
 
 final class LineSocket {
-    private let fd: Int32
+    private let path: String
+    private var fd: Int32
     private var buffer = Data()
 
     init(path: String) throws {
-        fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        self.path = path
+        fd = try Self.connected(path)
+    }
+
+    private static func connected(_ path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
@@ -287,11 +304,32 @@ final class LineSocket {
             close(fd)
             throw Problem("Blood Drive is not running in the background (\(path)).")
         }
+        return fd
+    }
+
+    /// The background app starts again after it got its permission. Then this connects to the new one. It looks before a
+    /// request is sent, because a request that was sent may have been done, and must not run twice.
+    private func reconnect() throws {
+        var byte: UInt8 = 0
+        let n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        guard n == 0 || (n < 0 && errno != EAGAIN) else { return }
+        buffer = Data()
+        let end = now() + 2
+        while true {
+            do {
+                let new = try Self.connected(path)
+                close(fd)
+                fd = new
+                return
+            } catch { if now() > end { throw error } }
+            usleep(50_000)
+        }
     }
 
     deinit { close(fd) }
 
     func ask(_ message: [String: Any]) throws -> [String: Any] {
+        try reconnect()
         var line = try JSONSerialization.data(withJSONObject: message)
         line.append(10)
         try line.withUnsafeBytes { bytes in

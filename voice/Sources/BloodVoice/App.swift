@@ -76,7 +76,41 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         // The watcher of an update waits for this. See Trial.swift.
         Trial.started(app)
         if let note = Trial.takeNote() { tell(note, title: "The update was not installed") }
-        if let misplaced = app.misplaced { tell(misplaced, title: "Blood Drive is not in Applications") } else { offerMove(to: app) }
+        if let misplaced = app.misplaced { return tell(misplaced, title: "Blood Drive is not in Applications") }
+        offerMove(to: app)
+        Access.listen { [weak self] allowed in self?.permission?.change { $0.heard(allowed: allowed) } }
+        Access.ask()
+    }
+
+    /// Only the downloaded app has it. The launcher says when the permission is there.
+    private lazy var permission = OneApp.current.map { app in
+        PermissionWindow(app.url) { [weak self] in
+            Task {
+                do { try await Task.detached { try Background.quit([app.url], sparing: app.voice) }.value } catch { self?.tell("\(error)", title: "Blood Drive did not restart") }
+                await Self.serve(app)
+            }
+        }
+    }
+
+    /// Starts the launcher and the background app of this app, without a second voice app.
+    private static func serve(_ app: OneApp) async {
+        let how = NSWorkspace.OpenConfiguration()
+        how.arguments = ["serve"]
+        how.activates = false
+        how.createsNewApplicationInstance = true
+        _ = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: how)
+    }
+
+    private func control(_ settings: Settings) -> Control {
+        let control = makeControl(settings)
+        if inTerminal == nil, permission != nil, let real = control as? SocketControl {
+            real.refused = { [weak self] app in DispatchQueue.main.async { MainActor.assumeIsolated {
+                self?.permission?.change { $0.refused(app) }
+                Access.ask(refused: true)
+            } } }
+            real.worked = { [weak self] in DispatchQueue.main.async { MainActor.assumeIsolated { self?.permission?.change { $0.worked() } } } }
+        }
+        return control
     }
 
     /// Offers to take the place of what install.sh put on this Mac. Both together would only confuse.
@@ -96,17 +130,15 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         Task {
             do { try await Task.detached { try old.replace(with: app) }.value } catch { tell("\(error)", title: "The old Blood Drive was not replaced") }
             // The one inside this app ended at once if the old one ran.
-            let how = NSWorkspace.OpenConfiguration()
-            how.arguments = ["serve"]
-            how.activates = false
-            how.createsNewApplicationInstance = true
-            _ = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: how)
+            await Self.serve(app)
         }
     }
 
     /// The user opened the app while it already ran.
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
         openFront()
+        permission?.change { $0.reopen() }
+        if OneApp.current != nil { Access.ask() }
         return false
     }
 
@@ -267,7 +299,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
                 self.fang = fang
                 let audio = takeAudio(LocalVoice.speakerSpeed(settings))
                 audio.talks = { fang?.talk($0) }
-                let engine = try makeEngine(settings, audio, makeControl(settings))
+                let engine = try makeEngine(settings, audio, control(settings))
                 engine.onEnd = { [weak self] problem in DispatchQueue.main.async {
                     guard let self, self.session == mine else { return }
                     self.stop()

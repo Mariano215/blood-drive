@@ -94,6 +94,9 @@ final class SettingsModel: ObservableObject {
     @Published var updateNote = ""
     @Published var checking = false
     @Published var sample = Sample.none
+    /// Only the downloaded app needs this. install.sh does it for a source build.
+    private let command = OneApp.current.map { TerminalCommand($0) }
+    @Published var commandState = OneApp.current.map { TerminalCommand($0).state }
     enum Sample { case none, loading, playing }
     private var playing: Task<Void, Never>?
     private var loaded: LocalVoice?
@@ -161,6 +164,19 @@ final class SettingsModel: ObservableObject {
                 allowed = AppRules.allowed()
             } catch { note = "\(error)" }
         }
+    }
+
+    /// Changes files only after a click on the question that names them.
+    func setUpCommand() {
+        guard let command else { return }
+        let alert = NSAlert()
+        alert.messageText = "Set up the blood-drive command?"
+        alert.informativeText = command.plan
+        alert.addButton(withTitle: "Set Up")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do { try command.setUp() } catch { note = "\(error)" }
+        commandState = command.state
     }
 
     func chooseBlocked() {
@@ -299,6 +315,19 @@ struct SettingsView: View {
                 Toggle("Microphone sounds", isOn: Binding(get: { model.settings.micSounds }, set: { model.set("mic-sounds", $0 ? "on" : "off") }))
             } footer: {
                 caption("One heartbeat when it starts to listen, and another when the microphone goes off.")
+            }
+            if let state = model.commandState {
+                Section {
+                    LabeledContent("Command in Terminal") {
+                        switch state {
+                        case .missing: Button("Set Up…") { model.setUpCommand() }
+                        case .ready: Text("blood-drive")
+                        case .taken: Text("Another file has this name")
+                        }
+                    }
+                } footer: {
+                    caption(state == .ready ? "Open a new Terminal window to use it." : "With it you can also control your apps by typing. You don't need it to talk.")
+                }
             }
             Section {} footer: {
                 VStack(alignment: .leading, spacing: 4) {
