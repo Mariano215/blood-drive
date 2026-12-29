@@ -224,8 +224,7 @@ def sum():
     code, out = command(APP, DIR, pid, "press", "6", "Multiply", "7", "Equals")
     print(out.strip())
     time.sleep(1)
-    texts = [l.strip() for l in command(APP, DIR, pid)[1].splitlines() if "AXStaticText" in l]
-    print("Calculator shows:", texts)
+    print("Calculator shows:", [l.split("value:")[1] for l in command(APP, DIR, pid)[1].splitlines() if "value:" in l])
     sys.exit(code)
 
 
