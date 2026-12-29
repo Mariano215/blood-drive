@@ -81,7 +81,8 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
 
     /// Offers to take the place of what install.sh put on this Mac. Both together would only confuse.
     private func offerMove(to app: OneApp) {
-        guard let old = OldInstall() else { return }
+        // A copy with a folder of its own is a test, and leaves the real one alone.
+        guard ProcessInfo.processInfo.environment["BLOOD_DRIVE_DIR"] == nil, let old = OldInstall() else { return }
         let alert = NSAlert()
         alert.messageText = "Replace the Blood Drive that you built yourself?"
         alert.informativeText = """
