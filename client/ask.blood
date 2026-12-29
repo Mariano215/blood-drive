@@ -57,7 +57,7 @@ fn ask(args: Vec<str>) -> u8 needs {
     if std.sys.Env.var("BLOOD_DRIVE_OLLAMA_PORT") is .Some(p) { settings.port = std.num.parse_u16(p) ?? 0 }
     if settings.problem() is .Some(p) { return explain(p, 2) }
     let claude = settings.provider == .Anthropic
-    if claude { settings.helper = std.path.join(app_path() ?? "", "Contents/MacOS/${brain.HELPER}") }
+    if claude { settings.helper = helper_path() }
     if settings.is_cloud() { if cloud_problem(claude, !events && args[at] != "-") is .Some(p) { return explain(p, 2) } }
     let path = control.socket_path()
     let found: Option<std.os.Fd> = match (try std.sys.Unix.connect(path)).ok() { .Some(fd) => .Some(move fd), .None => launch(path) }

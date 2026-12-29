@@ -2,10 +2,10 @@
 /// in an app. The answer of the user is in allowed-apps.json. See docs/safety.md.
 namespace control
 
-/// Blood Drive and its voice app, whose windows hold the settings. Both identifiers can change
-/// before the launch. The first one is also in build.sh. An identifier that starts with one of these
-/// and a dot counts too. The voice part has no identifier yet, so the names of the program files count, in any folder.
-const OWN_IDS: str = "local.blood-drive,local.blood-drive.voice"
+/// Blood Drive and its voice app, whose windows hold the settings. The first identifier is the one of a source
+/// build, in build.sh and voice/app.sh, and the second one of the download, in package.sh. An identifier that starts
+/// with one of these and a dot counts too, such as the one of the voice app. The names of the program files count in any folder.
+const OWN_IDS: str = "local.blood-drive,io.github.mariano215.blood-drive"
 const OWN_PROGRAMS: str = "BloodVoice,Fang,blood_drive,blood-drive"
 
 const ALLOWED: str = "allowed-apps.json"

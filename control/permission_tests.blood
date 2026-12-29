@@ -137,11 +137,15 @@ test "the user can take an app off the list and block others" {
 test "Blood Drive and its voice app are refused, whatever the settings say" {
     provide { std.sys.MemFs } {
         save("settings.json", "{\"unblocked_apps\":[\"local.blood-drive\",\"local.blood-drive.voice\"]}")
-        for id in ["local.blood-drive", "local.blood-drive.voice", "local.blood-drive.voice.helper"] {
+        for id in ["local.blood-drive", "local.blood-drive.voice", "local.blood-drive.voice.helper", "io.github.mariano215.blood-drive", "io.github.Mariano215.blood-drive.voice"] {
             save("id", id)
             assert go(NOTES, true, true, ["OK"]) == "own_window" && count_asked() == 0
         }
+        // Another project of the same person.
+        save("id", "io.github.mariano215.blood-drive-notes")
+        assert go(NOTES, true, true, ["OK"]) == "ok"
         save("id", "com.example.x")
+        assert go("/Applications/Blood Drive.app/Contents/Helpers/blood-drive", true, true, ["OK"]) == "own_window"
         for program in ["/tmp/x/BloodVoice", "/Applications/A.app/Contents/MacOS/bloodvoice", "/opt/blood_drive", "/opt/blood-drive"] {
             assert go(program, true, true, ["OK"]) == "own_window" && count_asked() == 0
         }
