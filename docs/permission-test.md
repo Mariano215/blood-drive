@@ -34,8 +34,10 @@ December 29, 2026, macOS 27.2, Apple Development certificate:
 
 - One permission covers the inner app: without it, macOS refused, and with it, Calculator showed 42.
 - After Update Now, 0.9.1 replaced 0.9.0, and the sum worked with no new permission.
-- macOS refused the microphone without a question. It counts the voice app as a part of the outer app, which had no right
+- In 0.9.0 and 0.9.1, macOS refused the microphone without a question. It counts the voice app as a part of the outer app, which had no right
   for the microphone. `package.sh` now gives it that right, and stops if it is missing.
+- With that right, macOS asked once in 0.9.2. After the update to 0.9.3, the microphone worked with no new question.
+- No other question of macOS appeared during the first update.
 
 ## What can disturb
 
