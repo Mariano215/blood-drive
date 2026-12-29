@@ -67,7 +67,7 @@ class Mac:
         self.releases = f"http://localhost:{self.web.server_port}/releases"
         self.key, self.public = KEYS[0]
 
-    def make(self, app, version, voice="StandIn", serves=True):
+    def make(self, app, version, voice="StandIn", serves=True, id=None):
         """A small app with the settings, the launcher and the Sparkle of the real one."""
         c, v = app + "/Contents", f"{app}/Contents/{VOICE}"
         for folder in (c + "/MacOS", v + "/MacOS"):
@@ -80,21 +80,19 @@ class Mac:
         shutil.copy(here + "/voice/.build/release/StandIn" if voice == "StandIn" else tools + "/fails", v + "/MacOS/BloodVoice")
         more = {"CFBundleVersion": version, "CFBundleShortVersionString": version, "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
                 "LSEnvironment": {"BLOOD_DRIVE_DIR": self.d, "FAKE_LOG": self.t + "/fake", "FAKE_APPS": self.t}}
-        edit(c + "/Info.plist", CFBundleIdentifier=self.id, SUFeedURL=self.releases + "/latest/download/appcast.xml", SUPublicEDKey=self.public, **more)
+        edit(c + "/Info.plist", CFBundleIdentifier=id or self.id, SUFeedURL=self.releases + "/latest/download/appcast.xml", SUPublicEDKey=self.public, **more)
         edit(v + "/Info.plist", CFBundleIdentifier=self.id + ".voice", **more)
         for part in ("Helpers/fake_app", "Helpers/blood-drive", "Helpers/blood_drive", VOICE[:-9], ""):
             run("codesign", "--force", "--sign", "-", f"{c}/{part}" if part else app)
         return app
 
-    def release(self, version, key=None, id=None, **how):
+    def release(self, version, **how):
         """What package.sh makes of a new version, on the web server."""
         place = f"{self.t}/release/{version}"
         os.makedirs(place + "/voice")
         shutil.copy(here + "/package.sh", place), os.symlink(here + "/voice/.build", place + "/voice/.build")
-        open(place + "/VERSION", "w").write(version + "\n"), open(place + "/key", "w").write(key or self.key)
+        open(place + "/VERSION", "w").write(version + "\n"), open(place + "/key", "w").write(self.key)
         app = self.make(place + "/out/Blood Drive.app", version, **how)
-        if id:
-            edit(app + "/Contents/Info.plist", CFBundleIdentifier=id)
         image = f"{place}/out/Blood-Drive-{version}.dmg"
         run("hdiutil", "create", "-quiet", "-srcfolder", app, "-volname", "Blood Drive", "-fs", "HFS+", "-format", "ULMO", image)
         run(place + "/package.sh", "appcast", "--not-notarized", "--key-file", place + "/key",
@@ -102,9 +100,9 @@ class Mac:
         self.feed, self.download = "/releases/latest/download/appcast.xml", f"/releases/download/v{version}/Blood-Drive-{version}.dmg"
         self.files = {self.feed: open(place + "/out/appcast.xml", "rb").read(), self.download: open(image, "rb").read()}
 
-    def sign_feed(self, text, key=None):
+    def sign_feed(self, text):
         file = self.t + "/feed.xml"
-        open(file, "wb").write(text), open(self.t + "/feed.key", "w").write(key or self.key)
+        open(file, "wb").write(text), open(self.t + "/feed.key", "w").write(self.key)
         run(SIGN, "--ed-key-file", self.t + "/feed.key", file)
         self.files[self.feed] = open(file, "rb").read()
 
@@ -207,7 +205,7 @@ def test_a_wrong_key(m):
     m.release("2.0.0")
     m.key, m.public = KEYS[0]
     m.start()
-    refused(m, "error", False)
+    refused(m, "EdDSA signature does not match. Data of the appcast", False)
 
 
 def test_a_download_with_a_wrong_key(m):
@@ -217,7 +215,7 @@ def test_a_download_with_a_wrong_key(m):
     old = m.files[m.feed].decode().split('edSignature="')[1].split('"')[0]
     m.sign_feed(m.files[m.feed].replace(old.encode(), run(SIGN, "--ed-key-file", m.t + "/other.key", "-p", image).strip().encode()))
     m.start()
-    refused(m, "error")
+    refused(m, "EdDSA signature does not match. Data of the update")
 
 
 def test_a_changed_download(m):
@@ -226,14 +224,14 @@ def test_a_changed_download(m):
     data[len(data) // 2] ^= 1
     m.files[m.download] = bytes(data)
     m.start()
-    refused(m, "error")
+    refused(m, "EdDSA signature does not match. Data of the update")
 
 
 def test_a_changed_list(m):
     m.release("2.0.0")
     m.files[m.feed] = m.files[m.feed].replace(b"<title>Blood Drive 2", b"<title>Blood Drove 2")
     m.start()
-    refused(m, "error", False)
+    refused(m, "EdDSA signature does not match. Data of the appcast", False)
 
 
 def test_a_list_without_a_signature(m):
@@ -241,24 +239,14 @@ def test_a_list_without_a_signature(m):
     m.files[m.feed] = m.files[m.feed].split(b"<!-- sparkle-signatures")[0]
     assert b"</rss>" in m.files[m.feed]
     m.start()
-    refused(m, "error", False)
+    refused(m, "there is no EdDSA signature in the appcast", False)
 
 
-def test_a_list_for_another_app(m):
-    m.release("2.0.0")
-    m.sign_feed(m.files[m.feed].split(b"<!-- sparkle-signatures")[0].replace(m.id.encode(), b"local.other"))
-    m.start()
-    refused(m, "error", False)
-
-
-def test_a_download_with_another_app(m):
-    m.release("2.0.0")
-    m.files[m.download], good = b"", m.files
-    shutil.rmtree(m.t + "/release")
+def test_a_release_of_another_app(m):
+    # package.sh takes the name in the list from the app. Sparkle does not compare the name in the app itself.
     m.release("2.0.0", id="local.other")
-    m.sign_feed(m.files[m.feed].split(b"<!-- sparkle-signatures")[0].replace(b"local.other", m.id.encode()))
     m.start()
-    refused(m, "error")
+    refused(m, "no sparkle:bundleIdentifier element in the feed matches", False)
 
 
 def test_an_older_version(m):
