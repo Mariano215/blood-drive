@@ -132,6 +132,40 @@ final class PackagedTests: XCTestCase {
         XCTAssertNil(OldInstall(old, home: place))
     }
 
+    func testOnePartOfTheOldInstallIsEnough() throws {
+        let files = FileManager.default, old = place.appendingPathComponent("old")
+        func put(_ name: String) throws {
+            let file = old.appendingPathComponent(name)
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try files.copyItem(atPath: "/usr/bin/true", toPath: file.path)
+        }
+        // Without the voice app.
+        try put("Blood Drive.app/Contents/MacOS/blood_drive")
+        XCTAssertNotNil(OldInstall(old, home: place))
+        try files.removeItem(at: old)
+        // The downloaded app went into the old folder and replaced the old one there. Only the old voice app is left.
+        let app = try make("old/Blood Drive.app", "1.0.0")
+        XCTAssertNil(OldInstall(old, home: place), "the downloaded app is no old install")
+        try put("Blood Drive Voice.app/Contents/MacOS/BloodVoice")
+        try put("blood-drive")
+        let found = try XCTUnwrap(OldInstall(old, home: place))
+        XCTAssertFalse(found.isRunning)
+        try found.replace(with: app, in: folder)
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: old.path), ["Blood Drive.app"])
+        XCTAssertNotNil(OneApp(app.url), "the downloaded app is whole")
+        XCTAssertNil(OldInstall(old, home: place))
+    }
+
+    func testTheOldInstallStaysAnOfferUntilThePersonDecides() throws {
+        let name = "local.blood-drive-test.\(UUID())", store = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { store.removePersistentDomain(forName: name) }
+        XCTAssertFalse(OldInstall.isKept(in: store))
+        OldInstall.keep(in: store)
+        XCTAssertTrue(OldInstall.isKept(in: store))
+        // A test never sees the real one.
+        XCTAssertNil(OldInstall.found)
+    }
+
     // MARK: The command in Terminal
 
     func testTheCommandIsSetUpOnlyOnAClick() throws {

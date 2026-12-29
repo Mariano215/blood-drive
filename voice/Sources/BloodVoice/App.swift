@@ -68,7 +68,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
 
     /// Opening the app always shows this window. The notch or a setting of macOS can hide the icon, and then
     /// nobody could see that the app runs, or start a talk.
-    private lazy var front = FrontWindow(self, startStop: #selector(flip), settings: #selector(openSettings), update: #selector(getUpdate))
+    private lazy var front = FrontWindow(self, startStop: #selector(flip), settings: #selector(openSettings), update: #selector(getUpdate), replace: #selector(replaceOld), keep: #selector(keepOld))
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         openFront()
@@ -77,8 +77,10 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         Trial.started(app)
         if let note = Trial.takeNote() { tell(note, title: "The update was not installed") }
         if let misplaced = app.misplaced { return tell(misplaced, title: "Blood Drive is not in Applications") }
-        offerMove(to: app)
-        Access.listen { [weak self] allowed in self?.permission?.change { $0.heard(allowed: allowed) } }
+        Access.listen { [weak self] allowed in
+            // One question at a time: first what happens to the old one.
+            if let self, !self.offersOld { self.permission?.change { $0.heard(allowed: allowed) } }
+        }
         Access.ask()
     }
 
@@ -105,6 +107,8 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         let control = makeControl(settings)
         if inTerminal == nil, permission != nil, let real = control as? SocketControl {
             real.refused = { [weak self] app in DispatchQueue.main.async { MainActor.assumeIsolated {
+                // As long as the old one does the work, a permission for the new one changes nothing.
+                if self?.offersOld == true, OldInstall.found?.isRunning == true { self?.openFront(); return }
                 self?.permission?.change { $0.refused(app) }
                 Access.ask(refused: true)
             } } }
@@ -113,25 +117,31 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         return control
     }
 
-    /// Offers to take the place of what install.sh put on this Mac. Both together would only confuse.
-    private func offerMove(to app: OneApp) {
-        // A copy with a folder of its own is a test, and leaves the real one alone.
-        guard ProcessInfo.processInfo.environment["BLOOD_DRIVE_DIR"] == nil, let old = OldInstall() else { return }
-        let alert = NSAlert()
-        alert.messageText = "Replace the Blood Drive that you built yourself?"
-        alert.informativeText = """
-            It is in the folder "Blood Drive" in Applications. This one takes its place and can update itself. \
-            Your settings, records and keys stay. macOS will ask for its permissions again.
-            """
-        alert.addButton(withTitle: "Replace")
-        alert.addButton(withTitle: "Not Now")
-        NSApplication.shared.activate()
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+    /// Takes the place of what install.sh put on this Mac. Both together only confuse, so the first window offers it until the
+    /// person decides, and Settings as long as the old one is there.
+    @objc private func replaceOld() { if OldOffer.confirm() { replaceNow() } }
+
+    private var replacing = false
+    private var offersOld: Bool { OldInstall.found != nil && !OldInstall.isKept() }
+
+    private func replaceNow() {
+        guard let app = OneApp.current, let old = OldInstall.found, !replacing else { return show() }
+        guard state == .off else { return tell("Stop talking first. Then click Replace again.", title: "The old Blood Drive was not replaced") }
+        replacing = true
         Task {
             do { try await Task.detached { try old.replace(with: app) }.value } catch { tell("\(error)", title: "The old Blood Drive was not replaced") }
             // The one inside this app ended at once if the old one ran.
             await Self.serve(app)
+            replacing = false
+            show()
+            Access.ask()
         }
+    }
+
+    @objc private func keepOld() {
+        OldInstall.keep()
+        show()
+        Access.ask()
     }
 
     /// The user opened the app while it already ran.
@@ -237,7 +247,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         note.toolTip = notice
         startStop.title = words.button
         startStop.isEnabled = words.canPress
-        if inTerminal == nil { front.show(note.title, words.button, words.canPress, listens: self.state == .on, update: Updates.available()) }
+        if inTerminal == nil { front.show(note.title, words.button, words.canPress, listens: self.state == .on, update: Updates.available(), old: offersOld) }
         let image = NSImage(systemSymbolName: state == .on ? "mic.fill" : state == .starting ? "hourglass" : "drop.fill",
                             accessibilityDescription: "Blood Drive: \(words.note)")
         image?.isTemplate = true
@@ -429,11 +439,33 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
             let said = file.availableData
             if said.isEmpty { file.readabilityHandler = nil }
             if said == Data("\(Updates.request)\n".utf8) { DispatchQueue.main.async { MainActor.assumeIsolated { self?.getUpdate() } } }
+            if said == Data("\(OldOffer.request)\n".utf8) { DispatchQueue.main.async { MainActor.assumeIsolated { self?.replaceNow() } } }
         }
         do { try window.run() } catch { return log("Could not open the settings: \(error)") }
         windows = windows.filter(\.isRunning) + [window]
         // The click made this app the one in use, so it may hand that on.
         if let app = NSRunningApplication(processIdentifier: window.processIdentifier) { NSApplication.shared.yieldActivation(to: app) }
+    }
+}
+
+/// The words of the offer to replace what install.sh put on this Mac.
+@MainActor
+enum OldOffer {
+    static let text = "The Blood Drive that you built yourself is still on this Mac, in the folder \"Blood Drive\" in Applications. Replace it, so that only one of them works."
+    /// How the Settings window asks the app for it. The app has asked for no second click then.
+    nonisolated static let request = "replace the old install"
+
+    static func confirm() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Replace the Blood Drive that you built yourself?"
+        alert.informativeText = """
+            It is in the folder "Blood Drive" in Applications. This one takes its place and can update itself. \
+            Your settings, records and keys stay. macOS will ask for its permissions again.
+            """
+        alert.addButton(withTitle: "Replace")
+        alert.addButton(withTitle: "Not Now")
+        NSApplication.shared.activate()
+        return alert.runModal() == .alertFirstButtonReturn
     }
 }
 
@@ -445,13 +477,13 @@ struct FrontWindow {
     private let button: NSButton
     private let closing = NSTextField(labelWithString: "")
     private let news = NSTextField(labelWithString: "")
-    private let update: NSStackView
+    private let update: NSStackView, old: NSStackView
     /// In the downloaded app, the person knows only one name.
     static let name = OneApp.current == nil ? "Blood Drive Voice" : "Blood Drive"
     static let goesOn = "You can close this window. \(name) goes on."
     static let staysOn = "If you close this window, the microphone stays on."
 
-    init(_ target: AnyObject?, startStop: Selector?, settings: Selector?, update getUpdate: Selector?) {
+    init(_ target: AnyObject?, startStop: Selector?, settings: Selector?, update getUpdate: Selector?, replace: Selector? = nil, keep: Selector? = nil) {
         button = NSButton(title: "Start Talking", target: target, action: startStop)
         button.keyEquivalent = "\r"
         let title = NSTextField(labelWithString: "\(Self.name) is running")
@@ -464,8 +496,14 @@ struct FrontWindow {
         news.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
         update = NSStackView(views: [news, NSButton(title: Updates.button, target: target, action: getUpdate)])
         update.isHidden = true
+        let older = NSTextField(wrappingLabelWithString: OldOffer.text)
+        older.preferredMaxLayoutWidth = 400
+        old = NSStackView(views: [older, NSStackView(views: [NSButton(title: "Keep Both", target: target, action: keep), NSButton(title: "Replace…", target: target, action: replace)])])
+        old.orientation = .vertical
+        old.alignment = .leading
+        old.isHidden = true
         let buttons = NSStackView(views: [NSButton(title: "Settings…", target: target, action: settings), button])
-        let all = NSStackView(views: [title, text, closing, note, buttons, update])
+        let all = NSStackView(views: [title, text, closing, note, buttons, old, update])
         all.orientation = .vertical
         all.alignment = .leading
         all.spacing = 12
@@ -479,11 +517,12 @@ struct FrontWindow {
         window.center()
     }
 
-    func show(_ note: String, _ button: String, _ canPress: Bool, listens: Bool, update: Updates.Version?) {
+    func show(_ note: String, _ button: String, _ canPress: Bool, listens: Bool, update: Updates.Version?, old: Bool = false) {
         closing.stringValue = listens ? Self.staysOn : Self.goesOn
         if let update { news.stringValue = "Version \(update) is available" }
-        if self.update.isHidden != (update == nil), let all = window.contentView {
+        if self.update.isHidden != (update == nil) || self.old.isHidden == old, let all = window.contentView {
             self.update.isHidden = update == nil
+            self.old.isHidden = !old
             let top = NSPoint(x: window.frame.minX, y: window.frame.maxY)
             window.setContentSize(NSSize(width: 440, height: all.fittingSize.height))
             window.setFrameTopLeftPoint(top)

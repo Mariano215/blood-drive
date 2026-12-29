@@ -166,6 +166,21 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    /// Only the app that opened this window can do it.
+    @Published var hasOld = OldInstall.found != nil && ProcessInfo.processInfo.environment[Updates.asks] != nil
+
+    func replaceOld() {
+        guard OldOffer.confirm() else { return }
+        print(OldOffer.request)
+        // It takes a few seconds.
+        Task {
+            for _ in 0..<60 where hasOld {
+                try? await Task.sleep(for: .milliseconds(500))
+                hasOld = OldInstall.found != nil
+            }
+        }
+    }
+
     /// Changes files only after a click on the question that names them.
     func setUpCommand() {
         guard let command else { return }
@@ -245,6 +260,11 @@ struct SettingsView: View {
     var body: some View {
         Form {
             UpdateNotice(model: model)
+            if model.hasOld {
+                Section {
+                    LabeledContent("The Blood Drive that you built yourself is still here") { Button("Replace…") { model.replaceOld() } }
+                }
+            }
             Section {
                 Picker("Talk with", selection: model.choice("mode") { $0.mode.rawValue }) {
                     Text("Voice on this Mac").tag("local")

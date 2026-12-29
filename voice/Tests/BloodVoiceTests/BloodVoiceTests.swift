@@ -313,15 +313,18 @@ final class BloodVoiceTests: XCTestCase {
             @objc func flip() { got.append("flip") }
             @objc func settings() { got.append("settings") }
             @objc func update() { got.append("update") }
+            @objc func replace() { got.append("replace") }
+            @objc func keep() { got.append("keep") }
         }
         _ = NSApplication.shared
-        let clicks = Clicks(), front = FrontWindow(clicks, startStop: #selector(Clicks.flip), settings: #selector(Clicks.settings), update: #selector(Clicks.update))
+        let clicks = Clicks(), front = FrontWindow(clicks, startStop: #selector(Clicks.flip), settings: #selector(Clicks.settings), update: #selector(Clicks.update), replace: #selector(Clicks.replace), keep: #selector(Clicks.keep))
         func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
         let all = views(try XCTUnwrap(front.window.contentView)), buttons = all.compactMap { $0 as? NSButton }
         for state in [VoiceApp.State.off, .starting, .on] {
             for (loading, newer) in [(false, nil), (true, Updates.Version("0.2.0"))] {
                 let words = VoiceApp.words(state, Settings(), loading: loading)
-                front.show(words.note, words.button, words.canPress, listens: state == .on, update: newer)
+                front.show(words.note, words.button, words.canPress, listens: state == .on, update: newer, old: loading)
+                XCTAssertEqual(all.contains { !$0.isHiddenOrHasHiddenAncestor && ($0 as? NSTextField)?.stringValue == OldOffer.text }, loading, "it stays until the person decides")
                 let shown = all.filter { !$0.isHiddenOrHasHiddenAncestor }.compactMap { $0 as? NSTextField }.map(\.stringValue)
                 XCTAssertEqual(shown.contains("Version 0.2.0 is available"), newer != nil)
                 XCTAssertEqual(shown.contains(FrontWindow.staysOn), state == .on)
@@ -332,10 +335,10 @@ final class BloodVoiceTests: XCTestCase {
             }
         }
         buttons.forEach { $0.performClick(nil) }
-        XCTAssertEqual(clicks.got.sorted(), ["flip", "settings", "update"])
+        XCTAssertEqual(clicks.got.sorted(), ["flip", "keep", "replace", "settings", "update"])
         if let folder = ProcessInfo.processInfo.environment["BLOOD_VOICE_PICTURES"], let view = front.window.contentView?.superview {
             let words = VoiceApp.words(.on, Settings())
-            front.show(words.note, words.button, words.canPress, listens: true, update: Updates.Version("0.2.0"))
+            front.show(words.note, words.button, words.canPress, listens: true, update: Updates.Version("0.2.0"), old: true)
             let picture = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
             view.cacheDisplay(in: view.bounds, to: picture)
             try picture.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder + "/front.png"))

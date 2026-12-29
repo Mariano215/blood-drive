@@ -54,28 +54,29 @@ struct Permission: Equatable {
 
     // MARK: What the window says
 
-    var words: (title: String, text: String, buttons: Bool) {
+    var words: (title: String, text: String, help: String?) {
         let page = Self.page(mac)
         let old = "If an older Blood Drive is in the list, remove it first with the minus button."
         let add = "Click the plus button and choose Blood Drive. Then pick Choose Apps and add the apps it may use, or pick Bypass System Protections for every app."
+        let help = "Blood Drive notices the permission by itself in a few seconds. If nothing happens within a minute, restart it here."
         switch step {
-        case .hidden: return ("", "", false)
+        case .hidden: return ("", "", nil)
         case .missing where choosesApps:
-            return ("Blood Drive needs your permission", "It can't control other apps yet. Open Privacy & Security, \(page). \(add)\n\n\(old)", true)
+            return ("Blood Drive needs your permission", "It can't control other apps yet. Open Privacy & Security, \(page). \(add)\n\n\(old)", help)
         case .missing:
-            return ("Blood Drive needs your permission", "It can't control other apps yet. Open Privacy & Security, \(page), and turn on Blood Drive. If it is not in the list, click the plus button and choose it.\n\n\(old)", true)
+            return ("Blood Drive needs your permission", "It can't control other apps yet. Open Privacy & Security, \(page), and turn on Blood Drive. If it is not in the list, click the plus button and choose it.\n\n\(old)", help)
         case .refused(let app) where choosesApps:
             return ("macOS does not let Blood Drive use \(app)", """
-                Open Privacy & Security, \(page). If Blood Drive is in the list, click the i button next to it and add \(app). If it is not: \(add)
+                Open Privacy & Security, \(page). If Blood Drive is in the list, click the i button next to it and add \(app). If it is not there: \(add)
 
                 \(old) Blood Drive can't see which apps you added, so ask it again when you are done.
-                """, true)
+                """, "If it is still refused after that, restart Blood Drive here.")
         case .refused(let app):
-            return ("macOS does not let Blood Drive use \(app)", "Open Privacy & Security, \(page), and turn on Blood Drive. If it is not in the list, click the plus button and choose it.\n\n\(old)", true)
+            return ("macOS does not let Blood Drive use \(app)", "Open Privacy & Security, \(page), and turn on Blood Drive. If it is not in the list, click the plus button and choose it.\n\n\(old)", help)
         case .there where choosesApps:
-            return ("Blood Drive has a permission now", "macOS lets it use at least one app, but does not say which. If macOS refuses an app, this window comes back.", false)
+            return ("Blood Drive has a permission now", "macOS lets it use at least one app, but does not say which. If macOS refuses an app, this window comes back.", nil)
         case .there:
-            return ("Blood Drive has its permission now", "You can ask it to use your apps.", false)
+            return ("Blood Drive has its permission now", "You can ask it to use your apps.", nil)
         }
     }
 
@@ -105,7 +106,7 @@ struct Permission: Equatable {
 final class PermissionWindow: NSObject, NSWindowDelegate {
     let window: NSWindow
     private let title = NSTextField(wrappingLabelWithString: ""), text = NSTextField(wrappingLabelWithString: "")
-    private let help = NSTextField(wrappingLabelWithString: "Blood Drive notices the permission by itself in a few seconds. If nothing happens within a minute, restart it here.")
+    private let help = NSTextField(wrappingLabelWithString: "")
     private let buttons: NSStackView, restart: NSButton
     private let open: (URL) -> Void, show: (URL) -> Void, startAgain: () -> Void
     private(set) var permission: Permission
@@ -156,7 +157,8 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
         let words = permission.words
         title.stringValue = words.title
         text.stringValue = words.text
-        for view in [buttons, help, restart] { view.isHidden = !words.buttons }
+        for view in [buttons, help, restart] { view.isHidden = words.help == nil }
+        help.stringValue = words.help ?? ""
         let top = NSPoint(x: window.frame.minX, y: window.frame.maxY)
         window.setContentSize(NSSize(width: 440, height: window.contentView!.fittingSize.height))
         if old == .hidden { window.center() } else { window.setFrameTopLeftPoint(top) }

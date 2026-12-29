@@ -3,7 +3,7 @@
 on this Mac. The background app is the simulated one, and the voice app is a stand-in without a window or sound. Each test has
 its own folder, identifier and update key, so it touches no real app, setting or keychain.
 Run ./package.sh first, then ./update_test.py [TEST...]. The tests run at the same time, in about two minutes."""
-import concurrent.futures, glob, http.server, json, os, plistlib, shutil, signal, subprocess, sys, tempfile, threading, time, traceback
+import concurrent.futures, glob, http.server, json, os, plistlib, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback
 
 here = os.path.dirname(os.path.abspath(__file__))
 REAL, VOICE = here + "/build/download/Blood Drive.app/Contents", "Helpers/Blood Drive Voice.app/Contents"
@@ -354,6 +354,36 @@ def test_the_move_from_install_sh(m):
     # The command finds the app around it and starts it.
     run(home + "/.local/bin/blood-drive", "1", env=m.env)
     m.is_good("1.0.0")
+
+
+def test_the_permission_comes_later(m):
+    fake = m.t + "/fake"
+    count = lambda name: len(open(f"{fake}.{name}").readlines()) if os.path.exists(f"{fake}.{name}") else 0
+    open(fake + ".forbidden", "w").close()
+    m.start()
+    pids = lambda name: {pid for pid, p in m.pids().items() if p.endswith(name)}
+    launcher, first, voice = pids("/MacOS/Blood Drive"), pids("/fake_app"), pids("/BloodVoice")
+    assert len(launcher) == len(first) == len(voice) == 1, m.pids()
+    until(20, "no", lambda: "1.0.0 not allowed" in m.log())
+    until(20, "second check", lambda: count("checks") > 2)
+    assert pids("/fake_app") == first
+    # A program is in the middle of a task.
+    task = socket.socket(socket.AF_UNIX)
+    task.connect(m.d + "/control.sock")
+    task.sendall(b'{"id":1,"op":"task"}\n')
+    os.remove(fake + ".forbidden")
+    until(20, "yes", lambda: "1.0.0 allowed" in m.log())
+    time.sleep(3)
+    assert pids("/fake_app") == first, "It ended a task."
+    task.close()
+    until(20, "new background app", lambda: pids("/fake_app") and pids("/fake_app") != first and m.answers())
+    second, checks = pids("/fake_app"), count("checks")
+    time.sleep(8)
+    assert pids("/fake_app") == second and len(second) == 1 and count("checks") == checks, "It still looks."
+    assert pids("/MacOS/Blood Drive") == launcher and pids("/BloodVoice") == voice
+    # The quit of a person is no restart.
+    run(here + "/build/test-client", "quit", env=m.env)
+    until(10, "end", lambda: not pids("/MacOS/Blood Drive") and not pids("/fake_app"))
 
 
 def new_key():
