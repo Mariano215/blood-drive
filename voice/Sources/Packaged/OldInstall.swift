@@ -19,7 +19,7 @@ public struct OldInstall {
         guard access(folder.path, W_OK) == 0 else { throw Trouble("This account can't change \"\(folder.path)\". Use an administrator account.") }
         try Background.quit(["Blood Drive.app", "Blood Drive Voice.app"].map { folder.appendingPathComponent($0) }, in: data)
         let link = home.appendingPathComponent(".local/bin/blood-drive")
-        if (try? files.destinationOfSymbolicLink(atPath: link.path)) == folder.appendingPathComponent("blood-drive").path {
+        if link.resolvingSymlinksInPath().path == folder.appendingPathComponent("blood-drive").path {
             try files.removeItem(at: link)
             try files.createSymbolicLink(at: link, withDestinationURL: app.command)
         }

@@ -123,11 +123,11 @@ public struct Trial: Codable, Equatable {
             }
             usleep(100_000)
         }
-        // A command in a terminal can start the old background app again just before the change.
+        // A command in a terminal can start the old background app again just before the change. It would answer for the new one.
         var info = stat()
-        if stat(app.path, &info) == 0 {
+        if stat(app.path, &info) == 0, let pid = Background.server(in: folder) {
             let changed = Double(info.st_ctimespec.tv_sec) + Double(info.st_ctimespec.tv_nsec) / 1e9
-            for pid in Background.running([app]) where Background.start(of: pid) < changed { kill(pid, SIGTERM) }
+            if Background.start(of: pid) < changed { kill(pid, SIGTERM) }
         }
         // 2. The new version is there. Its background app must answer, and its voice app must say that it started.
         let begun = now()

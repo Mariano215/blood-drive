@@ -61,23 +61,37 @@ public enum Background {
         return true
     }
 
+    /// The process that answers, or nil.
+    static func server(in folder: URL) -> pid_t? {
+        guard let fd = connect(folder) else { return nil }
+        defer { close(fd) }
+        var pid: pid_t = 0, size = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 && pid > 0 ? pid : nil
+    }
+
     /// Sends one request. True if there was an answer.
     private static func send(_ op: String, in folder: URL) -> Bool {
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard let fd = connect(folder) else { return false }
         defer { close(fd) }
+        let line = Array("{\"id\":1,\"op\":\"\(op)\"}\n".utf8)
+        var byte: UInt8 = 0
+        return write(fd, line, line.count) == line.count && read(fd, &byte, 1) == 1
+    }
+
+    private static func connect(_ folder: URL) -> Int32? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
         var address = sockaddr_un(), on: Int32 = 1, limit = timeval(tv_sec: 2, tv_usec: 0)
         address.sun_family = sa_family_t(AF_UNIX)
         let path = Array(folder.appendingPathComponent("control.sock").path.utf8)
-        guard path.count < MemoryLayout.size(ofValue: address.sun_path) else { return false }
+        guard path.count < MemoryLayout.size(ofValue: address.sun_path) else { close(fd); return nil }
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path) }
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
         let connected = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        let line = Array("{\"id\":1,\"op\":\"\(op)\"}\n".utf8)
-        var byte: UInt8 = 0
-        return connected == 0 && write(fd, line, line.count) == line.count && read(fd, &byte, 1) == 1
+        guard connected == 0 else { close(fd); return nil }
+        return fd
     }
 }
