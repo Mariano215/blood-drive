@@ -12,7 +12,8 @@
 | `Contents/Helpers/blood-drive` | The command |
 | `Contents/Helpers/Blood Drive Voice.app` | The voice app, with [Sparkle](https://sparkle-project.org), which installs updates |
 
-**Not tested yet:** that one Accessibility permission for `Blood Drive.app` also covers the background app inside it.
+One Accessibility permission for `Blood Drive.app` also covers the background app inside it, and stays after an update.
+The test is in [permission-test.md](permission-test.md).
 
 ## An update
 
@@ -30,12 +31,19 @@ and each person must download the new version by hand. Keep a copy of it in a sa
 Each step stops with a message if something is missing.
 
 ```sh
-SIGN_IDENTITY="Developer ID Application: ..." UPDATE_KEY="PUBLIC KEY" ./package.sh
-./package.sh notarize --send-to-apple --keychain-profile NAME
+SIGN_IDENTITY=9B2CA68FFCFFB3EE83A148388635D080EEF549F9 UPDATE_KEY="PUBLIC KEY" ./package.sh
+./package.sh notarize --send-to-apple --keychain-profile blood-drive-notary
 ./package.sh appcast
 ```
 
+| Name in the keychain | What it is |
+|---|---|
+| `9B2CA68FFCFFB3EE83A148388635D080EEF549F9` | SHA-1 of the Developer ID Application certificate, valid until January 28, 2028. An older one has the same name, so use the SHA-1 |
+| `blood-drive` | Account of the update key |
+| `blood-drive-notary` | Profile with the login for Apple's check |
+
 Then put `Blood-Drive-VERSION.dmg` and `appcast.xml` from `build/download` in the release with the tag `vVERSION`.
-**Not tested yet:** the first two steps with a real certificate, and Apple's answer.
+Version 0.2.0 went through all three steps on December 29, 2026. Apple accepted the app and the disk image without a warning.
+Answer a password question of macOS within a few minutes. After that, `codesign` stops with `timestamps differ`.
 
 `./update_test.py` tests the update from the click to the new version, with a throwaway key and a web server on this Mac.
