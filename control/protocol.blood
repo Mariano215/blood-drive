@@ -9,7 +9,7 @@ pub const MAX_WAIT: u64 = 60000
 
 /// What this version can do beyond the first one. A client reads it from the reply to `ping`,
 /// because an older version refuses unknown fields and requests.
-const FEATURES: str = "apps,reports,session,submit,search,watch"
+const FEATURES: str = "apps,reports,session,submit,search,watch,quit_idle"
 
 @derive(std.Json) @std.Json(deny_unknown_fields)
 pub struct Request {
@@ -107,6 +107,8 @@ pub enum Op {
     Stop
     Ping
     Quit
+    /// Quits only if nothing runs or waits and no task is open.
+    QuitIdle
 }
 
 /// A request about usage. It touches no app, so it never waits for a press or a question.
@@ -164,7 +166,7 @@ fn read_op(r: Request) -> Op fails { Wrong } {
         "forget" => "app",
         "report" => "about,session,last",
         "record" | "allow" => "call",
-        "task" | "watch" | "stop" | "ping" | "quit" | "usage" => "",
+        "task" | "watch" | "stop" | "ping" | "quit" | "quit_idle" | "usage" => "",
         _ => fail Wrong { message: "The op is not known." },
     }
     let given = [
@@ -183,6 +185,7 @@ fn read_op(r: Request) -> Op fails { Wrong } {
         "stop" => return Op.Stop,
         "ping" => return Op.Ping,
         "quit" => return Op.Quit,
+        "quit_idle" => return Op.QuitIdle,
         "open" => {
             let app = (r.app ?? "").clone()
             if app_name_problem(app) is .Some(p) { fail Wrong { message: p.clone() } }

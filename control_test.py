@@ -78,7 +78,7 @@ def press(c, id, *names):
 
 def test_basics(s):
     c = s.client()
-    assert c.ask(7, "ping") == {"id": 7, "ok": True, "features": ["apps", "reports", "session", "submit", "search", "watch"]}
+    assert c.ask(7, "ping") == {"id": 7, "ok": True, "features": ["apps", "reports", "session", "submit", "search", "watch", "quit_idle"]}
     assert press(c, 8, "a", "b").read() == {"id": 8, "ok": True, "pressed": 2}
     assert s.presses() == ["a", "b"]
     r = c.ask(9, "list")
@@ -284,6 +284,33 @@ def test_quit(s):
     time.sleep(0.05)
     assert b.ask(3, "quit")["ok"]
     assert s.p.wait(timeout=2) == 0 and not os.path.exists(s.path) and s.presses() == ["slow"]
+
+
+def test_quit_idle_waits_for_a_quiet_moment(s):
+    a, b = s.client(), s.client()
+    press(a, 1, "slow"), press(a, 2, "y")
+    time.sleep(0.05)
+    assert b.ask(3, "quit_idle")["error"]["code"] == "busy"
+    # Nothing was canceled.
+    assert a.read()["ok"] and a.read()["ok"] and s.presses() == ["slow", "y"]
+    a.send(4, "task")
+    assert a.ask(5, "ping")["ok"] and b.ask(6, "quit_idle")["error"]["code"] == "busy"
+    a.close()
+    assert b.ask(7, "ping")["ok"]
+    end = time.time() + 2
+    while not (r := b.ask(8, "quit_idle"))["ok"]:
+        assert time.time() < end, r
+    assert s.p.wait(timeout=2) == 0 and not os.path.exists(s.path)
+
+
+def test_quit_idle_waits_for_a_question(s):
+    def asks(s):
+        a = press(s.client(), 1, "Send")
+        time.sleep(0.2)
+        assert s.client().ask(2, "quit_idle")["error"]["code"] == "busy"
+        s.client().ask(3, "stop")
+        assert a.read()["error"]["code"] == "stopped" and s.client().ask(4, "quit_idle")["ok"]
+    with_env(asks, FAKE_ANSWER="wait")
 
 
 def run(s, *args, **env):

@@ -21,6 +21,7 @@
 /// and .copies has the program files of the installed apps, with "|" between them.
 /// The place of an act has the length of its name as x.
 /// Each pin adds "+" to FAKE_LOG.pins, and each unpin "-". FAKE_LOG.looks has each look for the app in front and each list.
+/// "allowed" says no while the file FAKE_LOG.forbidden is there, and adds a line to FAKE_LOG.checks.
 /// It serves, or runs one command, by the same rule as the real program.
 namespace fake_app
 
@@ -207,6 +208,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let clean = (std.num.parse_u64(std.sys.Env.var("FAKE_CLEAN_MS") ?? "3600000") ?? 3600000) * 1000000
         provide { Fake(log, count, std.sys.Env.var("FAKE_APPS") ?? "/dev/null", std.sys.Env.var("FAKE_SCREEN") ?? ""), FakeQuestion(log, answer, std.sys.Env.var("FAKE_APP_ANSWER") ?? "yes") } {
             let status = std.sys.Env.var("BLOOD_DRIVE_STATUS") ?? ""
+            if std.os.args() == ["allowed"] { add("$log.checks", "check") ?? (); return if std.sys.Fs.exists("$log.forbidden") ?? false { 1 } else { 0 } }
             if !control.serves(std.os.args(), status) { return run_once(std.os.args(), status) }
             try { control.start(clean)?; 0 } catch {
                 control.StartError.Running => 3
