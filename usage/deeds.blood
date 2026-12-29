@@ -12,6 +12,8 @@ const MAX_NAMES: u64 = 50
 pub struct Deed {
     pub at: str
     @std.Json(omit_empty) pub session: Option<str>
+    /// The AI assistant that asked, and got what was read.
+    @std.Json(omit_empty) pub caller: Option<str>
     @std.Json(omit_empty) pub app: Option<str>
     pub action: str
     /// Buttons and menu items that were found in the app.
@@ -25,7 +27,13 @@ pub struct Deed {
 }
 
 pub fn Deed.new(action: str, session: Option<str>) -> Deed {
-    Deed { at: "", session: session.clone(), app: .None, action: action.clone(), names: .None, done: 0, app_answer: .None, action_answer: .None, code: "ok" }
+    Deed { at: "", session: session.clone(), caller: .None, app: .None, action: action.clone(), names: .None, done: 0, app_answer: .None, action_answer: .None, code: "ok" }
+}
+
+/// True if text from an app went to an assistant. A failure counts too, because its message can name what is in the window.
+fn Deed.told(d: Deed) -> bool {
+    let nothing: Vec<str> = ["declined", "blocked_app", "own_window", "no_app", "bad_settings", "not_trusted", "stopped"]
+    d.caller.is_some() && !nothing.contains(d.code)
 }
 
 /// Keeps the names short, and few.

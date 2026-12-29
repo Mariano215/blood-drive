@@ -30,6 +30,8 @@ fn show_report(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
 @derive(std.Json)
 struct Apps {
     allowed: Vec<control.AllowedApp>
+    /// Each app that the user allowed for an AI assistant.
+    allowed_for: Vec<control.AllowedFor>
     /// The built-in list. `unblocked` says what the user took off it.
     never: Vec<control.NeverApp>
     blocked: Vec<str>
@@ -42,11 +44,12 @@ fn show_apps(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.F
     if args.len() == 2 && args[0] == "forget" { return forget_app(folder, args[1]) }
     if args.len() > 1 || (args.len() == 1 && args[0] != "--json") { return explain("usage: blood-drive apps [--json | forget APP]", 2) }
     let rules = try { control.read_rules(folder)? } catch { control.Fault { message, .. } => return explain(message, 1) }
-    let a = Apps { allowed: control.read_allowed(folder), never: control.never_touch(), blocked: rules.blocked.clone(), unblocked: rules.unblocked.clone(), warning: rules.warning.clone() }
+    let a = Apps { allowed: control.read_allowed(folder), allowed_for: control.read_allowed_for(folder), never: control.never_touch(), blocked: rules.blocked.clone(), unblocked: rules.unblocked.clone(), warning: rules.warning.clone() }
     let out = ""
     if args.len() == 1 { out = "${std.json.encode<Apps>(a)}\n" } else {
         out.push("Allowed:\n")
         for x in a.allowed { out.push("  ${x.bundle_id}  ${x.program}\n") }
+        for x in a.allowed_for { out.push("  ${x.bundle_id}  ${x.program}  only for ${x.caller}\n") }
         out.push("Never touched:\n")
         for x in a.never { if !a.unblocked.any({ u => std.text.eq_fold(u, x.id) }) { out.push("  ${x.id}  ${x.name}\n") } }
         for x in a.blocked { out.push("  $x\n") }

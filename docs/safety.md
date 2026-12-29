@@ -70,6 +70,12 @@ has these names in one place.
 - The code hash covers the program, not the other files next to it. Somebody who can change those files as you
   can also change `allowed-apps.json`.
 
+### AI assistants
+
+A request can say that it is for an AI assistant, such as Claude Code. Then that assistant needs its own Yes for each app, in
+`allowed-for-assistants.json`, and the question says where the text goes. Apps in which an assistant could approve itself or run
+commands are refused. `ASSISTANT_APPS` in `control/permission.blood` has them. See [assistants](assistants.md).
+
 ## Which actions ask
 
 With `"confirm": "every"`, Blood Drive asks once for each request that acts, and shows all its actions

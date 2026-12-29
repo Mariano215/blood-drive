@@ -1,0 +1,78 @@
+/// blood-drive connect claude-code      lets Claude Code use Blood Drive, in every project of this user
+/// blood-drive connect claude-app       makes an extension for the Claude app and opens it there
+///
+/// It says first what then leaves this Mac, and goes on only after a person typed yes. It writes in no settings of
+/// Claude itself: Claude Code has a command for that, and the Claude app asks in its own window.
+namespace client
+
+const CONNECT_USAGE: str = "usage: blood-drive connect (claude-code | claude-app)"
+
+const CONNECT_NOTICE: str = "Claude can then use the apps on this Mac through Blood Drive.
+
+What leaves this Mac: the text in the windows, the names in the menus and what Claude types go to Anthropic. That is different from Blood Drive's local mode.
+What stays the same: Blood Drive asks you about each app the first time that Claude wants it, and before risky actions. Password managers, terminals and the other blocked apps stay blocked.
+
+Your earlier Yes for an app does not count for Claude. Only you may answer Blood Drive's questions, so never let an assistant do it.
+
+Type yes to go on:"
+
+fn connect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if args.len() != 1 || (args[0] != "claude-code" && args[0] != "claude-app") { return explain(CONNECT_USAGE, 2) }
+    let me = own_path()
+    if me.is_empty() { return explain("Blood Drive's command could not find itself.", 1) }
+    let code = args[0] == "claude-code"
+    let claude = if code { std.sys.which("claude", .AllowScripts) ?? "" } else { "" }
+    if code && claude.is_empty() { return explain("The command claude was not found. Install Claude Code first: https://code.claude.com/docs", 1) }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { return explain("A person must run this in a terminal, because it asks a question.", 2) }
+    std.sys.Stdio.eprintln(CONNECT_NOTICE)
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut line, 100) ?? 0
+    if std.text.lower(std.text.trim(line.to_str() ?? "")) != "yes" { return explain("Nothing was changed.", 1) }
+    if code { connect_code(claude, me) } else { connect_app(me) }
+}
+
+/// This program. A link to it is followed, because the app must be found beside or around it.
+fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let .Some(raw) = std.os.argv0_bytes() else { return "" }
+        let name = raw.to_str()?
+        std.sys.Fs.resolve(if name.contains("/") { name } else { std.sys.which(name, .AllowScripts) ?? "" })?
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+fn connect_code(claude: str, me: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let add = std.sys.command(claude)
+    add.args = ["mcp", "add", "--transport", "stdio", "--scope", "user", "blood-drive", "--", me.clone(), "mcp"]
+    let done = try { std.sys.Process.run(add)?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+    if !done { return explain("Claude Code did not add it. If it is there already, remove it first: claude mcp remove --scope user blood-drive", 1) }
+    explain("Claude Code can use Blood Drive now. Start a new session and ask, for example: Use Blood Drive to work out 6 times 7 in Calculator.\nTo undo it: claude mcp remove --scope user blood-drive", 0)
+}
+
+/// An extension is a zip file with a manifest. It has no program of its own: it starts this one, so an update of
+/// Blood Drive also updates it. The format: https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md
+fn connect_app(me: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let dir = std.path.join(control.folder(), "Claude extension")
+    let file = std.path.join(dir, "Blood Drive.mcpb")
+    let made = try {
+        control.make_folder(control.folder())?
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
+        std.sys.write_text(std.path.join(dir, "manifest.json"), manifest(me))?
+        std.sys.write_text(std.path.join(dir, "start.sh"), "#!/bin/sh\nexec \"$$1\" mcp\n")?
+        if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+        let zip = std.sys.command("/usr/bin/zip")
+        zip.args = ["-q", "-X", "-j", file.clone(), std.path.join(dir, "manifest.json"), std.path.join(dir, "start.sh")]
+        std.sys.Process.run(zip)?
+        let open = std.sys.command("/usr/bin/open")
+        open.args = ["-b", "com.anthropic.claudefordesktop", file.clone()]
+        std.sys.Process.run(open)?
+        true
+    } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+    if !made { return explain("The extension could not be made or opened. Is the Claude app installed? The file is $file", 1) }
+    explain("Click Install in the Claude app. Then start a new chat and ask, for example: Use Blood Drive to work out 6 times 7 in Calculator.\nTo undo it, remove Blood Drive under Settings > Extensions in the Claude app.", 0)
+}
+
+fn manifest(me: str) -> str {
+    let names: Vec<str> = ["open_app", "read_window", "read_menus", "press_buttons", "type_text", "press_return", "choose_menu", "set_checkbox", "wait_for"]
+    let tools = names.map({ t => "{\"name\":\"$t\"}" })
+    "{\"manifest_version\":\"0.3\",\"name\":\"blood-drive\",\"display_name\":\"Blood Drive\",\"version\":\"$CONNECTOR\",\"description\":\"Lets Claude use the apps on this Mac by the names of their buttons and fields. Text from their windows goes to Anthropic. Blood Drive asks you about each app first.\",\"author\":{\"name\":\"Blood Drive\",\"url\":\"https://github.com/Mariano215/blood-drive\"},\"license\":\"MIT\",\"server\":{\"type\":\"binary\",\"entry_point\":\"start.sh\",\"mcp_config\":{\"command\":\"/bin/sh\",\"args\":[\"$${__dirname}/start.sh\",${std.json.encode<str>(me)}],\"env\":{}}},\"tools\":[${std.text.join(tools, ",")}],\"compatibility\":{\"platforms\":[\"darwin\"]}}\n"
+}

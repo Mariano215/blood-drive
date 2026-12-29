@@ -50,19 +50,24 @@ pub struct Service {
     pub reports: u64
     /// Reports whose units are only an estimate, and high.
     pub estimates: u64
+    /// For an assistant that uses Blood Drive: how many requests gave it text from an app. The other numbers are then 0.
+    @std.Json(omit_empty) pub requests: Option<u64>
 }
+
+/// What stands in the place of the model for such an assistant.
+const FROM_APPS: str = "text from apps"
 
 pub fn Store.report(mut s: Store, about: About) -> Report needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     s.clean()?
     s.refresh()?
     let (keep, warning) = read_keep(s.dir)
     let r = Report { records: keep.shown(), warning: warning, actions: .None, receipt: .None, days: .None }
-    let (deeds, skipped) = if about is .Sent { (Vec.new<Deed>(), 0u64) } else { read_deeds(s.dir)? }
+    let (deeds, skipped) = read_deeds(s.dir)?
     if skipped > 0 { r.warning = .Some("Damaged lines in the action log that were skipped: $skipped.") }
     match about {
         .Actions { last } => { r.actions = .Some(deeds.slice(if deeds.len() > last { deeds.len() - last } else { 0 }, deeds.len())) }
         .Session { id } => { r.receipt = .Some(s.receipt(id, deeds)) }
-        .Sent => { r.days = .Some(s.sent(keep)?) }
+        .Sent => { r.days = .Some(s.sent(keep, deeds, skipped)?) }
     }
     r
 }
@@ -97,6 +102,12 @@ fn Store.receipt(s: Store, id: str, deeds: Vec<Deed>) -> Receipt {
     Receipt { session: id.clone(), recorded: true, seconds: .Some(seconds), actions: .Some(actions), cost_nanodollars: .Some(cost), unknown_price: .Some(unknown), cost: in_words(cost, unknown) }
 }
 
+/// A time that can't be read counts as today, so that it is never left out.
+fn day_of(at: str) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let t = try { Option.Some(std.time.parse_rfc3339(at)?) } catch { std.Malformed { .. } => Option<std.time.Timestamp>.None }
+    if t is .Some(x) { local_day(x)? } else { today()? }
+}
+
 fn time_of(at: str) -> i64 { try { std.time.parse_rfc3339(at)?.ns } catch { std.Malformed { .. } => 0 } }
 
 fn connected_in(units: Vec<Units>) -> Option<u64> {
@@ -107,12 +118,16 @@ fn connected_in(units: Vec<Units>) -> Option<u64> {
     sum
 }
 
-fn Store.sent(s: Store, keep: Keep) -> Vec<Sent> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn Store.sent(s: Store, keep: Keep, deeds: Vec<Deed>, damaged: u64) -> Vec<Sent> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let day = today()?
     let known = read_days(s.dir, day)?
     let days = s.ledger.days()
     for d in known.on { if !days.contains(d) { days.push(d.clone()) } }
     for d in known.off { if !days.contains(d) { days.push(d.clone()) } }
+    // The day and the assistant of each request that gave an assistant text.
+    let told: Vec<(str, str)> = []
+    for d in deeds { if d.told() { told.push((day_of(d.at)?, (d.caller ?? "").clone())) } }
+    for t in told { if !days.contains(t.0) { days.push(t.0.clone()) } }
     if !days.contains(day) { days.push(day.clone()) }
     days.sort()
     // A part of the oldest day can be deleted already.
@@ -126,11 +141,16 @@ fn Store.sent(s: Store, keep: Keep) -> Vec<Sent> needs { std.sys.Fs, std.sys.Clo
                 add_units(mut services[i].units, l.units)
                 services[i].reports = services[i].reports + l.reports
                 services[i].estimates = services[i].estimates + l.estimates
-            } else { services.push(Service { provider: l.provider.clone(), model: l.model.clone(), connected_seconds: .None, units: l.units.clone(), reports: l.reports, estimates: l.estimates }) }
+            } else { services.push(Service { provider: l.provider.clone(), model: l.model.clone(), connected_seconds: .None, units: l.units.clone(), reports: l.reports, estimates: l.estimates, requests: .None }) }
         }
         for x in mut services { x.connected_seconds = connected_in(x.units) }
+        for t in told {
+            if t.0 != d { continue }
+            if services.find_index({ x => x.provider == t.1 && x.requests.is_some() }) is .Some(i) { services[i].requests = .Some((services[i].requests ?? 0) + 1) }
+            else { services.push(Service { provider: t.1.clone(), model: FROM_APPS, connected_seconds: .None, units: [], reports: 0, estimates: 0, requests: .Some(1) }) }
+        }
         // A damaged line can be from any day, and from any service.
-        let sure = known.on.contains(d) && !known.off.contains(d) && s.ledger.skipped == 0 && keep.writes()
+        let sure = known.on.contains(d) && !known.off.contains(d) && s.ledger.skipped == 0 && damaged == 0 && keep.writes()
         let state = if !services.is_empty() { "sent" } else if sure { "none_reported" } else { "not_recorded" }
         out.push(Sent { day: d.clone(), state: state, services: move services })
     }
@@ -142,7 +162,7 @@ pub fn Report.text(r: Report) -> str {
     let out = ""
     if r.actions is .Some(deeds) {
         for d in deeds {
-            out.push("${d.at} ${d.app ?? "unknown app"}: ${d.action}")
+            out.push("${d.at} ${if d.caller is .Some(c) { "$c in " } else { "" }}${d.app ?? "unknown app"}: ${d.action}")
             if d.names is .Some(names) { out.push(" ${std.text.join(names.map({ n => "“$n”" }), ", ")}") }
             out.push(", ${d.code}")
             if d.app_answer is .Some(a) { out.push(". May Blood Drive use the app: $a") }
@@ -161,6 +181,7 @@ pub fn Report.text(r: Report) -> str {
         for d in days {
             if d.state != "sent" { out.push("${d.day}: ${if d.state == "none_reported" { "nothing reported" } else { "not recorded" }}\n"); continue }
             for x in d.services {
+                if x.requests is .Some(n) { out.push("${d.day}: ${x.provider} got text from apps, $n requests.\n"); continue }
                 out.push("${d.day}: ${x.provider} ${x.model}, ")
                 if x.connected_seconds is .Some(n) { out.push("connected for ${n / 60} min ${n % 60} s, also in silence.") } else { out.push("connected time not reported.") }
                 for u in x.units { if u.count > 0 { out.push(" ${u.kind}: ${u.count}.") } }

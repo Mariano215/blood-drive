@@ -162,6 +162,17 @@ You can choose Claude for typed requests instead, with your own Anthropic API ke
 
 The pages in `docs` write the command as `build/blood-drive`, which is the copy in the folder where you built it.
 
+### Let Claude use your apps
+
+Claude Code and the Claude app can use Blood Drive as a tool. They get a window as text and press buttons by name:
+
+```sh
+blood-drive connect claude-code
+blood-drive connect claude-app
+```
+
+**The text in the windows that Claude reads then goes to Anthropic.** Blood Drive asks you about each app again for Claude, and before risky actions. What it can and can't do is in [docs/assistants.md](docs/assistants.md).
+
 To connect your own program, see [docs/protocol.md](docs/protocol.md).
 
 ## Voice

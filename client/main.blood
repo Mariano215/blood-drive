@@ -4,6 +4,8 @@
 /// blood-drive ping | quit              checks or ends the background app
 /// blood-drive ask REQUEST              does what a plain English request asks, see ask.blood
 /// blood-drive usage ...                shows what model calls cost, see usage.blood
+/// blood-drive mcp                      lets an AI assistant use the apps on this Mac, see mcp.blood
+/// blood-drive connect ...              connects Claude Code or the Claude app, see connect.blood
 /// blood-drive report ... | apps ...    shows the records and the allowed apps, see report.blood
 ///
 /// Talks to the background app, and starts it if it does not run. The app must be beside or around this
@@ -23,6 +25,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
             provide { std.sys.Signals.Live } { ask(args.slice(1, args.len())) }
         }
     }
+    if args.len() == 1 && args[0] == "mcp" {
+        return provide { std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } { serve_assistant() }
+    }
+    if args.len() > 0 && args[0] == "connect" { return provide { std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } { connect(args.slice(1, args.len())) } }
     let start = !(args.len() == 1 && (args[0] == "stop" || args[0] == "ping" || args[0] == "quit"))
     let request = if !start { control.new_request(args[0]) } else {
         try { control.request_for(control.parse_args(args)?) } catch { b => return usage(b) }
@@ -113,5 +119,5 @@ fn explain(message: str, code: u8) -> u8 needs { std.sys.Stdio } {
 
 fn usage(b: control.BadArgs) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(b.message())
-    explain("usage: blood-drive [ask REQUEST | stop | ping | quit | usage | report | apps | ${control.USAGE}]", 2)
+    explain("usage: blood-drive [ask REQUEST | mcp | connect | stop | ping | quit | usage | report | apps | ${control.USAGE}]", 2)
 }

@@ -78,7 +78,7 @@ def press(c, id, *names):
 
 def test_basics(s):
     c = s.client()
-    assert c.ask(7, "ping") == {"id": 7, "ok": True, "features": ["apps", "reports", "session", "submit", "search", "watch"]}
+    assert c.ask(7, "ping") == {"id": 7, "ok": True, "features": ["apps", "caller", "reports", "session", "submit", "search", "watch"]}
     assert press(c, 8, "a", "b").read() == {"id": 8, "ok": True, "pressed": 2}
     assert s.presses() == ["a", "b"]
     r = c.ask(9, "list")

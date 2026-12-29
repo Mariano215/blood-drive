@@ -9,7 +9,7 @@ pub const MAX_WAIT: u64 = 60000
 
 /// What this version can do beyond the first one. A client reads it from the reply to `ping`,
 /// because an older version refuses unknown fields and requests.
-const FEATURES: str = "apps,reports,session,submit,search,watch"
+const FEATURES: str = "apps,caller,reports,session,submit,search,watch"
 
 @derive(std.Json) @std.Json(deny_unknown_fields)
 pub struct Request {
@@ -31,6 +31,8 @@ pub struct Request {
     @std.Json(omit_empty) pub call: Option<usage.Call>
     /// Groups actions and model calls for a receipt. The same id as in a call.
     @std.Json(omit_empty) pub session: Option<str>
+    /// The AI assistant that gets what this request reads, such as "Claude Code". The user allows each app for it.
+    @std.Json(omit_empty) pub caller: Option<str>
     /// What `report` is about: "actions", "session" or "sent".
     @std.Json(omit_empty) pub about: Option<str>
     @std.Json(omit_empty) pub last: Option<u64>
@@ -139,28 +141,36 @@ pub fn valid_pid(pid: i64) -> Option<i32> {
 }
 
 /// Reads one request line. Anything that is not exactly a known request is refused.
-/// Also gives the session, if it has one.
-pub fn parse(line: [u8]) -> (u64, Op, Option<str>) fails { Refused } {
+/// Also gives the session and the caller, if it has them.
+pub fn parse(line: [u8]) -> (u64, Op, Option<str>, Option<str>) fails { Refused } {
     let r = try { std.json.decode_bytes<Request>(line)? } catch {
         std.json.Bad { .. } => fail Refused { id: .None, message: "The line is not a valid request." }
     }
     let id = r.id
     let op = try { read_op(r)? } catch { Wrong { message } => fail Refused { id: .Some(id), message: message.clone() } }
-    (id, move op, r.session.clone())
+    (id, move op, r.session.clone(), r.caller.clone())
+}
+
+const MAX_CALLER: u64 = 40
+
+/// The name is a part of the question, so it can't have a sign that changes how the question reads.
+pub fn is_caller(name: str) -> bool {
+    !name.is_empty() && name.len() <= MAX_CALLER && std.text.trim(name) == name
+        && std.bytes.of_str(name).all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ' ' || b == '.' || b == '-' || b == '_' })
 }
 
 struct Wrong { message: str }
 
 fn read_op(r: Request) -> Op fails { Wrong } {
     let used = match r.op {
-        "list" | "menus" => "pid,session",
-        "press" => "pid,names,position,session",
-        "type" => "pid,name,search,text,session",
-        "choose" => "pid,path,session",
-        "submit" => "pid,name,search,session",
-        "set" => "pid,name,on,session",
-        "wait" => "pid,name,window,timeout_ms,session",
-        "open" => "app,session",
+        "list" | "menus" => "pid,session,caller",
+        "press" => "pid,names,position,session,caller",
+        "type" => "pid,name,search,text,session,caller",
+        "choose" => "pid,path,session,caller",
+        "submit" => "pid,name,search,session,caller",
+        "set" => "pid,name,on,session,caller",
+        "wait" => "pid,name,window,timeout_ms,session,caller",
+        "open" => "app,session,caller",
         "forget" => "app",
         "report" => "about,session,last",
         "record" | "allow" => "call",
@@ -171,12 +181,13 @@ fn read_op(r: Request) -> Op fails { Wrong } {
         ("pid", r.pid.is_some()), ("names", r.names.is_some()), ("position", r.position.is_some()),
         ("name", r.name.is_some()), ("search", r.search.is_some()), ("text", r.text.is_some()), ("path", r.path.is_some()), ("on", r.on.is_some()),
         ("window", r.window.is_some()), ("timeout_ms", r.timeout_ms.is_some()), ("app", r.app.is_some()), ("call", r.call.is_some()),
-        ("session", r.session.is_some()), ("about", r.about.is_some()), ("last", r.last.is_some()),
+        ("session", r.session.is_some()), ("caller", r.caller.is_some()), ("about", r.about.is_some()), ("last", r.last.is_some()),
     ]
     for g in given {
         if g.1 && !used.split(",").contains(g.0) { fail Wrong { message: "${r.op} does not take ${g.0}." } }
     }
     if r.session is .Some(s) && !usage.is_session(s) { fail Wrong { message: "session must be a short name without spaces." } }
+    if r.caller is .Some(c) && !is_caller(c) { fail Wrong { message: "caller must be 1 to $MAX_CALLER letters, digits, spaces, dots, hyphens or underscores." } }
     match r.op {
         "task" => return Op.Task,
         "watch" => return Op.Watch,
