@@ -6,7 +6,8 @@ usage() {
   cat <<'P'
 usage: ./package.sh             Builds the app and Blood-Drive-VERSION.dmg in build/download. Sends nothing.
        ./package.sh appcast     Makes appcast.xml, the signed list that the update button reads.
-           --key-file FILE      Takes the update key from a file. Without it, sign_update reads it from the keychain.
+           --account NAME       The account of the update key in the keychain. Without it: blood-drive.
+           --key-file FILE      Takes the update key from a file instead. For tests.
            --not-notarized      Goes on with a disk image that Apple did not check. For tests.
        ./package.sh notarize --send-to-apple --keychain-profile NAME
                                 Sends the app and the disk image to Apple, waits, and adds Apple's answer to both.
@@ -15,7 +16,7 @@ usage: ./package.sh             Builds the app and Blood-Drive-VERSION.dmg in bu
 P
   cat <<'P'
 
-SIGN_IDENTITY names the signing certificate. Without one, the app works only on this Mac.
+SIGN_IDENTITY is the SHA-1 or the name of the signing certificate. Without one, the app works only on this Mac.
 UPDATE_KEY is the public half of the update key. Without it, the app can't update itself.
 P
 }
@@ -41,11 +42,12 @@ sparkle=voice/.build/artifacts/sparkle/Sparkle
 
 step=${1:-build}
 [ $# = 0 ] || shift
-send=no profile="" key="" checked=yes
+send=no profile="" account=blood-drive key="" checked=yes
 while [ $# -gt 0 ]; do
   case "$1" in
     --send-to-apple) send=yes ;;
     --keychain-profile) profile=${2:?$1 needs a name}; shift ;;
+    --account) account=${2:?$1 needs a name}; shift ;;
     --key-file) key=${2:?$1 needs a file}; shift ;;
     --not-notarized) checked=no ;;
     *) usage >&2; exit 2 ;;
@@ -208,7 +210,10 @@ notarize() {
   xcrun notarytool submit "$out/app.zip" --keychain-profile "$profile" --wait --timeout 1h
   rm "$out/app.zip"
   xcrun stapler staple "$app"
-  sign=$(codesign -dvv "$app" 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p')
+  # The certificate of the app, by its SHA-1: an old and a new certificate can have the same name.
+  codesign -d --extract-certificates="$out/certificate" "$app" 2> /dev/null
+  sign=$(shasum "$out/certificate0" | cut -d ' ' -f 1 | tr a-f A-F)
+  rm "$out"/certificate[0-9]
   make_image
   xcrun notarytool submit "$image" --keychain-profile "$profile" --wait --timeout 1h
   staple
@@ -227,7 +232,7 @@ appcast() {
   public=$(plutil -extract SUPublicEDKey raw "$app/Contents/Info.plist") || fail "This app has no update key."
   name=$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")
   [ "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$version" ] || fail "The app is not version $version."
-  signer() { if [ -n "$key" ]; then "$sparkle/bin/sign_update" --ed-key-file "$key" "$@"; else "$sparkle/bin/sign_update" "$@"; fi; }
+  signer() { if [ -n "$key" ]; then "$sparkle/bin/sign_update" --ed-key-file "$key" "$@"; else "$sparkle/bin/sign_update" --account "$account" "$@"; fi; }
   signature=$(signer -p "$image")
   # An app refuses every update that another key signed, so look now and not after the release.
   swift - "$public" "$signature" "$image" <<'P' || fail "The update key does not fit this app. Its people could not install the update."

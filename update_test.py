@@ -148,17 +148,19 @@ class Mac:
         assert not os.path.exists(self.d + "/Previous version") and os.listdir(self.t + "/Apps") == ["Blood Drive.app"], os.listdir(self.t + "/Apps")
 
     def power_off(self):
-        """Everything ends at once, also Sparkle's installer."""
-        for pid in self.pids():
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        """Everything ends, also Sparkle's installer, and also what starts at just this moment."""
+        quiet = time.time() + 1
+        while time.time() < quiet:
+            for pid in self.pids():
+                quiet = time.time() + 1
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.05)
 
     def end(self):
-        for _ in range(3):
-            self.power_off()
-            time.sleep(0.2)
+        self.power_off()
         self.web.shutdown()
         for app in glob.glob(self.t + "/**/Blood Drive*.app", recursive=True):
             subprocess.run([LSREGISTER, "-u", app], capture_output=True)
