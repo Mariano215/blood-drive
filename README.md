@@ -58,8 +58,9 @@ A small window opens with **Start Talking** and **Settings**, and an icon appear
 - On another Mac with macOS 27.3.1, the unpublished version 0.2.0 pressed buttons in Calculator by voice, but only after a restart of Blood Drive by hand. An update to 0.2.1 with **Update Now** then kept the permissions, and Calculator worked by voice right after.
 - On the first Mac, now with macOS 27.3.1, test copies of 0.4.0 opened Comfy Desktop and DaVinci Resolve, closed both of them, Xcode and Calculator after a question, and worked out 20 percent of 5400 in Calculator, all by voice.
 - On the same Mac, the signed 0.4.0 was installed over 0.3.0 by hand. Then **Connect…** added it to the Claude app, and Claude worked out 6 times 7 in Calculator.
+- On the other Mac, **Update Now** updated 0.3.1 to 0.4.0. After it, Calculator closed by voice.
 
-**Not tested yet:** an update to 0.4.0 with **Update Now**, **Connect…** for Claude Code in **Settings > Claude**, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
+**Not tested yet:** **Connect…** for Claude Code in **Settings > Claude**, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
 
 ### If you have version 0.1
 
@@ -316,7 +317,7 @@ Once a day, the voice app asks GitHub if there is a new version, but not during 
 - **With the download,** click **Update Now**. The app gets the new version, checks its signature, replaces itself and opens again. If the new version doesn't start within 90 seconds, the old one comes back.
 - **With a source build,** the button opens the release page.
 
-The one-click update of the real download worked from 0.2.0 to 0.2.1 and from 0.3.0 to 0.3.1, on macOS 27.3.1. The first one kept the permissions, and Calculator worked by voice right after. **Not tested yet:** going back to the old version outside of the automatic tests.
+The one-click update of the real download worked from 0.2.0 to 0.2.1, from 0.3.0 to 0.3.1 and from 0.3.1 to 0.4.0, on macOS 27.3.1. The first one kept the permissions, and Calculator worked by voice right after. **Not tested yet:** going back to the old version outside of the automatic tests.
 
 The check sends nothing about how you use Blood Drive. GitHub sees your internet address, as with any visit. To turn it off, open **Settings > Updates** and turn off **Check for updates once a day**.
 

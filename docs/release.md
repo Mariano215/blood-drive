@@ -33,7 +33,7 @@ a second. A first permission for 0.2.1 on macOS 27.3 or later is not tested. If 
 4. Sparkle replaces the app and opens the new version.
 5. If the new version does not work within 90 seconds, the watcher puts the copy back and says so.
 
-With the real releases, steps 1 to 4 worked from 0.2.0 to 0.2.1 and from 0.3.0 to 0.3.1, on macOS 27.3.1. Step 5 is tested only by `./update_test.py`.
+With the real releases, steps 1 to 4 worked from 0.2.0 to 0.2.1, from 0.3.0 to 0.3.1 and from 0.3.1 to 0.4.0, on macOS 27.3.1. Step 5 is tested only by `./update_test.py`.
 
 The private update key signs the list and the disk image. If it is lost, no installed app takes an update again,
 and each person must download the new version by hand. Keep a copy of it in a safe place that is not this Mac.
