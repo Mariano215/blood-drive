@@ -32,15 +32,17 @@ macOS asks again because the new app has another signature. Later versions will 
 
 ## What was tested
 
-- On macOS 27.2, with test copies built the same way: pressing buttons in Calculator, the microphone, and a one-click update that kept both permissions.
-- On macOS 27.3.1, with version 0.2.0 of this download, which was never published: buttons in Calculator by voice, after a restart of Blood Drive.
+- On one Mac with macOS 27.2, once, with this download: the move from version 0.1, noticing the new permission without a restart, and buttons in Calculator by voice.
+- On the same Mac, with test copies that had another certificate: a one-click update that kept both permissions.
+- On another Mac with macOS 27.3.1, with version 0.2.0, which was never published: buttons in Calculator by voice, but only after a restart of Blood Drive by hand.
 - In automatic tests with a small stand-in app: damaged or wrongly signed updates, a loss of power during an update, going back to the old version, and a permission that comes while Blood Drive runs.
 
 ## Not tested yet
 
-- The restart by itself after a real permission, and the move from version 0.1 with a real installation.
-- An update of this download to a later version. There is none yet.
+- This version on macOS 27.3.1.
+- **Update Now** with a real download, and going back to the old version outside of the automatic tests.
 - A Mac that never had Blood Drive, and macOS 15 to 27.1.
+- The start after a restart of the Mac.
 
 This is still early software. It has been tried in very few apps, and by voice it presses buttons only in Calculator. Don't use it for anything you can't undo.
 

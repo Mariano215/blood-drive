@@ -1,6 +1,6 @@
 # The download and its updates
 
-`package.sh` makes one `Blood Drive.app` with everything in it, and a disk image. Nobody can download it yet.
+`package.sh` makes one `Blood Drive.app` with everything in it, and a disk image. The first release with it is 0.2.1.
 `install.sh` still builds the two apps from the code, and works as before.
 
 ## What is in the app
@@ -22,7 +22,8 @@ A running program can miss a permission that it got after its start. So while th
 background app is, so macOS should answer both the same way. After a yes, the launcher sends `quit_idle` and starts a new background app.
 With the permission there, nothing looks any more, until macOS refuses an app by voice.
 
-Only a real Mac can show that a new child is enough. If it is not, the window has a button that restarts all of Blood Drive.
+A new child was enough in one try with a real permission, on macOS 27.2 with the signed version 0.2.1: the launcher noticed it after about
+a second. macOS 27.3 and later are not tested. If it is not enough there, the window has a button that restarts all of Blood Drive.
 
 ## An update
 

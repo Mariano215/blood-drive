@@ -26,7 +26,8 @@ The installed Blood Drive keeps its permission and settings.
 Then `clean`, and the person removes Blood Drive Test from the pages in System Settings.
 
 This tests an Apple Development certificate. A Developer ID certificate has another requirement, but it works the same way:
-it names the team and the identifier, not the file. The first real release still needs this test once.
+it names the team and the identifier, not the file. The permission worked with the signed 0.2.1, see below. Steps 5 to 7, the update,
+still need one try with real releases.
 
 ## Results
 
@@ -38,6 +39,9 @@ December 29, 2026, macOS 27.2, Apple Development certificate:
   for the microphone. `package.sh` now gives it that right, and stops if it is missing.
 - With that right, macOS asked once in 0.9.2. After the update to 0.9.3, the microphone worked with no new question.
 - No other question of macOS appeared during the first update.
+
+December 29, 2026, macOS 27.2, Developer ID certificate, the real version 0.2.1: one permission covered the inner app, without a restart by
+hand, and pressing buttons in Calculator by voice worked.
 
 ## What can disturb
 

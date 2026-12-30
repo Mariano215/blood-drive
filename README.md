@@ -51,7 +51,7 @@ Also animated, with the same AI voice. It shows typing, privacy, costs and limit
 
 A small window opens with **Start Talking** and **Settings**, and an icon appears in the menu bar. The part that presses buttons runs in the background and has no icon.
 
-**What was tested:** pressing buttons in Calculator and the microphone worked on macOS 27.2, in test copies built the same way with another certificate. On macOS 27.3.1, version 0.2.0 of the download pressed buttons in Calculator by voice, after a restart of Blood Drive. Since 0.2.1, Blood Drive does that restart by itself. **Not tested yet:** that restart with a real permission, the download on a Mac that never had Blood Drive, and on macOS 15 to 27.1.
+**What was tested:** once, on one Mac with macOS 27.2, version 0.2.1 of the download noticed its new permission by itself, and then pressed buttons in Calculator by voice. On another Mac with macOS 27.3.1, the unpublished version 0.2.0 did that too, but only after a restart of Blood Drive by hand. **Not tested yet:** version 0.2.1 on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
 
 ### If you have version 0.1
 
@@ -63,7 +63,7 @@ Version 0.1 was built on your Mac by `install.sh`. It can only open the release 
 
 macOS asks again because the new app has another signature. All later versions will have the same one, so this should be the last time. If you saved an API key, macOS can ask once if the new app may use it.
 
-**Not tested yet:** this move with a real installation. To be safe, copy the folder `/Applications/Blood Drive` first.
+This move worked once, on one Mac with macOS 27.2. To be safe, copy the folder `/Applications/Blood Drive` first. An almost empty folder with that name can stay behind. You can move it to the Trash.
 
 ### Give the permission
 
@@ -293,7 +293,7 @@ Once a day, the voice app asks GitHub if there is a new version, but not during 
 - **With the download,** click **Update Now**. The app gets the new version, checks its signature, replaces itself and opens again. If the new version doesn't start within 90 seconds, the old one comes back.
 - **With a source build,** the button opens the release page.
 
-The one-click update worked on macOS 27.2 with a test copy, and it kept both permissions. **Not tested yet:** an update of the real download, and going back to the old version outside of our automatic tests.
+The one-click update worked on macOS 27.2 with a test copy, and it kept both permissions. **Not tested yet:** an update of the real download, and going back to the old version outside of the automatic tests.
 
 The check sends nothing about how you use Blood Drive. GitHub sees your internet address, as with any visit. To turn it off, open **Settings > Updates** and turn off **Check for updates once a day**.
 
