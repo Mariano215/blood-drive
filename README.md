@@ -40,7 +40,7 @@ Also animated, with the same AI voice. It shows typing, privacy, costs and limit
 
 ## Install
 
-1. Download `Blood-Drive-0.3.0.dmg` from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest). It is about 8 MB.
+1. Download `Blood-Drive-0.3.1.dmg` from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest). It is about 8 MB.
 2. Open it, drag **Blood Drive** to **Applications**, and open it from there. Apple has checked the app for malicious software. macOS can still ask if you want to open an app from the internet.
 3. A window shows how to give Blood Drive its permission, and opens the right page. Only you can give it. More is [below](#give-the-permission).
 4. For plain English requests and local voice, install Ollama, open it once, and get the AI model (about 9.5 GB):
