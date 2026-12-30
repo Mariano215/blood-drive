@@ -23,7 +23,7 @@ background app is, so macOS should answer both the same way. After a yes, the la
 With the permission there, nothing looks any more, until macOS refuses an app by voice.
 
 A new child was enough in one try with a real permission, on macOS 27.2 with the signed version 0.2.1: the launcher noticed it after about
-a second. macOS 27.3 and later are not tested. If it is not enough there, the window has a button that restarts all of Blood Drive.
+a second. A first permission for 0.2.1 on macOS 27.3 or later is not tested. If a new child is not enough there, the window has a button that restarts all of Blood Drive.
 
 ## An update
 
@@ -32,6 +32,8 @@ a second. macOS 27.3 and later are not tested. If it is not enough there, the wi
 3. The app copies itself to `Previous version` in its private folder, and a small watcher starts from that copy.
 4. Sparkle replaces the app and opens the new version.
 5. If the new version does not work within 90 seconds, the watcher puts the copy back and says so.
+
+With the real releases, steps 1 to 4 worked once, from 0.2.0 to 0.2.1 on macOS 27.3.1. Step 5 is tested only by `./update_test.py`.
 
 The private update key signs the list and the disk image. If it is lost, no installed app takes an update again,
 and each person must download the new version by hand. Keep a copy of it in a safe place that is not this Mac.
