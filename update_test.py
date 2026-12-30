@@ -82,6 +82,10 @@ class Mac:
                 "LSEnvironment": {"BLOOD_DRIVE_DIR": self.d, "FAKE_LOG": self.t + "/fake", "FAKE_APPS": self.t}}
         edit(c + "/Info.plist", CFBundleIdentifier=id or self.id, SUFeedURL=self.releases + "/latest/download/appcast.xml", SUPublicEDKey=self.public, **more)
         edit(v + "/Info.plist", CFBundleIdentifier=self.id + ".voice", **more)
+        # Sparkle's installer refuses an app of another team, so a signed build needs this: all parts of the copy have none.
+        sparkle = f"{v}/Frameworks/Sparkle.framework"
+        for part in glob.glob(sparkle + "/Versions/B/XPCServices/*.xpc") + [sparkle + "/Versions/B/Autoupdate", sparkle + "/Versions/B/Updater.app", sparkle]:
+            run("codesign", "--force", "--sign", "-", part)
         for part in ("Helpers/fake_app", "Helpers/blood-drive", "Helpers/blood_drive", VOICE[:-9], ""):
             run("codesign", "--force", "--sign", "-", f"{c}/{part}" if part else app)
         return app

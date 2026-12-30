@@ -34,15 +34,15 @@ Also animated, with the same AI voice. It shows typing, privacy, costs and limit
 ## Requirements
 
 - An Apple silicon Mac. Intel Macs, Windows and Linux are not supported.
-- macOS 15 or later. It has been tested only on macOS 27.2 and 27.3.1, and the ready-made download only on 27.2. <!-- RESULT 27.3.1: change this after the test of the download on the MacBook Pro. -->
+- macOS 15 or later. It has been tested only on macOS 27.2 and 27.3.1, on one Mac each.
 - For plain English requests, local voice and text mode: [Ollama](https://ollama.com), and enough memory for a 9.5 GB AI model. Blood Drive has not been tested on a Mac with less than 32 GB.
 - To build it from source, you need more. See [Build it from source](#build-it-from-source).
 
 ## Install
 
-1. Download `Blood-Drive-0.2.0.dmg` from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest). It is about 9 MB.
+1. Download `Blood-Drive-0.2.1.dmg` from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest). It is about 9 MB.
 2. Open it, drag **Blood Drive** to **Applications**, and open it from there. Apple has checked the app for malicious software. macOS can still ask if you want to open an app from the internet.
-3. Give Blood Drive its permission, as described [below](#give-the-permission). Only you can do this.
+3. A window shows how to give Blood Drive its permission, and opens the right page. Only you can give it. More is [below](#give-the-permission).
 4. For plain English requests and local voice, install Ollama, open it once, and get the AI model (about 9.5 GB):
 
    ```sh
@@ -51,19 +51,19 @@ Also animated, with the same AI voice. It shows typing, privacy, costs and limit
 
 A small window opens with **Start Talking** and **Settings**, and an icon appears in the menu bar. The part that presses buttons runs in the background and has no icon.
 
-**What was tested:** pressing buttons in Calculator and the microphone worked on macOS 27.2, in test copies built the same way with another certificate. **Not tested yet:** <!-- RESULT 27.3.1: move what worked out of this list. --> this download on macOS 27.3.1, on a Mac that never had Blood Drive, and on macOS 15 to 27.1.
+**What was tested:** once, on one Mac with macOS 27.2, version 0.2.1 of the download noticed its new permission by itself, and then pressed buttons in Calculator by voice. On another Mac with macOS 27.3.1, the unpublished version 0.2.0 did that too, but only after a restart of Blood Drive by hand. **Not tested yet:** version 0.2.1 on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
 
 ### If you have version 0.1
 
 Version 0.1 was built on your Mac by `install.sh`. It can only open the release page, so you make this move by hand, once:
 
 1. Download and open the new app, as above.
-2. It asks **Replace the Blood Drive that you built yourself?** Click **Replace**. This removes the old programs from `/Applications/Blood Drive`. Your settings, records and API keys stay.
+2. Its window says that the Blood Drive you built yourself is still there. Click **Replace…**, and then **Replace**. This removes the old programs from `/Applications/Blood Drive`. Your settings, records and API keys stay. If you click **Keep Both** first, you can still replace it later in **Settings**.
 3. In System Settings, remove the old **Blood Drive** entry with **−**, then give the new app its permission. macOS also asks for the microphone again.
 
 macOS asks again because the new app has another signature. All later versions will have the same one, so this should be the last time. If you saved an API key, macOS can ask once if the new app may use it.
 
-**Not tested yet:** this move with a real installation. <!-- RESULT 27.3.1: change this after the test on the MacBook Pro. --> To be safe, copy the folder `/Applications/Blood Drive` first.
+This move worked once, on one Mac with macOS 27.2. To be safe, copy the folder `/Applications/Blood Drive` first. An almost empty folder with that name can stay behind. You can move it to the Trash.
 
 ### Give the permission
 
@@ -77,7 +77,7 @@ In **System Settings > Privacy & Security**, the page depends on your macOS:
 
 **On 27.3 or later,** click **+**, choose `/Applications/Blood Drive.app`, and pick one of two choices:
 
-- **Bypass System Protections**, then **Allow System & App Protection Override:** Blood Drive can use any app on your Mac, now and later. This was tested on macOS 27.3.1 with a version built from source. <!-- RESULT 27.3.1: add the download. --> Apple warns that an app with this choice can control your whole Mac, see every window and read what you type. Use it only if you trust this code.
+- **Bypass System Protections**, then **Allow System & App Protection Override:** Blood Drive can use any app on your Mac, now and later. This was tested on macOS 27.3.1 with a version built from source. Apple warns that an app with this choice can control your whole Mac, see every window and read what you type. Use it only if you trust this code.
 - **Choose Apps:** Blood Drive can use only the apps you add. Set each one to **Ask First** or **At Any Time**. To add an app later, click the **i** button next to Blood Drive. **Not tested yet:** Blood Drive with this choice.
 
 Apple explains both in [this article](https://support.apple.com/en-us/149699).
@@ -88,12 +88,9 @@ If you built it from source, the app is `/Applications/Blood Drive/Blood Drive.a
 
 If an older Blood Drive is in the list, remove it with **−** first, then add the new one.
 
-**After you give the permission, Blood Drive must restart,** because it can miss a permission that it gets while it runs. Restart your Mac, or run these lines in Terminal:
+**With the download, you don't have to restart anything.** While the permission is missing, Blood Drive looks for it every few seconds. When it is there, the part that presses buttons starts again by itself, but never in the middle of an action. If nothing happens within a minute, click **Restart Blood Drive** in the window. With a source build, the installer restarts it for you before the Calculator test.
 
-```sh
-"/Applications/Blood Drive.app/Contents/Helpers/blood-drive" quit; sleep 1
-open "/Applications/Blood Drive.app"
-```
+On macOS 27.3 or later, macOS only says that Blood Drive may use at least one app, not which. If it refuses an app, the window comes back and names that app.
 
 With any of these choices, Blood Drive itself asks before it uses an app for the first time. By default, it leaves password managers, banking apps it knows, terminals and System Settings alone.
 
@@ -104,7 +101,7 @@ To update, click **Update Now** when the app shows a new version. See [Updates](
 To remove Blood Drive:
 
 1. Run `"/Applications/Blood Drive.app/Contents/Helpers/blood-drive" quit` in Terminal, and choose **Quit Voice** in the menu bar.
-2. Move `/Applications/Blood Drive.app` to the Trash, and remove its entries in System Settings.
+2. Move `/Applications/Blood Drive.app` to the Trash, and remove its entries in System Settings. If you set up the command, also delete the link `~/.local/bin/blood-drive`, and the lines from `# >>> Blood Drive >>>` to `# <<< Blood Drive <<<` in `~/.zshrc`.
 3. Your settings and records are in `~/Library/Application Support/Blood Drive`. Delete that folder too if you don't want to keep them. API keys are in your Keychain, under names that begin with `blood-drive`.
 
 ### What the permission means
@@ -117,13 +114,7 @@ blood-drive quit
 
 ## Try it
 
-With the download, tell this Terminal window where the command is. A source build has already done that:
-
-```sh
-export PATH="/Applications/Blood Drive.app/Contents/Helpers:$PATH"
-```
-
-Add that line to `~/.zshrc` if you want the command in every new window.
+With the download, open **Settings** in Blood Drive first, and click **Set Up…** next to **Command in Terminal**. It says what it will change before it does anything: a link in `~/.local/bin`, and a line in `~/.zshrc` if Terminal doesn't know that folder yet. Then open a new Terminal window. A source build has already done that.
 
 Now run these two lines. The first opens Calculator, and the second presses its buttons:
 
@@ -313,7 +304,7 @@ Once a day, the voice app asks GitHub if there is a new version, but not during 
 - **With the download,** click **Update Now**. The app gets the new version, checks its signature, replaces itself and opens again. If the new version doesn't start within 90 seconds, the old one comes back.
 - **With a source build,** the button opens the release page.
 
-The one-click update worked on macOS 27.2 with a test copy, and it kept both permissions. **Not tested yet:** an update of the real download, and going back to the old version outside of our automatic tests.
+The one-click update worked on macOS 27.2 with a test copy, and it kept both permissions. **Not tested yet:** an update of the real download, and going back to the old version outside of the automatic tests.
 
 The check sends nothing about how you use Blood Drive. GitHub sees your internet address, as with any visit. To turn it off, open **Settings > Updates** and turn off **Check for updates once a day**.
 
