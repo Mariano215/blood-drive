@@ -1,0 +1,329 @@
+/// blood-drive mcp
+///
+/// Lets an AI assistant, such as Claude, use Blood Drive as a tool. It speaks the Model Context Protocol on standard
+/// input and output: https://modelcontextprotocol.io. The assistant's program starts it and ends it.
+///
+/// It is one more client of the background app, with no right of its own. The questions, the never-touch list and `stop`
+/// work as for every other client. Each request says which assistant it is for, so the user allows each app for that
+/// assistant. See docs/assistants.md.
+namespace client
+
+/// The version without a handshake, and the ones that start with `initialize`, the newest first.
+const NOW: str = "2026-07-28"
+const BEFORE: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// The version of the tools. It changes when they do.
+const CONNECTOR: str = "1.0.0"
+
+const STDIN: u64 = 0
+const APP_SIDE: u64 = 1
+/// The id of the `task` request, whose reply means stop.
+const HELD: u64 = 2
+/// The longest line from the assistant, in bytes.
+const MAX_CALL: u64 = 1048576
+/// For this long after a stop, no call goes through, in nanoseconds. An assistant can have several calls on their way.
+const REST: u64 = 10000000000
+/// How long an app gets to show what an action did, before its window is read, in nanoseconds.
+const SETTLE: u64 = 250000000
+
+/// One message from the assistant. `id` is its text as JSON, because it can be a number or a text.
+struct Message { id: Option<str>, method: str, params: std.json.Value }
+
+struct Bridge {
+    poll: std.sys.Poller
+    typed: std.bytes.Bytes
+    waiting: Vec<Message>
+    /// The assistant's program closed its side, so this ends.
+    over: bool
+    /// The connection to the background app, opened by the first call.
+    app: Option<i32>
+    heard: std.bytes.Bytes
+    next: u64
+    replies: Vec<control.Reply>
+    question: bool
+    stopped: Option<u64>
+    /// The call that runs, and whether the assistant took it back.
+    current: Option<str>
+    cancelled: bool
+    caller: str
+    session: str
+}
+
+fn serve_assistant() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let b = Bridge {
+            poll: std.sys.Poll.open()?, typed: std.bytes.Bytes.new(), waiting: [], over: false, app: .None, heard: std.bytes.Bytes.new(), next: 0, replies: [],
+            question: false, stopped: .None, current: .None, cancelled: false, caller: "An AI assistant", session: "mcp-${std.enc.hex_str(std.sys.Random.bytes(6)?)}",
+        }
+        defer std.sys.Poll.close(mut b.poll) ?? ()
+        std.sys.Poll.register(mut b.poll, 0, std.sys.Token { raw: STDIN }, std.sys.Interest.of(.Readable))?
+        while true {
+            if b.waiting.is_empty() {
+                if b.over { break }
+                b.look(.None)
+                continue
+            }
+            let .Some(m) = (try b.waiting.remove(0)).ok() else { break }
+            b.handle(m)
+        }
+        b.hang_up()
+        0
+    } catch { std.sys.IoError { .. } | std.os.Errno { .. } => explain("macOS refused a connection or a random number.", 1) }
+}
+
+// ---- The two sides ----
+
+/// Waits until something arrives or until `end`, on the clock of `std.sys.Clock.now`, and takes it in.
+fn Bridge.look(mut b: Bridge, end: Option<u64>) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    let left: Option<u64> = match end { .Some(t) => { let now = std.sys.Clock.now(); .Some(if t > now { t - now } else { 0 }) }, .None => .None }
+    let _ = try { std.sys.Poll.wait(mut b.poll, mut events, left)? } catch { std.sys.IoError { .. } => { b.over = true; return } }
+    for e in events {
+        if e.token.raw == STDIN { b.read_assistant() }
+        if e.token.raw == APP_SIDE { b.read_app() }
+    }
+}
+
+fn Bridge.read_assistant(mut b: Bridge) needs { std.sys.Stdio, std.sys.Poll } {
+    let n = std.sys.Stdio.read_in_max(mut b.typed, 65536) ?? 0
+    if n == 0 {
+        // Nobody reads an answer any more, so what waits is dropped, and what runs is stopped.
+        b.over = true
+        b.cancelled = true
+        b.waiting = []
+        std.sys.Poll.deregister(mut b.poll, 0) ?? ()
+        return
+    }
+    let at: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(b.typed, at, b.typed.len(), '\n')
+        if end == b.typed.len() { break }
+        let line = b.typed.view_of()[at..end].to_str() ?? ""
+        at = end + 1
+        if !std.text.trim(line).is_empty() { b.take(line) }
+    }
+    b.typed.consume(at)
+    if b.typed.len() > MAX_CALL { b.over = true; b.cancelled = true; b.waiting = [] }
+}
+
+fn Bridge.take(mut b: Bridge, line: str) needs { std.sys.Stdio } {
+    let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => { say_error("null", -32700, "This is not JSON.", ""); return } }
+    let id: Option<str> = if v.get_view("id") is .Some(i) { .Some(std.json.encode<std.json.Value>(i)) } else { .None }
+    let method = text_in(v, "method")
+    // A reply to something. This asks the assistant nothing.
+    if method.is_empty() { if id.is_some() && v.get_view("result").is_none() && v.get_view("error").is_none() { say_error(id ?? "null", -32600, "The request has no method.", "") }; return }
+    let params = part(v, "params")
+    if method == "notifications/cancelled" {
+        let .Some(which) = params.get_view("requestId") else { return }
+        let gone = std.json.encode<std.json.Value>(which)
+        b.waiting.retain { m => (m.id ?? "") != gone }
+        if b.current == .Some(gone) { b.cancelled = true }
+        return
+    }
+    if id.is_none() { return }
+    b.waiting.push(Message { id: move id, method: move method, params: move params })
+}
+
+/// Reads what the background app sent. If the connection ends, the next call opens a new one.
+fn Bridge.read_app(mut b: Bridge) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(raw) = b.app else { return }
+    let fd = std.os.from_raw(raw)
+    let n = try { std.sys.Net.recv_upto(fd, mut b.heard, 1048576)? } catch { std.sys.IoError { .. } => 0 }
+    let _ = std.os.into_raw(move fd)
+    if n == 0 { b.hang_up(); return }
+    let at: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(b.heard, at, b.heard.len(), '\n')
+        if end == b.heard.len() { break }
+        let r = try { std.json.decode_bytes<control.Reply>(b.heard.view_of()[at..end])? } catch { std.json.Bad { .. } => { b.hang_up(); return } }
+        at = end + 1
+        if r.id != .Some(HELD) { b.replies.push(move r); continue }
+        if r.question is .Some(state) { if state == "open" { b.question = true } } else { b.stopped = .Some(std.sys.Clock.now()) }
+    }
+    b.heard.consume(at)
+}
+
+/// Closes the connection. The background app then stops what runs for it, and closes an open question as a No.
+fn Bridge.hang_up(mut b: Bridge) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(raw) = b.app else { return }
+    std.sys.Poll.deregister(mut b.poll, raw) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    b.app = .None
+    b.heard = std.bytes.Bytes.new()
+    b.replies = []
+}
+
+/// Why a call can't go on.
+@derive(Copy)
+enum Cut { Cancelled, Lost, Stopped }
+
+/// Sends a request and waits for its reply. `token` is where to tell that a question is open, or "".
+fn Bridge.ask(mut b: Bridge, move r: control.Request, token: str) -> control.Reply needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Cut } {
+    let .Some(raw) = b.app else { fail Cut.Lost }
+    b.next = b.next + 1
+    let id = b.next
+    let is_task = r.op == "task"
+    let line = std.json.encode<control.Request>(control.Request { id: id, ..r })
+    line.push("\n")
+    let fd = std.os.from_raw(raw)
+    let sent = try { std.sys.Net.send(fd, line)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    if !sent { b.hang_up(); fail Cut.Lost }
+    if is_task { return control.Reply.done(id) }
+    b.question = false
+    loop {
+        if b.cancelled { b.hang_up(); fail Cut.Cancelled }
+        if b.replies.find_index({ x => x.id == .Some(id) }) is .Some(i) {
+            let .Some(found) = (try b.replies.remove(i)).ok() else { fail Cut.Lost }
+            return found
+        }
+        if b.stopped.is_some() { b.hang_up(); fail Cut.Stopped }
+        if b.app.is_none() { fail Cut.Lost }
+        if b.question {
+            b.question = false
+            if !token.is_empty() { say("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":$token,\"progress\":1,\"message\":\"Blood Drive asks the user something on the Mac, and waits for the answer.\"}}") }
+        }
+        b.look(.None)
+    }
+}
+
+/// Opens the connection, and starts the background app if it does not run. A text means that it is not possible.
+fn Bridge.reach(mut b: Bridge) -> Option<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if b.app.is_some() { return .None }
+    let path = control.socket_path()
+    let found: Option<std.os.Fd> = match (try std.sys.Unix.connect(path)).ok() { .Some(fd) => .Some(move fd), .None => launch(path) }
+    let .Some(fd) = found else { return .Some("Blood Drive did not start. Tell the user to open it.") }
+    let raw = std.os.into_raw(move fd)
+    b.app = .Some(raw)
+    b.next = 0
+    b.stopped = .None
+    let watched = try { std.sys.Poll.register(mut b.poll, raw, std.sys.Token { raw: APP_SIDE }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    if !watched { b.hang_up(); return .Some("macOS refused the connection to Blood Drive.") }
+    let broke = "The connection to Blood Drive broke."
+    try {
+        let pong = b.ask(control.new_request("ping"), "")?
+        // An older version does not know for whom it reads, so it would not ask the right question.
+        if (pong.features ?? []).contains("caller") {
+            // The second request, so its id is HELD. With it, this hears of a stop also between two calls.
+            let _ = b.ask(control.Request { caller: .Some(b.caller.clone()), ..control.new_request("task") }, "")?
+            return .None
+        }
+        b.hang_up()
+        .Some("The Blood Drive that runs now is too old for this. Tell the user to run: blood-drive quit. Then try again.")
+    } catch { Cut.Cancelled | Cut.Lost | Cut.Stopped => { b.hang_up(); .Some(broke) } }
+}
+
+// ---- The protocol ----
+
+fn Bridge.handle(mut b: Bridge, m: Message) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let id = m.id ?? "null"
+    let meta = part(m.params, "_meta")
+    let version = text_in(meta, "io.modelcontextprotocol/protocolVersion")
+    let modern = !version.is_empty()
+    if modern && version != NOW {
+        say_error(id, -32022, "Unsupported protocol version", ",\"data\":{\"supported\":[\"$NOW\"],\"requested\":${std.json.encode<str>(version)}}")
+        return
+    }
+    if modern { if meta.get_view("io.modelcontextprotocol/clientInfo") is .Some(c) { b.meet(c) } }
+    let info = "{\"name\":\"blood-drive\",\"title\":\"Blood Drive\",\"version\":\"$CONNECTOR\"}"
+    let tail = if modern { ",\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$info}" } else { "" }
+    let fresh = if modern { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }
+    let guide = std.json.encode<str>(GUIDE)
+    match m.method {
+        "initialize" => {
+            if m.params.get_view("clientInfo") is .Some(c) { b.meet(c) }
+            let asked = text_in(m.params, "protocolVersion")
+            let chosen = if BEFORE.any({ v => v == asked }) { asked } else { BEFORE[0].clone() }
+            say_result(id, "\"protocolVersion\":\"$chosen\",\"capabilities\":{\"tools\":{}},\"serverInfo\":$info,\"instructions\":$guide")
+        }
+        "server/discover" => say_result(id, "\"supportedVersions\":[\"$NOW\"],\"capabilities\":{\"tools\":{}},\"instructions\":$guide$fresh${if modern { tail } else { ",\"resultType\":\"complete\"" }}"),
+        "ping" => say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"),
+        "tools/list" => say_result(id, "\"tools\":${TOOLS.replace("\n", "")}$fresh$tail"),
+        "tools/call" => {
+            b.current = m.id.clone()
+            b.cancelled = b.over
+            let token = if meta.get_view("progressToken") is .Some(t) { std.json.encode<std.json.Value>(t) } else { "" }
+            let arguments = if m.params.get_view("arguments") is .Some(a) { std.json.encode<std.json.Value>(a) } else { "{}" }
+            let (text, bad) = b.call(text_in(m.params, "name"), arguments, token)
+            // Nobody waits for the answer to a call that was taken back.
+            if !b.cancelled { say_result(id, "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode<str>(text)}}],\"isError\":$bad$tail") }
+            b.current = .None
+            let taken_back = b.cancelled && !b.over && b.app.is_none() && b.stopped.is_none()
+            b.cancelled = false
+            // Taking a call back closed the connection. Without a new one, this would not hear a stop before the next call.
+            if taken_back { let _ = b.reach() }
+        }
+        _ => say_error(id, -32601, "The method is not known.", ""),
+    }
+}
+
+/// Learns which assistant this is. The user sees the name in each question, so it must be one that they know.
+fn Bridge.meet(mut b: Bridge, info: std.json.Value) { b.caller = known_as(text_in(info, "name")) }
+
+fn known_as(name: str) -> str {
+    let small = std.text.lower(name)
+    if small.starts_with("claude-code") || small.starts_with("claude code") { return "Claude Code" }
+    if small.starts_with("claude") || small.starts_with("local-agent-mode") { return "Claude" }
+    let out = ""
+    for c in name.chars() {
+        if out.len() >= 40 { break }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '.' || c == '-' || c == '_' { out.push_scalar(c) }
+    }
+    let clean = std.text.trim(out)
+    if control.is_caller(clean) { clean } else { "An AI assistant" }
+}
+
+/// One tool call. Gives the text for the assistant, and whether it is an error.
+fn Bridge.call(mut b: Bridge, tool: str, arguments: str, token: str) -> (str, bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = try { request_of(tool, arguments, b.caller, b.session)? } catch { BadCall { message } => return (message.clone(), true) }
+    if b.stopped is .Some(at) {
+        b.hang_up()
+        if std.sys.Clock.now() - at < REST { return (STOPPED, true) }
+    }
+    if b.reach() is .Some(problem) { return (problem.clone(), true) }
+    let did = ""
+    try {
+        let reply = b.ask(r.clone(), token)?
+        if reply.error is .Some(e) { return (fault_text(e, reply), true) }
+        if r.op == "list" { return (screen_text(reply.controls ?? []), false) }
+        if r.op == "menus" { return (menu_text(reply.controls ?? []), false) }
+        did = done_text(r, reply)
+        let pid = if reply.pid.is_some() { reply.pid } else { r.pid }
+        // The app needs a moment to show what happened. A stop or a cancel is heard meanwhile.
+        let end = std.sys.Clock.now() + SETTLE
+        while r.op != "wait" && std.sys.Clock.now() < end && !b.cancelled && b.stopped.is_none() { b.look(.Some(end)) }
+        let after = b.ask(control.Request { pid: pid, caller: r.caller.clone(), session: r.session.clone(), ..control.new_request("list") }, token)?
+        if after.error is .Some(e) { return ("$did\nThe window after it could not be read. ${fault_text(e, after)}", false) }
+        ("$did\n\nThe window now:\n${screen_text(after.controls ?? [])}", false)
+    } catch {
+        Cut.Stopped => ("${if did.is_empty() { "" } else { "$did\n" }}$STOPPED", true)
+        Cut.Cancelled => ("It was taken back.", true)
+        Cut.Lost => ("${if did.is_empty() { "The connection to Blood Drive broke. The action may have happened. Read the window before you try again." } else { "$did\nThen the connection to Blood Drive broke, so read the window again." }}", true)
+    }
+}
+
+fn done_text(r: control.Request, reply: control.Reply) -> str {
+    match r.op {
+        "open" => "It is open. Its pid is ${reply.pid ?? 0}.",
+        "press" => "Pressed ${reply.pressed ?? 0}.",
+        "type" => "The text is in the field.",
+        "submit" => "Pressed Return.",
+        "choose" => "Chose the menu item.",
+        "set" => if reply.changed ?? false { "It is set." } else { "It was set that way already." },
+        _ => "It is there.",
+    }
+}
+
+/// A copy of one part of a message, or null.
+fn part(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+}
+
+fn text_in(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(t) { t.as_str() ?? "" } else { "" } }
+
+/// Every message is one line. The JSON encoder writes a line break in a text as \n.
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out_no_sigpipe("$line\n") ?? () }
+
+fn say_result(id: str, fields: str) needs { std.sys.Stdio } { say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$fields}}") }
+
+fn say_error(id: str, code: i64, message: str, more: str) needs { std.sys.Stdio } { say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode<str>(message)}$more}}") }

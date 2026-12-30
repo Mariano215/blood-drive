@@ -72,7 +72,7 @@ pub fn new_request(op: str) -> Request {
     Request {
         id: 1, op: op.clone(), pid: .None, names: .None, position: .None, name: .None, search: .None, text: .None,
         path: .None, on: .None, window: .None, timeout_ms: .None, app: .None, call: .None,
-        session: .None, about: .None, last: .None,
+        session: .None, caller: .None, about: .None, last: .None,
     }
 }
 

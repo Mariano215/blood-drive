@@ -9,10 +9,21 @@ const OWN_IDS: str = "local.blood-drive,io.github.mariano215.blood-drive"
 const OWN_PROGRAMS: str = "BloodVoice,Fang,blood_drive,blood-drive"
 
 const ALLOWED: str = "allowed-apps.json"
+/// Apart from the other file, so that an older version of Blood Drive never takes a Yes for an assistant as one for all.
+const ALLOWED_FOR: str = "allowed-for-assistants.json"
+
+/// Apps in which an assistant can ask for a permission or run a command: Claude, ChatGPT with Codex, and code editors
+/// with a terminal. An assistant that acts there could approve itself, so none may, whatever the settings say.
+/// The identifiers are from Homebrew's descriptions of the apps, except the last four. The first two are Cursor and Windsurf.
+const ASSISTANT_APPS: str = "com.todesktop.230313mzl4w4u92,com.exafunction.windsurf,com.anthropic.claudefordesktop,com.openai.codex,com.microsoft.VSCode,com.microsoft.VSCodeInsiders,com.vscodium,dev.zed.Zed,com.openai.chat,com.apple.dt.Xcode,com.jetbrains,com.google.android.studio"
 
 /// One app with a remembered Yes. Both must match.
 @derive(std.Json, Eq)
 pub struct AllowedApp { pub program: str, pub bundle_id: str }
+
+/// One app with a remembered Yes for one assistant. All three must match.
+@derive(std.Json, Eq)
+pub struct AllowedFor { pub program: str, pub bundle_id: str, pub caller: str }
 
 /// Which program a request is about, with everything that can block it.
 @derive(Eq)
@@ -115,7 +126,7 @@ fn Identity.is_blocked(a: Identity, rules: Rules) -> bool needs { Guard } {
 }
 
 /// Lets a request into an app, or fails. It asks the user the first time. Nothing in the app may be
-/// read or changed before this.
+/// read or changed before this. If `note` has a caller, the user must have allowed the app for that assistant.
 pub fn enter(folder: str, subject: Subject, ticket: Ticket, mut note: usage.Deed) -> Entry needs { Guard, std.sys.Fs } fails { Fault } {
     let program = program_now(subject)
     // Without a path, nobody can tell which app this is, or later whether it is still the same one.
@@ -126,23 +137,30 @@ pub fn enter(folder: str, subject: Subject, ticket: Ticket, mut note: usage.Deed
         fail Fault { code: "declined", message: "Blood Drive never acts in the window that asks the user." }
     }
     if app.is_own() { fail Fault { code: "own_window", message: "Blood Drive never acts in its own windows." } }
+    if note.caller.is_some() && app.is_closed_to_assistants() { fail closed(program) }
     let rules = read_rules(folder)?
     if app.is_blocked(rules) { fail blocked(program) }
     let holder = installed(subject, app)
     note.app = .Some(plain_app_name(holder.program))
     if holder.is_blocked(rules) { fail blocked(holder.program) }
-    if !is_allowed(folder, holder) {
+    if note.caller.is_some() && holder.is_closed_to_assistants() { fail closed(holder.program) }
+    if !is_allowed(folder, holder, note.caller) {
         let remembered = !holder.id.is_empty()
         let place = if holder.bundles.is_empty() { program.clone() } else { holder.bundles[0].clone() }
         let detail = "It is at ${quoted(place)}. ${if remembered { "Yes is remembered." } else { "It has no identifier, so Yes counts for this request only." }} No counts for this request only."
-        let answer = ask_user("Allow Blood Drive to use ${app_name(holder.program)}?", detail, ticket)
+        let whom = ""
+        if note.caller is .Some(c) {
+            whom = " for $c"
+            detail = "The text in its windows and the names in its menus go to ${receiver(c)}.${also_covers(c)} $detail"
+        }
+        let answer = ask_user("Allow Blood Drive to use ${app_name(holder.program)}$whom?", detail, ticket)
         note.app_answer = .Some(answer.clone())
         if answer == "stopped" { fail stopped_fault() }
         if answer != "yes" { fail Fault { code: "declined", message: "The user did not allow Blood Drive to use this app." } }
         // The process can end while the question is open, and another app can get its number.
         if program_now(subject) != program || identify(program) != app || installed(subject, app) != holder { fail app_changed() }
         // If this can't be saved, the Yes still counts for this request.
-        if remembered { remember(folder, holder) ?? () }
+        if remembered { remember(folder, holder, note.caller) ?? () }
     }
     Entry { subject: subject.clone(), app: app, every: rules.every, warning: rules.warning.clone() }
 }
@@ -153,6 +171,17 @@ pub fn Entry.still(e: Entry) needs { Guard } fails { Fault } {
     if now.is_empty() { fail Fault { code: "no_app", message: "That app does not run any more." } }
     if now != e.app.program { fail app_changed() }
 }
+
+/// Also the whole never-touch list. The user can take an app off it only for Blood Drive itself.
+fn Identity.is_closed_to_assistants(a: Identity) -> bool { ASSISTANT_APPS.split(",").any({ id => a.is(id) }) || never_touch().any({ n => a.is(n.id) || a.is(n.path) }) }
+
+fn closed(program: str) -> Fault { Fault { code: "blocked_app", message: "An assistant may never use ${app_name(program)}. That holds for apps with passwords, money, settings, commands or code, and for the apps of assistants. No setting changes that." } }
+
+/// Who gets the text, in words for the question. The name is what the assistant's program says it is.
+fn receiver(caller: str) -> str { if caller == "Claude" || caller.starts_with("Claude ") { "$caller, and so to Anthropic" } else { "$caller and the company behind it" } }
+
+/// The Claude app passes these tools on to Claude's threads in the cloud, under its own name. So nobody can tell them apart.
+fn also_covers(caller: str) -> str { if caller == "Claude" { " This also covers Claude sessions elsewhere that reach this Mac through the Claude app." } else { "" } }
 
 fn blocked(program: str) -> Fault { Fault { code: "blocked_app", message: "${app_name(program)} is on the list of apps that Blood Drive never touches. Only you can change that, in the settings." } }
 
@@ -176,19 +205,33 @@ pub fn read_allowed(folder: str) -> Vec<AllowedApp> needs { std.sys.Fs } {
     }
 }
 
-fn is_allowed(folder: str, app: Identity) -> bool needs { std.sys.Fs } {
+pub fn read_allowed_for(folder: str) -> Vec<AllowedFor> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<AllowedFor>>(std.sys.Fs.read_text(std.path.join(folder, ALLOWED_FOR))?)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => []
+    }
+}
+
+/// A Yes for Blood Drive itself is none for an assistant, because the text then leaves this Mac. A Yes for an assistant
+/// is none for anybody else.
+fn is_allowed(folder: str, app: Identity, caller: Option<str>) -> bool needs { std.sys.Fs } {
+    if caller is .Some(c) { return !app.id.is_empty() && read_allowed_for(folder).any({ a => a.program == app.program && a.bundle_id == app.id && a.caller == c }) }
     !app.id.is_empty() && read_allowed(folder).any({ a => a.program == app.program && a.bundle_id == app.id })
 }
 
-fn remember(folder: str, app: Identity) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn remember(folder: str, app: Identity, caller: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let held = usage.lock(folder)?
     defer std.sys.Fs.close_quiet(move held)
+    if caller is .Some(c) {
+        let all = read_allowed_for(folder)
+        all.push(AllowedFor { program: app.program.clone(), bundle_id: app.id.clone(), caller: c.clone() })
+        return write_allowed_for(folder, all)?
+    }
     let all = read_allowed(folder)
     all.push(AllowedApp { program: app.program.clone(), bundle_id: app.id.clone() })
     write_allowed(folder, all)?
 }
 
-/// Takes back a Yes, for a bundle identifier or a program path. False if there was none.
+/// Takes back every Yes for an app, by bundle identifier or program path, also those for assistants. False if there was none.
 /// It can only make the rules stricter, so a request may do it.
 pub fn forget(folder: str, app: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let held = usage.lock(folder)?
@@ -196,11 +239,18 @@ pub fn forget(folder: str, app: str) -> bool needs { std.sys.Fs } fails { std.sy
     let all = read_allowed(folder)
     let before = all.len()
     all.retain { a => a.bundle_id != app && a.program != app }
-    if all.len() == before { return false }
-    write_allowed(folder, all)?
-    true
+    let others = read_allowed_for(folder)
+    let others_before = others.len()
+    others.retain { a => a.bundle_id != app && a.program != app }
+    if others.len() != others_before { write_allowed_for(folder, others)? }
+    if all.len() != before { write_allowed(folder, all)? }
+    all.len() != before || others.len() != others_before
 }
 
 fn write_allowed(folder: str, all: Vec<AllowedApp>) needs { std.sys.Fs } fails { std.sys.IoError } {
     usage.replace_file(std.path.join(folder, ALLOWED), std.bytes.of_str("${std.json.encode<Vec<AllowedApp>>(all)}\n"))?
+}
+
+fn write_allowed_for(folder: str, all: Vec<AllowedFor>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    usage.replace_file(std.path.join(folder, ALLOWED_FOR), std.bytes.of_str("${std.json.encode<Vec<AllowedFor>>(all)}\n"))?
 }

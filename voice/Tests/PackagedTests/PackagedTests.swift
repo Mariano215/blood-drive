@@ -156,6 +156,20 @@ final class PackagedTests: XCTestCase {
         XCTAssertNil(OldInstall(old, home: place))
     }
 
+    func testTheEmptyOldFolderGoes() throws {
+        let files = FileManager.default, old = place.appendingPathComponent("old"), app = try make("Blood Drive.app", "1.0.0")
+        // Finder leaves the hidden file where it keeps how it shows a folder.
+        for (extra, stays) in [([".DS_Store"], false), ([".DS_Store", "notes.txt"], true)] {
+            let program = old.appendingPathComponent("Blood Drive.app/Contents/MacOS/blood_drive")
+            try files.createDirectory(at: program.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try files.copyItem(atPath: "/usr/bin/true", toPath: program.path)
+            for name in extra { try Data("x".utf8).write(to: old.appendingPathComponent(name)) }
+            try XCTUnwrap(OldInstall(old, home: place)).replace(with: app, in: folder)
+            XCTAssertEqual(files.fileExists(atPath: old.path), stays)
+            if stays { XCTAssertEqual(try files.contentsOfDirectory(atPath: old.path).sorted(), extra, "nothing of the person's is touched") }
+        }
+    }
+
     func testTheOldInstallStaysAnOfferUntilThePersonDecides() throws {
         let name = "local.blood-drive-test.\(UUID())", store = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { store.removePersistentDomain(forName: name) }

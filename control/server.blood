@@ -47,7 +47,7 @@ fn covers(limit: std.sync.Atomic<u64>, number: u64) -> bool { limit.load(.Acquir
 
 pub fn stopped_fault() -> Fault { Fault { code: "stopped", message: "The request was stopped." } }
 
-struct Job { number: u64, client: u64, id: u64, action: Action, session: Option<str> }
+struct Job { number: u64, client: u64, id: u64, action: Action, session: Option<str>, caller: Option<str> }
 /// `number` is 0 if no job ended with it.
 struct Finished { number: u64, client: u64, line: str, news: News = .Reply }
 enum News { Reply, Question { state: str }, Place { place: Place } }
@@ -61,6 +61,8 @@ struct Client {
     writing: bool
     /// The `task` request that waits for a stop.
     task: Option<u64>
+    /// The task is one of an AI assistant. It stays open between its calls, so an open one does not mean that something runs.
+    assistant: bool
     /// The `watch` request of a client that wants the places.
     watch: Option<u64>
     /// Its task was stopped, so its actions are refused until it opens a new one.
@@ -122,7 +124,7 @@ pub fn serve(listener: std.os.Fd, folder: str, clean_every: u64)
 fn work(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Finished>, counts: std.sync.Channel<UsageJob>, folder: str, limit: std.sync.Atomic<u64>, watchers: std.sync.Atomic<u64>, waker: std.sys.Waker) needs { Actions, Guard, std.sys.Fs } {
     while true {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
-        let note = usage.Deed.new(job.action.op(), job.session)
+        let note = usage.Deed { caller: job.caller.clone(), ..usage.Deed.new(job.action.op(), job.session) }
         let reply = perform(folder, job.id, job.action, Ticket { number: job.number, limit: limit, bell: .Some(Bell { client: job.client, watchers: watchers, results: results, waker: waker }) }, mut note)
         // Before the reply, so that a report after it has this action.
         let _ = counts.send(UsageJob { client: 0, id: 0, ask: Ask.Note { deed: move note } })
@@ -223,7 +225,7 @@ fn accept_all(mut s: State, listener: std.os.Fd, limit: std.sync.Atomic<u64>) ne
         let raw = std.os.into_raw(move fd)
         let key = s.next_client
         s.next_client = key + 1
-        s.clients.push(Client { key: key, fd: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), writing: false, task: .None, watch: .None, ended: false, turn: s.turn })
+        s.clients.push(Client { key: key, fd: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), writing: false, task: .None, assistant: false, watch: .None, ended: false, turn: s.turn })
         let watched = try { std.sys.Poll.register(mut s.poll, raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
         if !watched { drop_client(mut s, key, limit) }
     }
@@ -307,7 +309,7 @@ fn read_client(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit
 fn encode(r: Reply) -> str { std.json.encode<Reply>(r) }
 
 fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, draining: bool) needs { std.sys.Net, std.sys.Poll } {
-    let (id, op, session) = try { parse(line)? } catch {
+    let (id, op, session, caller) = try { parse(line)? } catch {
         Refused { id, message } => { send(mut s, key, encode(Reply.failed(id, "bad_request", message)), limit); return }
     }
     match op {
@@ -316,6 +318,7 @@ fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>
             let .Some(i) = find(s, key) else { return }
             if s.clients[i].task.is_some() { send(mut s, key, encode(Reply.failed(.Some(id), "bad_request", "A task is already open.")), limit); return }
             s.clients[i].task = .Some(id)
+            s.clients[i].assistant = caller.is_some()
             s.clients[i].ended = false
         }
         .Watch => {
@@ -330,9 +333,14 @@ fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>
         .QuitIdle => {
             // What the others already sent came first.
             if !draining { drain_others(mut s, key, counts, limit) }
-            if s.running.is_some() || !s.queue.is_empty() || !s.waiting.is_empty() || s.clients.any({ c => c.task.is_some() }) {
+            if s.running.is_some() || !s.queue.is_empty() || !s.waiting.is_empty() || s.clients.any({ c => c.task.is_some() && !c.assistant }) {
                 send(mut s, key, encode(Reply.failed(.Some(id), "busy", "Something runs or waits.")), limit)
-            } else { s.quitting = true; stop(mut s, key, id, counts, limit, draining) }
+            } else {
+                // Nobody stopped the assistants. They see only that the connection ends, and open a new one for the next call.
+                for i in 0..s.clients.len() { s.clients[i].task = .None }
+                s.quitting = true
+                stop(mut s, key, id, counts, limit, draining)
+            }
         }
         .Count { ask } => {
             if counts.try_send(UsageJob { client: key, id: id, ask: move ask }).is_err() {
@@ -345,7 +353,7 @@ fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>
             else if s.queue.len() >= MAX_QUEUE { send(mut s, key, encode(Reply.failed(.Some(id), "busy", "Too many requests are waiting.")), limit) }
             else {
                 s.last_number = s.last_number + 1
-                s.queue.push(Job { number: s.last_number, client: key, id: id, action: move action, session: move session })
+                s.queue.push(Job { number: s.last_number, client: key, id: id, action: move action, session: move session, caller: move caller })
             }
         }
     }

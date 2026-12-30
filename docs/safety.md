@@ -39,7 +39,7 @@ Only you can change this, in `settings.json` or the Settings window:
 | Key | Value |
 |---|---|
 | `blocked_apps` | More apps to block: identifiers, or full paths of an app or program. |
-| `unblocked_apps` | Identifiers to take off the built-in list. Blood Drive then asks, as for any app. `blocked_apps` wins. |
+| `unblocked_apps` | Identifiers to take off the built-in list. Blood Drive then asks, as for any app. `blocked_apps` wins. It never counts for an AI assistant. |
 | `confirm` | `risky` (the default) or `every`. See below. |
 
 No request can allow an app, take one off the list or change a setting. `forget` can only take a
@@ -69,6 +69,14 @@ has these names in one place.
   `/private/var/folders`.
 - The code hash covers the program, not the other files next to it. Somebody who can change those files as you
   can also change `allowed-apps.json`.
+
+### AI assistants
+
+A request can say that it is for an AI assistant, such as Claude Code. Then that assistant needs its own Yes for each app, in
+`allowed-for-assistants.json`, and the question says where the text goes. For the Claude app,
+it also says that a Yes covers Claude sessions elsewhere that come through that app. Apps in which an assistant could approve itself or run
+commands are refused. `ASSISTANT_APPS` in `control/permission.blood` has them. All apps on the built-in never-touch list are refused too,
+also those in `unblocked_apps`. See [assistants](assistants.md).
 
 ## Which actions ask
 

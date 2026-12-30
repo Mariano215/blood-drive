@@ -49,7 +49,7 @@ request stops.
 | `{"id":3,"op":"stop"}` | Stops everything that arrived before it, from every connection. |
 | `{"id":4,"op":"ping"}` | Answers at once. |
 | `{"id":5,"op":"quit"}` | Does what `stop` does, then ends the app. |
-| `{"id":6,"op":"quit_idle"}` | Ends the app if nothing runs or waits and no task is open. Otherwise the error is `busy`, and nothing changes. |
+| `{"id":6,"op":"quit_idle"}` | Ends the app if nothing runs or waits and no task is open, other than one with a `caller`. Otherwise the error is `busy`, and nothing changes. |
 | `{"id":6,"op":"record","call":{...}}` | Adds what a model call used. See [usage](usage.md). |
 | `{"id":7,"op":"allow","call":{...}}` | Asks if a model call may start under the user's limits. |
 | `{"id":8,"op":"usage"}` | Gives the usage of today and this month. |
@@ -60,6 +60,10 @@ request stops.
 
 `list`, `press`, `type`, `submit`, `choose`, `set`, `wait` and `open` also take a `session`: a short name without
 spaces, the same as in `record`. The action log then knows the session.
+
+They also take a `caller`: the name of the AI assistant that gets what the request reads, such as `Claude Code`, with at most 40
+letters, digits, spaces, dots, hyphens and underscores. Send it whenever the text goes to one. The user then allows each app for
+that assistant, apart from the apps that Blood Drive itself may use. See [assistants](assistants.md).
 
 The first request for an app asks the user if Blood Drive may use it, also `list`, `wait` and `open`.
 An action whose name looks like sending, buying, deleting or publishing first asks the user in a
@@ -113,7 +117,7 @@ key events, so an app may show the text but not act on it.
 {"id":3,"ok":true,"cancelled":4}
 {"id":4,"ok":true,"changed":false}
 {"id":5,"ok":true,"pid":123}
-{"id":4,"ok":true,"features":["apps","reports","session","submit","search","watch","quit_idle"]}
+{"id":4,"ok":true,"features":["apps","caller","reports","session","submit","search","watch","quit_idle"]}
 {"id":10,"ok":true,"changed":true}
 {"id":1,"ok":false,"pressed":1,"error":{"code":"not_found","message":"No button has that name."}}
 ```
@@ -151,7 +155,7 @@ key events, so an app may show the text but not act on it.
 | `password_field` | The target is a password field. |
 | `own_window` | The target is Blood Drive itself or its voice app. |
 | `declined` | The user said No to the app or to the action, or the target is the question window. |
-| `blocked_app` | The app is on the never-touch list. Only the user can change that. |
+| `blocked_app` | The app is on the never-touch list. Only the user can change that. Or the request has a `caller`, and the app is on the built-in list or one for assistants or code. Then nobody can change it. |
 | `bad_settings` | `settings.json` is damaged, so no app is touched. |
 | `too_long` | You are asked before every action, and these do not fit in one question. Send fewer. |
 | `line_break` | The text has a line break. |
@@ -181,6 +185,8 @@ Use the code in programs. The message is for people, and it can change.
   It has no reply until a `stop` or `quit`. Then the reply is `stopped`, at once, and each later action
   on the same connection is refused as `stopped` until it sends a new `task`. So an action that was
   on its way during the stop does not run. A connection has one open task.
+  A `task` can have a `caller` too. An assistant keeps it open between its calls, so it does not hold up `quit_idle`. Then the connection
+  just ends, without `stopped`, because nobody stopped the assistant.
 - If an action from the connection of a `task` opens the safety question, the app sends
   `{"id":2,"ok":true,"question":"open"}` with the id of the `task`, and the same with `closed` when the
   question ends. The task stays open.

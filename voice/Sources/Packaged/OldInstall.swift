@@ -53,7 +53,8 @@ public struct OldInstall {
             let file = folder.appendingPathComponent(item)
             if files.fileExists(atPath: file.path) { try files.removeItem(at: file) }
         }
-        // Only an empty folder goes. Other files in it belong to the person.
+        // Only an empty folder goes. Other files in it belong to the person, but not the one where Finder keeps how it shows a folder.
+        if (try? files.contentsOfDirectory(atPath: folder.path)) == [".DS_Store"] { unlink(folder.appendingPathComponent(".DS_Store").path) }
         rmdir(folder.path)
     }
 }

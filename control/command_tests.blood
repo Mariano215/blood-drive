@@ -12,7 +12,7 @@ fn outcome(args: Vec<str>) -> str {
 fn returns(args: Vec<str>) -> bool {
     try {
         let sent = request_for(parse_args(args)?)
-        let (_, op, _) = parse(std.bytes.of_str(std.json.encode<Request>(sent)))?
+        let (_, op, _, _) = parse(std.bytes.of_str(std.json.encode<Request>(sent)))?
         let .Run { action } = op else { return false }
         std.json.encode<Request>(request_for(action)) == std.json.encode<Request>(sent)
     } catch { BadArgs.Pid | BadArgs.Command | Refused { .. } => false }

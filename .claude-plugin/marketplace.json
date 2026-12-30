@@ -1,0 +1,12 @@
+{
+  "name": "blood-drive",
+  "description": "Lets Claude use the apps on a Mac through Blood Drive",
+  "owner": { "name": "Mariano Mattei" },
+  "plugins": [
+    {
+      "name": "blood-drive",
+      "source": "./plugins/blood-drive",
+      "description": "Lets Claude use Mac apps by the names of their buttons and fields. Needs the Blood Drive app."
+    }
+  ]
+}

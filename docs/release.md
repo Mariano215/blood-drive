@@ -55,7 +55,7 @@ SIGN_IDENTITY=9B2CA68FFCFFB3EE83A148388635D080EEF549F9 UPDATE_KEY="PUBLIC KEY" .
 | `blood-drive-notary` | Profile with the login for Apple's check |
 
 Then put `Blood-Drive-VERSION.dmg` and `appcast.xml` from `build/download` in the release with the tag `vVERSION`.
-Versions 0.2.0 and 0.2.1 went through all three steps on December 29, 2026. Apple accepted both without a warning.
+Versions 0.2.0 and 0.2.1 went through all three steps on December 29, 2026, and 0.3.0 on December 30. Apple accepted all of them without a warning.
 Answer a password question of macOS within a few minutes. After that, `codesign` stops with `timestamps differ`.
 
 `./update_test.py` tests the update from the click to the new version, with a throwaway key and a web server on this Mac.

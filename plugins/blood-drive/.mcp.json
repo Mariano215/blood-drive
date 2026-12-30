@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "blood-drive": { "command": "${CLAUDE_PLUGIN_ROOT}/start.sh" }
+  }
+}

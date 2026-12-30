@@ -19,9 +19,12 @@ enum AppRules {
     static func id(of app: URL) -> String { Bundle(url: app)?.bundleIdentifier ?? app.path }
 
     static func allowed(in folder: URL = Settings.supportFolder) -> [String] {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent("allowed-apps.json")),
-              let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
-        return list.compactMap { ($0["bundle_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? $0["program"] as? String }
+        // The second file has the apps for AI assistants. Remove takes an app out of both.
+        let list = ["allowed-apps.json", "allowed-for-assistants.json"].flatMap { name in
+            (try? Data(contentsOf: folder.appendingPathComponent(name))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
+        }
+        var seen = Set<String>()
+        return list.compactMap { ($0["bundle_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? $0["program"] as? String }.filter { seen.insert($0).inserted }
     }
 
     /// The name that people know, such as Notes for com.apple.Notes.
@@ -60,7 +63,7 @@ struct SafetyPage: View {
                 }
             }
             if !model.allowed.isEmpty {
-                Section("Apps that you allowed") { 
+                Section("Apps that you allowed, also for AI assistants") { 
                     ForEach(model.allowed, id: \.self) { app in
                         LabeledContent(AppRules.name(app)) { if model.canForget { Button("Remove") { model.forget(app) } } }
                     }

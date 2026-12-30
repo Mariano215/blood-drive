@@ -107,7 +107,7 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
     let window: NSWindow
     private let title = NSTextField(wrappingLabelWithString: ""), text = NSTextField(wrappingLabelWithString: "")
     private let help = NSTextField(wrappingLabelWithString: "")
-    private let buttons: NSStackView, restart: NSButton
+    private let buttons: NSStackView, line = NSBox(), restart: NSButton
     private let open: (URL) -> Void, show: (URL) -> Void, startAgain: () -> Void
     private(set) var permission: Permission
     private let app: URL
@@ -127,10 +127,14 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
         settings.keyEquivalent = "\r"
         let finder = NSButton(title: "Show Blood Drive in Finder", target: nil, action: #selector(showApp))
         buttons = NSStackView(views: [finder, settings])
-        let all = NSStackView(views: [title, text, buttons, help, restart])
+        // Restart is for the case that nothing happens. It is small and below a line, because it was once clicked first.
+        line.boxType = .separator
+        restart.controlSize = .small
+        let all = NSStackView(views: [title, text, buttons, line, help, restart])
         all.orientation = .vertical
         all.alignment = .leading
         all.spacing = 12
+        all.setCustomSpacing(24, after: buttons)
         all.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         title.font = .boldSystemFont(ofSize: 15)
         help.textColor = .secondaryLabelColor
@@ -157,7 +161,7 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
         let words = permission.words
         title.stringValue = words.title
         text.stringValue = words.text
-        for view in [buttons, help, restart] { view.isHidden = words.help == nil }
+        for view in [buttons, line, help, restart] { view.isHidden = words.help == nil }
         help.stringValue = words.help ?? ""
         let top = NSPoint(x: window.frame.minX, y: window.frame.maxY)
         window.setContentSize(NSSize(width: 440, height: window.contentView!.fittingSize.height))

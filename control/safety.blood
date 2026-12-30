@@ -109,7 +109,7 @@ pub fn check(entry: Entry, acts: Vec<Act>, ticket: Ticket, mut note: usage.Deed)
 }
 
 fn confirm(question: str, detail: str, ticket: Ticket, mut note: usage.Deed) needs { Guard } fails { Fault } {
-    let answer = ask_user(question, detail, ticket)
+    let answer = ask_user(question, if note.caller is .Some(c) { "$detail $c asked for this." } else { detail.clone() }, ticket)
     note.action_answer = .Some(answer.clone())
     if answer == "stopped" { fail stopped_fault() }
     if answer != "yes" { fail declined_fault() }
