@@ -955,6 +955,9 @@ final class BloodVoiceTests: XCTestCase {
                     XCTAssertLessThanOrEqual(label.frame.maxX, w.window.frame.width, label.stringValue)
                     XCTAssertGreaterThanOrEqual(label.frame.height + 1, label.sizeThatFits(NSSize(width: label.frame.width, height: 10000)).height, label.stringValue)
                 }
+                // Somebody clicked Restart in place of the other one.
+                func place(_ title: String) throws -> NSRect { let b = try XCTUnwrap(all.first { ($0 as? NSButton)?.title == title }); return b.convert(b.bounds, to: nil) }
+                XCTAssertGreaterThan(try place("Open System Settings").minY - place("Restart Blood Drive").maxY, 60)
                 if let folder = ProcessInfo.processInfo.environment["BLOOD_VOICE_PICTURES"], let view = w.window.contentView?.superview {
                     let picture = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
                     view.cacheDisplay(in: view.bounds, to: picture)

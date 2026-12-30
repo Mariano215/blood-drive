@@ -40,7 +40,7 @@ Also animated, with the same AI voice. It shows typing, privacy, costs and limit
 
 ## Install
 
-1. Download `Blood-Drive-0.2.1.dmg` from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest). It is about 9 MB.
+1. Download `Blood-Drive-0.3.0.dmg` from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest). It is about 8 MB.
 2. Open it, drag **Blood Drive** to **Applications**, and open it from there. Apple has checked the app for malicious software. macOS can still ask if you want to open an app from the internet.
 3. A window shows how to give Blood Drive its permission, and opens the right page. Only you can give it. More is [below](#give-the-permission).
 4. For plain English requests and local voice, install Ollama, open it once, and get the AI model (about 9.5 GB):
@@ -56,7 +56,7 @@ A small window opens with **Start Talking** and **Settings**, and an icon appear
 - On one Mac with macOS 27.2, version 0.2.1 of the download noticed its new permission by itself, and then pressed buttons in Calculator by voice.
 - On another Mac with macOS 27.3.1, the unpublished version 0.2.0 pressed buttons in Calculator by voice, but only after a restart of Blood Drive by hand. An update to 0.2.1 with **Update Now** then kept the permissions, and Calculator worked by voice right after.
 
-**Not tested yet:** a first install of 0.2.1 on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
+**Not tested yet:** the download of 0.3.0, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
 
 ### If you have version 0.1
 
@@ -68,7 +68,7 @@ Version 0.1 was built on your Mac by `install.sh`. It can only open the release 
 
 macOS asks again because the new app has another signature. All later versions will have the same one, so this should be the last time. If you saved an API key, macOS can ask once if the new app may use it.
 
-This move worked once, on one Mac with macOS 27.2. To be safe, copy the folder `/Applications/Blood Drive` first. An almost empty folder with that name can stay behind. You can move it to the Trash.
+This move worked once, on one Mac with macOS 27.2. To be safe, copy the folder `/Applications/Blood Drive` first. The old folder goes away too, if nothing of yours is in it. Version 0.2.1 could leave it almost empty. You can move such a folder to the Trash.
 
 ### Give the permission
 
@@ -158,7 +158,7 @@ The pages in `docs` write the command as `build/blood-drive`, which is the copy 
 
 ### Let Claude use your apps
 
-This comes with the version after 0.2.1. Version 0.2.1 does not have it.
+This needs Blood Drive 0.3.0 or later.
 
 Claude Code and the Claude app can use Blood Drive as a tool. They get a window as text and press buttons by name:
 

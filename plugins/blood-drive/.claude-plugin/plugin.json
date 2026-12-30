@@ -2,7 +2,7 @@
   "name": "blood-drive",
   "displayName": "Blood Drive",
   "version": "1.0.0",
-  "description": "Lets Claude use Mac apps by the names of their buttons and fields. Needs the Blood Drive app, newer than 0.2.1. Text from the windows that Claude works with goes to Anthropic.",
+  "description": "Lets Claude use Mac apps by the names of their buttons and fields. Needs the Blood Drive app, version 0.3.0 or later. Text from the windows that Claude works with goes to Anthropic.",
   "author": { "name": "Mariano Mattei" },
   "homepage": "https://github.com/Mariano215/blood-drive",
   "repository": "https://github.com/Mariano215/blood-drive",

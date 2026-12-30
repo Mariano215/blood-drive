@@ -9,7 +9,7 @@ for command in "/Applications/Blood Drive.app/Contents/Helpers/blood-drive" "/Ap
 done
 
 # Claude shows no output of a server that fails. So this is a very small server, with one tool that says what is missing.
-text="Blood Drive is not installed on this Mac, or it is too old for this plugin, which needs a version newer than 0.2.1. Tell the user to get it from https://github.com/Mariano215/blood-drive/releases/latest and to start a new session after that. Do not install it for them."
+text="Blood Drive is not installed on this Mac, or it is too old for this plugin, which needs version 0.3.0 or later. Tell the user to get it from https://github.com/Mariano215/blood-drive/releases/latest and to start a new session after that. Do not install it for them."
 echo "$text" >&2
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -nE 's/.*"id": *("[^"\\]*"|[0-9]+).*/\1/p')

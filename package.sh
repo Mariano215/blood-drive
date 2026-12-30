@@ -161,6 +161,16 @@ build() {
 P
   [ -n "$update_key" ] || plutil -remove SUPublicEDKey "$app/Contents/Info.plist"
 
+  # The compiler writes the folders of this Mac into the programs, and a download must not tell them. The rest of them are in texts
+  # of the libraries, for errors. There, a name of the same length takes their place, so nothing in the file moves.
+  for file in "$app/Contents/MacOS/Blood Drive" "$voice/Contents/MacOS/BloodVoice" "$voice/Contents/MacOS/Fang"; do
+    xcrun strip -S "$file" 2> /dev/null
+    HERE=$(pwd -P) perl -0777 -pi -e 'BEGIN { $here = $ENV{HERE}; $there = substr("/build" . "/" x length $here, 0, length $here) } s/\Q$here\E/$there/g' "$file"
+  done
+  for place in "$(pwd -P)" "$HOME"; do
+    ! LC_ALL=C grep -rqaF "$place/" "$app" || fail "The app holds the name of a folder of this Mac: $(LC_ALL=C grep -rlaF "$place/" "$app")"
+  done
+
   # Every program must start on macOS 15, and look for its parts only in macOS and in the app.
   find "$app" -type f -perm +111 | while IFS= read -r file; do
     vtool -arch arm64 -show-build "$file" | awk '$1 == "minos" && $2 > 15 { bad = 1 } END { exit bad }' || fail "$file needs a newer macOS than 15."
