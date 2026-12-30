@@ -12,9 +12,10 @@ const CONNECT_NOTICE: str = "Claude can then use the apps on this Mac through Bl
 What leaves this Mac: the text in the windows, the names in the menus and what Claude types go to Anthropic. That is different from Blood Drive's local mode.
 What stays the same: Blood Drive asks you about each app the first time that Claude wants it, and before risky actions. Password managers, terminals and the other blocked apps stay blocked.
 
-Your earlier Yes for an app does not count for Claude. Only you may answer Blood Drive's questions, so never let an assistant do it.
+Your earlier Yes for an app does not count for Claude. Only you may answer Blood Drive's questions, so never let an assistant do it."
 
-Type yes to go on:"
+const CONNECT_APP_NOTICE: str = "
+The Claude app also lets Claude sessions elsewhere, such as threads in the cloud, use what is installed in it. A Yes for an app covers them too."
 
 fn connect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if args.len() != 1 || (args[0] != "claude-code" && args[0] != "claude-app") { return explain(CONNECT_USAGE, 2) }
@@ -25,6 +26,8 @@ fn connect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs,
     if code && claude.is_empty() { return explain("The command claude was not found. Install Claude Code first: https://code.claude.com/docs", 1) }
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { return explain("A person must run this in a terminal, because it asks a question.", 2) }
     std.sys.Stdio.eprintln(CONNECT_NOTICE)
+    if !code { std.sys.Stdio.eprintln(CONNECT_APP_NOTICE) }
+    std.sys.Stdio.eprintln("\nType yes to go on:")
     let line = std.bytes.Bytes.new()
     let _ = std.sys.Stdio.read_in_max(mut line, 100) ?? 0
     if std.text.lower(std.text.trim(line.to_str() ?? "")) != "yes" { return explain("Nothing was changed.", 1) }

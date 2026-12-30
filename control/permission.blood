@@ -151,7 +151,7 @@ pub fn enter(folder: str, subject: Subject, ticket: Ticket, mut note: usage.Deed
         let whom = ""
         if note.caller is .Some(c) {
             whom = " for $c"
-            detail = "The text in its windows and the names in its menus go to ${receiver(c)}. $detail"
+            detail = "The text in its windows and the names in its menus go to ${receiver(c)}.${also_covers(c)} $detail"
         }
         let answer = ask_user("Allow Blood Drive to use ${app_name(holder.program)}$whom?", detail, ticket)
         note.app_answer = .Some(answer.clone())
@@ -179,6 +179,9 @@ fn closed(program: str) -> Fault { Fault { code: "blocked_app", message: "An ass
 
 /// Who gets the text, in words for the question. The name is what the assistant's program says it is.
 fn receiver(caller: str) -> str { if caller == "Claude" || caller.starts_with("Claude ") { "$caller, and so to Anthropic" } else { "$caller and the company behind it" } }
+
+/// The Claude app passes these tools on to Claude's threads in the cloud, under its own name. So nobody can tell them apart.
+fn also_covers(caller: str) -> str { if caller == "Claude" { " This also covers Claude sessions elsewhere that reach this Mac through the Claude app." } else { "" } }
 
 fn blocked(program: str) -> Fault { Fault { code: "blocked_app", message: "${app_name(program)} is on the list of apps that Blood Drive never touches. Only you can change that, in the settings." } }
 

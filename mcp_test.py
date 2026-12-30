@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests `blood-drive mcp`, the way in for AI assistants, against the background server with a fake Mac behind it.
 It needs no permission, no assistant and no network, and presses nothing. Run ./mcp_test.py [TEST...]"""
-import json, os, select, subprocess, sys, time
+import json, os, pty, select, subprocess, sys, time
 
 wanted = sys.argv[1:]
 from control_test import Server, lines, make_apps, save, tool
@@ -383,6 +383,36 @@ def test_the_socket_checks_the_name_of_an_assistant(s):
     for name in ("", " x", "a”b", "a\nb", "x" * 41, "é"):
         assert c.ask(1, "list", pid=1, caller=name)["error"]["code"] == "bad_request", name
     assert c.ask(1, "ping", caller="x")["error"]["code"] == "bad_request"
+
+
+def test_a_yes_for_the_claude_app_says_whom_it_covers(s):
+    # Claude threads in the cloud come through the Claude app, with the same name. Claude Code has a name of its own.
+    more = " This also covers Claude sessions elsewhere that reach this Mac through the Claude app. "
+    with_screen(s)
+    for name, covers in (("claude-ai", True), ("claude-code", False)):
+        a = Assistant(s, name=name)
+        assert not a.use("read_window", pid=1)[1]
+        assert (more in lines(s, ".questions")[-1]) == covers, lines(s, ".questions")
+        a.end()
+
+
+def test_connect_says_whom_a_yes_covers(s):
+    claude = s.dir + "/bin/claude"
+    os.makedirs(s.dir + "/bin")
+    open(claude, "w").write("#!/bin/sh\nexit 1\n")
+    os.chmod(claude, 0o755)
+    for what, covers in (("claude-app", True), ("claude-code", False)):
+        ours, theirs = pty.openpty()
+        p = subprocess.Popen([tool, "connect", what], env={**s.env, "PATH": s.dir + "/bin:/usr/bin:/bin"}, stdin=theirs, stdout=theirs, stderr=theirs)
+        os.close(theirs)
+        os.write(ours, b"no\n")
+        said = ""
+        while "Nothing was changed." not in said:
+            said += os.read(ours, 4096).decode()
+        assert p.wait(timeout=5) == 1 and "Anthropic" in said
+        assert ("sessions elsewhere" in said) == covers, said
+        os.close(ours)
+    assert not os.path.exists(s.home + "/Claude extension")
 
 
 def test_connect_needs_a_person(s):

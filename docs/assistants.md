@@ -37,6 +37,10 @@ assistant, they go to the company behind it. This is different from Blood Drive'
 - Password fields are never read. Everything else in a window that has text can be, such as an open message.
 - Blood Drive asks you about each app the first time that an assistant wants it, and names the assistant. The Yes that
   you gave Blood Drive for your own use does not count here. A Yes for Claude Code does not count for the Claude app.
+- **A Yes for the Claude app also covers Claude sessions elsewhere,** such as threads in the cloud that are linked to this Mac. With the
+  extension installed, they can use these tools through the app, under the same name, "Claude". Blood Drive can't tell them apart. The question
+  says so. Questions still appear on this Mac, so somebody must be there to answer them. This was tried once, with Calculator: it was allowed
+  before, so nothing was asked.
 - `blood-drive apps` shows these apps, and `blood-drive apps forget com.apple.Notes` takes every Yes for an app back.
 - `blood-drive report sent` shows how many requests gave an assistant text, by day, while records are on.
 

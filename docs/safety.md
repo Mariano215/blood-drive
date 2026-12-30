@@ -73,7 +73,8 @@ has these names in one place.
 ### AI assistants
 
 A request can say that it is for an AI assistant, such as Claude Code. Then that assistant needs its own Yes for each app, in
-`allowed-for-assistants.json`, and the question says where the text goes. Apps in which an assistant could approve itself or run
+`allowed-for-assistants.json`, and the question says where the text goes. For the Claude app,
+it also says that a Yes covers Claude sessions elsewhere that come through that app. Apps in which an assistant could approve itself or run
 commands are refused. `ASSISTANT_APPS` in `control/permission.blood` has them. All apps on the built-in never-touch list are refused too,
 also those in `unblocked_apps`. See [assistants](assistants.md).
 
