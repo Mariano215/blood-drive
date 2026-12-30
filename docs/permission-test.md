@@ -26,8 +26,7 @@ The installed Blood Drive keeps its permission and settings.
 Then `clean`, and the person removes Blood Drive Test from the pages in System Settings.
 
 This tests an Apple Development certificate. A Developer ID certificate has another requirement, but it works the same way:
-it names the team and the identifier, not the file. The permission worked with the signed 0.2.1, see below. Steps 5 to 7, the update,
-still need one try with real releases.
+it names the team and the identifier, not the file. The permission and the update worked with the real releases, see below.
 
 ## Results
 
@@ -42,6 +41,9 @@ December 29, 2026, macOS 27.2, Apple Development certificate:
 
 December 29, 2026, macOS 27.2, Developer ID certificate, the real version 0.2.1: one permission covered the inner app, without a restart by
 hand, and pressing buttons in Calculator by voice worked.
+
+December 30, 2026, macOS 27.3.1, Developer ID certificate: Update Now replaced the real 0.2.0 with the published 0.2.1. macOS asked for no
+permission again, and Calculator showed 42 by voice right after.
 
 ## What can disturb
 
