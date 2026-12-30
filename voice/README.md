@@ -57,7 +57,8 @@ Opening the app, also while it runs, shows a small window with Start Talking and
 
 Once a day, and with Check now in Settings, the app asks GitHub for the number of the newest version. It sends nothing
 about how you use it, but GitHub sees your internet address. If there is a newer version, Settings and the small window
-say so and can open its web page. The app never downloads or installs it. `BloodVoice set check-updates off` or the
+say so and can open its web page. An app that you build here never downloads or installs it. The one app that
+`package.sh` makes does, after one click. See [docs/release.md](../docs/release.md). `BloodVoice set check-updates off` or the
 switch in Settings turns the daily check off. There is no daily check during a talk.
 The microphone is on only between Start Talking and Stop Talking, and the icon is then a red microphone.
 An hourglass means that it doesn't listen yet, and a heartbeat tells you when it does. The app loads the speech models

@@ -49,6 +49,7 @@ request stops.
 | `{"id":3,"op":"stop"}` | Stops everything that arrived before it, from every connection. |
 | `{"id":4,"op":"ping"}` | Answers at once. |
 | `{"id":5,"op":"quit"}` | Does what `stop` does, then ends the app. |
+| `{"id":6,"op":"quit_idle"}` | Ends the app if nothing runs or waits and no task is open. Otherwise the error is `busy`, and nothing changes. |
 | `{"id":6,"op":"record","call":{...}}` | Adds what a model call used. See [usage](usage.md). |
 | `{"id":7,"op":"allow","call":{...}}` | Asks if a model call may start under the user's limits. |
 | `{"id":8,"op":"usage"}` | Gives the usage of today and this month. |
@@ -112,7 +113,7 @@ key events, so an app may show the text but not act on it.
 {"id":3,"ok":true,"cancelled":4}
 {"id":4,"ok":true,"changed":false}
 {"id":5,"ok":true,"pid":123}
-{"id":4,"ok":true,"features":["apps","reports","session","submit","search","watch"]}
+{"id":4,"ok":true,"features":["apps","reports","session","submit","search","watch","quit_idle"]}
 {"id":10,"ok":true,"changed":true}
 {"id":1,"ok":false,"pressed":1,"error":{"code":"not_found","message":"No button has that name."}}
 ```
@@ -138,7 +139,7 @@ key events, so an app may show the text but not act on it.
 |---|---|
 | `bad_request` | The line is not exactly one of the requests above. Unknown fields are refused too. |
 | `too_large` | The line has more than 65,536 bytes. The server closes the connection. |
-| `busy` | 1,024 requests are already waiting. |
+| `busy` | 1,024 requests are already waiting, or `quit_idle` came at a bad moment. |
 | `stopped` | A `stop` or `quit` ended this request. |
 | `not_trusted` | macOS does not let Blood Drive control this app, or any app. The message names the page in System Settings. An app that `open` started stays open. |
 | `no_window` | The app has no window, or the screen is locked. |

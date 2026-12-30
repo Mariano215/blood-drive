@@ -1,4 +1,5 @@
 import Foundation
+import KokoroTTS
 
 let usage = """
     usage: BloodVoice [COMMAND] [--SETTING VALUE ...]
@@ -10,6 +11,7 @@ let usage = """
       models                list the models that Ollama has
       voices                list the voices for local mode
       bench COUNT           measure the answer and the interruption, without sound
+      parts                 see if the downloaded app has all its files
     settings: \(Settings.names.joined(separator: ", "))
     """
 
@@ -42,6 +44,7 @@ func run(_ arguments: [String]) async throws {
     case ("set", 3): try Settings.save(words[1], words[2])
     case ("models", 1): try await Chat.models().forEach { print($0) }
     case ("voices", 1): try await LocalVoice.names().forEach { print($0) }
+    case ("parts", 1): try checkParts()
     case ("echo", 1): try await echoTest { try makeEngine(settings, $0, PracticeControl()) }
     case ("bench", 2):
         guard let count = Int(words[1]), (1...50).contains(count), settings.mode != .text else {
@@ -87,5 +90,24 @@ func type(_ settings: Settings) async throws {
         guard let line = readLine(), !line.isEmpty else { return }
         _ = try await chat.reply(to: line, say: { print($0, terminator: ""); fflush(stdout) }, act: { runTool($0, $1, said: $2, control: control) })
         print()
+    }
+}
+
+/// package.sh runs this, because a voice that misses its files ends the whole program at its first word.
+func checkParts() throws {
+    let name = "Qwen3Speech_KokoroTTS.bundle"
+    guard let found = Bundle(path: "/nowhere/\(name)"), found.bundleURL.resolvingSymlinksInPath().path.hasPrefix(Bundle.main.bundleURL.resolvingSymlinksInPath().path + "/") else {
+        throw Problem("\(name) is not in this app.")
+    }
+    // Every sound gets a number of its own, so that the answer shows if the library used the list.
+    let vocab = Dictionary(uniqueKeysWithValues: zip((32...0x2FF).compactMap { UnicodeScalar($0).map { String(Character($0)) } }, 3...))
+    let phonemizer = KokoroPhonemizer(vocab: vocab)
+    for (language, word) in [("fr", "bonjour"), ("pt", "obrigado"), ("hi", "नमस्ते")] {
+        guard let file = found.url(forResource: "dict_\(language)", withExtension: "json"),
+              let sounds = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: file))[word],
+              phonemizer.tokenize(word, language: language).dropFirst().dropLast() == sounds.compactMap({ vocab[String($0)] })[...] else {
+            throw Problem("The list of words for \(language) does not work.")
+        }
+        print("\(language): \(word) is \(sounds)")
     }
 }

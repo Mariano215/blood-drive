@@ -327,6 +327,13 @@ fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>
         }
         .Stop => stop(mut s, key, id, counts, limit, draining),
         .Quit => { s.quitting = true; stop(mut s, key, id, counts, limit, draining) }
+        .QuitIdle => {
+            // What the others already sent came first.
+            if !draining { drain_others(mut s, key, counts, limit) }
+            if s.running.is_some() || !s.queue.is_empty() || !s.waiting.is_empty() || s.clients.any({ c => c.task.is_some() }) {
+                send(mut s, key, encode(Reply.failed(.Some(id), "busy", "Something runs or waits.")), limit)
+            } else { s.quitting = true; stop(mut s, key, id, counts, limit, draining) }
+        }
         .Count { ask } => {
             if counts.try_send(UsageJob { client: key, id: id, ask: move ask }).is_err() {
                 send(mut s, key, encode(Reply.failed(.Some(id), "busy", "Too many requests are waiting.")), limit)
@@ -344,15 +351,18 @@ fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>
     }
 }
 
+/// Reads what the other clients have sent up to now.
+fn drain_others(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Poll } {
+    let others = s.clients.map { c => c.key }
+    for other in others {
+        if other != key { read_client(mut s, other, counts, limit, true) }
+    }
+}
+
 /// Cancels every request that arrived before this one. The reply waits for the running job.
 fn stop(mut s: State, key: u64, id: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, draining: bool) needs { std.sys.Net, std.sys.Poll } {
     // Requests that other clients already sent also came before the stop.
-    if !draining {
-        let others = s.clients.map { c => c.key }
-        for other in others {
-            if other != key { read_client(mut s, other, counts, limit, true) }
-        }
-    }
+    if !draining { drain_others(mut s, key, counts, limit) }
     raise(limit, s.last_number)
     end_tasks(mut s, limit)
     let cancelled = std.mem.take(mut s.queue)

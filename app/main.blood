@@ -3,6 +3,7 @@
 /// blood_drive PID press NAME...    presses the buttons with those names, in order
 /// blood_drive open APP             opens an installed app, or brings it forward
 /// blood_drive PID COMMAND ...      the other commands are in docs/protocol.md
+/// blood_drive allowed              exit status 0 if macOS lets it control apps, and 1 if not
 /// blood_drive serve                stays in the background and serves the control socket
 ///
 /// Without arguments and with BLOOD_DRIVE_STATUS, as from run.sh, it lists the controls in the front window.
@@ -130,6 +131,7 @@ fn fault(e: mac_desktop.Error, program: str) -> control.Fault needs { std.sys.Fs
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "allowed" { return provide { mac_desktop.Sys } { if mac_desktop.allowed() { 0 } else { 1 } } }
     let home = std.sys.Env.var("HOME") ?? ""
     if control.serves(args, std.sys.Env.var("BLOOD_DRIVE_STATUS") ?? "") {
         return provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Clock.Live, mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, Desktop(home), Question } {

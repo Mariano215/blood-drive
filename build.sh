@@ -12,7 +12,7 @@ mkdir -p "$app/MacOS" "$app/Resources"
 cp design/brand/AppIcon.icns "$app/Resources/"
 "$HOME/.blood/bin/blood" build blood_drive.main -o "$app/MacOS/blood_drive"
 "$HOME/.blood/bin/blood" build client.main -o build/blood-drive
-swiftc -O claude/main.swift -o "$app/MacOS/blood-drive-claude"
+swiftc -O -target "$(uname -m)-apple-macos15.0" claude/main.swift -o "$app/MacOS/blood-drive-claude"
 cat > "$app/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -1,4 +1,5 @@
 import AppKit
+import Packaged
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -93,6 +94,9 @@ final class SettingsModel: ObservableObject {
     @Published var updateNote = ""
     @Published var checking = false
     @Published var sample = Sample.none
+    /// Only the downloaded app needs this. install.sh does it for a source build.
+    private let command = OneApp.current.map { TerminalCommand($0) }
+    @Published var commandState = OneApp.current.map { TerminalCommand($0).state }
     enum Sample { case none, loading, playing }
     private var playing: Task<Void, Never>?
     private var loaded: LocalVoice?
@@ -127,6 +131,11 @@ final class SettingsModel: ObservableObject {
         checking = false
     }
 
+    func getUpdate() {
+        guard OneApp.current != nil, ProcessInfo.processInfo.environment[Updates.asks] != nil else { NSWorkspace.shared.open(Updates.page); return }
+        print(Updates.request)
+    }
+
     func choice(_ name: String, _ value: @escaping (Settings) -> String) -> Binding<String> {
         Binding(get: { value(self.settings) }, set: { self.set(name, $0) })
     }
@@ -155,6 +164,34 @@ final class SettingsModel: ObservableObject {
                 allowed = AppRules.allowed()
             } catch { note = "\(error)" }
         }
+    }
+
+    /// Only the app that opened this window can do it.
+    @Published var hasOld = OldInstall.found != nil && ProcessInfo.processInfo.environment[Updates.asks] != nil
+
+    func replaceOld() {
+        guard OldOffer.confirm() else { return }
+        print(OldOffer.request)
+        // It takes a few seconds.
+        Task {
+            for _ in 0..<60 where hasOld {
+                try? await Task.sleep(for: .milliseconds(500))
+                hasOld = OldInstall.found != nil
+            }
+        }
+    }
+
+    /// Changes files only after a click on the question that names them.
+    func setUpCommand() {
+        guard let command else { return }
+        let alert = NSAlert()
+        alert.messageText = "Set up the blood-drive command?"
+        alert.informativeText = command.plan
+        alert.addButton(withTitle: "Set Up")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do { try command.setUp() } catch { note = "\(error)" }
+        commandState = command.state
     }
 
     func chooseBlocked() {
@@ -223,6 +260,11 @@ struct SettingsView: View {
     var body: some View {
         Form {
             UpdateNotice(model: model)
+            if model.hasOld {
+                Section {
+                    LabeledContent("The Blood Drive that you built yourself is still here") { Button("Replace…") { model.replaceOld() } }
+                }
+            }
             Section {
                 Picker("Talk with", selection: model.choice("mode") { $0.mode.rawValue }) {
                     Text("Voice on this Mac").tag("local")
@@ -294,6 +336,19 @@ struct SettingsView: View {
             } footer: {
                 caption("One heartbeat when it starts to listen, and another when the microphone goes off.")
             }
+            if let state = model.commandState {
+                Section {
+                    LabeledContent("Command in Terminal") {
+                        switch state {
+                        case .missing: Button("Set Up…") { model.setUpCommand() }
+                        case .ready: Text("blood-drive")
+                        case .taken: Text("Another file has this name")
+                        }
+                    }
+                } footer: {
+                    caption(state == .ready ? "Open a new Terminal window to use it." : "With it you can also control your apps by typing. You don't need it to talk.")
+                }
+            }
             Section {} footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     if !model.note.isEmpty { Text(model.note).foregroundStyle(.red) }
@@ -317,7 +372,7 @@ private struct UpdateNotice: View {
 
     var body: some View {
         if let newer = model.newer {
-            Section { LabeledContent("Version \(newer) is available") { Button("Get the update") { NSWorkspace.shared.open(Updates.page) } } }
+            Section { LabeledContent("Version \(newer) is available") { Button(Updates.button) { model.getUpdate() } } }
         }
     }
 }

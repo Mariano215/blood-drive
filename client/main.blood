@@ -6,7 +6,7 @@
 /// blood-drive usage ...                shows what model calls cost, see usage.blood
 /// blood-drive report ... | apps ...    shows the records and the allowed apps, see report.blood
 ///
-/// Talks to the background app, and starts it if it does not run. The app must be beside this
+/// Talks to the background app, and starts it if it does not run. The app must be beside or around this
 /// program, or BLOOD_DRIVE_APP must name it. Exit status 70 means there was no result.
 namespace client
 
@@ -89,8 +89,21 @@ fn app_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
         let .Some(raw) = std.os.argv0_bytes() else { return .None }
         let name = raw.to_str()?
         let program = if name.contains("/") { name } else { std.sys.which(name, .AllowScripts) ?? "" }
-        .Some(std.path.join(std.path.parent(std.sys.Fs.resolve(program)?)?, "Blood Drive.app"))
+        .Some(app_of(std.path.parent(std.sys.Fs.resolve(program)?)?))
     } catch { std.sys.IoError { .. } | std.NotFound { .. } | std.Malformed { .. } => .None }
+}
+
+/// The app for a command in this folder: the downloaded app has the command inside, and a source build has it beside the app.
+fn app_of(folder: str) -> str {
+    let inside = ".app/Contents/Helpers"
+    if folder.ends_with(inside) { folder[0..folder.len() - inside.len() + 4].clone() } else { std.path.join(folder, "Blood Drive.app") }
+}
+
+/// The helper for Claude, which is in another folder in a downloaded app.
+fn helper_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let app = app_path() ?? ""
+    let inside = std.path.join(app, "Contents/Helpers/${brain.HELPER}")
+    if std.sys.Fs.exists(inside) ?? false { inside } else { std.path.join(app, "Contents/MacOS/${brain.HELPER}") }
 }
 
 fn explain(message: str, code: u8) -> u8 needs { std.sys.Stdio } {

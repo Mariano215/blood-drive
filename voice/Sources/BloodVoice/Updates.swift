@@ -1,8 +1,13 @@
 import Foundation
+import Packaged
 
-/// Tells the user about a newer version. It only asks GitHub for the number of the newest one:
-/// it never downloads or runs anything, and the user gets the update from the web page.
+/// Tells the user about a newer version. It only asks GitHub for the number of the newest one: it never downloads or
+/// runs anything. After a click, the downloaded app updates itself, see OneClick.swift. With a source build, the
+/// click opens the web page.
 enum Updates {
+    static let button = OneApp.current == nil ? "Get the update" : "Update Now"
+    /// How the Settings window asks the app for the update: this line, if the app set this variable.
+    static let request = "install the update", asks = "BLOOD_VOICE_CAN_UPDATE"
     private static let repository = "Mariano215/blood-drive"
     /// Built here, because an address in the answer could lead anywhere.
     static let page = URL(string: "https://github.com/\(repository)/releases/latest")!

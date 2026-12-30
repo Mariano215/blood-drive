@@ -1,0 +1,7 @@
+namespace client
+
+test "the app is around the command in a download, and beside it in a source build" {
+    assert app_of("/Applications/Blood Drive.app/Contents/Helpers") == "/Applications/Blood Drive.app"
+    assert app_of("/Applications/Blood Drive") == "/Applications/Blood Drive/Blood Drive.app"
+    assert app_of("/tmp/a b/build") == "/tmp/a b/build/Blood Drive.app"
+}

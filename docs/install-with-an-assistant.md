@@ -1,11 +1,20 @@
 # Install Blood Drive with a coding assistant
 
-A coding assistant that can run commands on your Mac, such as Claude Code or Codex, can install Blood Drive for you.
-Download this repository, open the assistant in its folder, and paste this:
+**Most people don't need this page.** Download the ready-made app from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest), drag it to Applications and open it. The [README](../README.md#install) has the steps.
+
+This page is for building Blood Drive from source. A coding assistant that can run commands on your Mac, such as Claude Code or Codex, can do that for you.
+Get the code, open the assistant in its folder, and paste this:
 
 > Install Blood Drive from this folder. Read `docs/install-with-an-assistant.md` and `install.sh` before you run anything, and follow the rules in that document. Start with `./install.sh --check` and tell me what is missing. Ask me before each download. I give the permissions myself.
 
 ## Rules for the assistant
+
+Before you start:
+
+- Tell the person about the ready-made download, and ask if they still want to build from source. If they choose the download, give them the link and the steps in the README. Don't download, open or install it for them.
+- If `/Applications/Blood Drive.app` exists, they already have the download. Stop and ask. Both together only confuse.
+
+Then:
 
 1. Read `install.sh` before you run it. Tell the person in a few sentences what it will change.
 2. Run `./install.sh --check` first. It changes nothing. Show the person everything that is missing.
@@ -14,7 +23,7 @@ Download this repository, open the assistant in its folder, and paste this:
    | Download | Option |
    |---|---|
    | Blood, the compiler: blood-lang.org, about 140 MB | `--install-blood` |
-   | Source packages for the voice app: github.com, about 420 MB | `--voice` |
+   | Source packages for the voice app: github.com, about 480 MB | `--voice` |
    | AI model gemma4:e4b-mlx: ollama.com, about 9.5 GB | `--get-model` |
 
    The person installs Xcode and Ollama. Give them the link that the check prints.

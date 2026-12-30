@@ -127,6 +127,11 @@ final class Chat {
                 if name == "press_buttons" { mustPress = false; reminder = [] }
                 if result.hasPrefix(PracticeControl.mark) { practiced = true }
                 add(["role": "tool", "tool_name": name, "content": result])
+                if let text = Permission.sentence(in: result) {
+                    say(text)
+                    add(["role": "assistant", "content": text])
+                    return true
+                }
             }
             try Task.checkCancellation()
         }

@@ -22,8 +22,12 @@ STANDINS = {
     # blood build ENTRY -o FILE
     "blood": 'echo "blood $2" >> "$T/log"; [ ! -e "$T/no-build" ] || { echo "error: this is refused"; exit 1; }; rm -f "$4"\n'
              'case "$2" in client.main) cp "$T/client" "$4" ;; *) if [ -e "$T/no-start" ]; then cp /usr/bin/false "$4"; else cp "$T/server" "$4"; fi ;; esac',
-    "swiftc": 'cp /usr/bin/true "$4"',
-    "swift": 'echo "swift $*" >> "$T/log"; [ ! -e "$T/no-voice-build" ] || exit 1; mkdir -p .build/release .build/checkouts; cp "$T/sleeper" .build/release/BloodVoice; cp "$T/sleeper" .build/release/Fang',
+    "swiftc": 'for out in "$@"; do :; done; cp /usr/bin/true "$out"',
+    "swift": 'echo "swift $*" >> "$T/log"; [ ! -e "$T/no-voice-build" ] || exit 1; mkdir -p .build/release .build/checkouts; cp "$T/sleeper" .build/release/BloodVoice; cp "$T/sleeper" .build/release/Fang\n'
+             'f=.build/release/Sparkle.framework; b=$f/Versions/B; mkdir -p $b/Resources $b/Updater.app/Contents/MacOS; ln -sfn B $f/Versions/Current; ln -sfn Versions/Current/Sparkle $f/Sparkle; ln -sfn Versions/Current/Resources $f/Resources\n'
+             'for p in Sparkle Autoupdate Updater.app/Contents/MacOS/Updater; do cp "$T/sleeper" $b/$p; done\n'
+             'plutil -create xml1 $b/Resources/Info.plist; plutil -insert CFBundleExecutable -string Sparkle $b/Resources/Info.plist; plutil -insert CFBundleIdentifier -string local.blood-drive-test.sparkle $b/Resources/Info.plist\n'
+             'plutil -create xml1 $b/Updater.app/Contents/Info.plist; plutil -insert CFBundleExecutable -string Updater $b/Updater.app/Contents/Info.plist; plutil -insert CFBundleIdentifier -string local.blood-drive-test.updater $b/Updater.app/Contents/Info.plist',
     # The real one starts an app outside the terminal's session.
     "open": 'trap "" HUP; echo "open $*" >> "$T/log"; [ "$1" != -g ] || shift\n'
             'case "$1" in *Voice.app) "$1/Contents/MacOS/BloodVoice" > /dev/null 2>&1 & ;; *.app) "$1/Contents/MacOS/blood_drive" > /dev/null 2>&1 & ;; esac',

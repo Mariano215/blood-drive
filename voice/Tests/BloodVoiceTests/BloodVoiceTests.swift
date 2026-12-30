@@ -51,6 +51,7 @@ final class BloodVoiceTests: XCTestCase {
                 model.settings.mode = mode
                 let window = SettingsWindow.make(model, page: mode == .text ? .safety : mode == .gemini ? .reports : .talk)
                 window.appearance = NSAppearance(named: look)
+                if mode == .local { (model.hasOld, model.commandState) = (true, .missing) }
                 if mode == .gemini {
                     model.reports = Reports(
                         actions: [.init(id: 0, when: "Dec 29, 2026 at 9:12 AM", what: "Press Send in Mail", result: "You said no"),
@@ -313,15 +314,18 @@ final class BloodVoiceTests: XCTestCase {
             @objc func flip() { got.append("flip") }
             @objc func settings() { got.append("settings") }
             @objc func update() { got.append("update") }
+            @objc func replace() { got.append("replace") }
+            @objc func keep() { got.append("keep") }
         }
         _ = NSApplication.shared
-        let clicks = Clicks(), front = FrontWindow(clicks, startStop: #selector(Clicks.flip), settings: #selector(Clicks.settings), update: #selector(Clicks.update))
+        let clicks = Clicks(), front = FrontWindow(clicks, startStop: #selector(Clicks.flip), settings: #selector(Clicks.settings), update: #selector(Clicks.update), replace: #selector(Clicks.replace), keep: #selector(Clicks.keep))
         func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
         let all = views(try XCTUnwrap(front.window.contentView)), buttons = all.compactMap { $0 as? NSButton }
         for state in [VoiceApp.State.off, .starting, .on] {
             for (loading, newer) in [(false, nil), (true, Updates.Version("0.2.0"))] {
                 let words = VoiceApp.words(state, Settings(), loading: loading)
-                front.show(words.note, words.button, words.canPress, listens: state == .on, update: newer)
+                front.show(words.note, words.button, words.canPress, listens: state == .on, update: newer, old: loading)
+                XCTAssertEqual(all.contains { !$0.isHiddenOrHasHiddenAncestor && ($0 as? NSTextField)?.stringValue == OldOffer.text }, loading, "it stays until the person decides")
                 let shown = all.filter { !$0.isHiddenOrHasHiddenAncestor }.compactMap { $0 as? NSTextField }.map(\.stringValue)
                 XCTAssertEqual(shown.contains("Version 0.2.0 is available"), newer != nil)
                 XCTAssertEqual(shown.contains(FrontWindow.staysOn), state == .on)
@@ -332,10 +336,10 @@ final class BloodVoiceTests: XCTestCase {
             }
         }
         buttons.forEach { $0.performClick(nil) }
-        XCTAssertEqual(clicks.got.sorted(), ["flip", "settings", "update"])
+        XCTAssertEqual(clicks.got.sorted(), ["flip", "keep", "replace", "settings", "update"])
         if let folder = ProcessInfo.processInfo.environment["BLOOD_VOICE_PICTURES"], let view = front.window.contentView?.superview {
             let words = VoiceApp.words(.on, Settings())
-            front.show(words.note, words.button, words.canPress, listens: true, update: Updates.Version("0.2.0"))
+            front.show(words.note, words.button, words.canPress, listens: true, update: Updates.Version("0.2.0"), old: true)
             let picture = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
             view.cacheDisplay(in: view.bounds, to: picture)
             try picture.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder + "/front.png"))
@@ -850,12 +854,156 @@ final class BloodVoiceTests: XCTestCase {
     }
 
     func testNoSecondTryWhenOnlyTheUserCanHelp() throws {
-        for (code, final) in [("declined", true), ("not_trusted", true), ("blocked_app", true), ("bad_settings", true), ("not_found", false), ("timeout", false)] {
+        for (code, final) in [("declined", true), ("blocked_app", true), ("bad_settings", true), ("not_found", false), ("timeout", false)] {
             let path = try standIn(connections: 2, forever: true) { _ in #"{"id":1,"ok":false,"pressed":0,"error":{"code":"\#(code)","message":"No."}}"# }
             let control = try SocketControl(path: path, target: { 1 })
             XCTAssertEqual(control.open("Notes"), final ? "error: No. Do not try again." : "error: No.", code)
             XCTAssertEqual(control.press(["5"]).contains("Do not try again."), final, code)
         }
+    }
+
+    private func mac(_ major: Int, _ minor: Int) -> OperatingSystemVersion { OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 0) }
+
+    func testARefusalByMacOSSaysWhatIsMissing() throws {
+        let path = try standIn(connections: 2, forever: true) { _ in #"{"id":1,"ok":false,"pressed":0,"error":{"code":"not_trusted","message":"No."}}"# }
+        let control = try SocketControl(path: path, target: { 1 })
+        // Without the window, as in a source build.
+        let alone = try XCTUnwrap(Permission.sentence(in: control.open("Notes")))
+        XCTAssertTrue(alone.hasPrefix("macOS doesn't let me use Notes yet. Allow Blood Drive in System Settings") && alone.hasSuffix("open it again."), alone)
+        var apps: [String] = []
+        control.refused = { apps.append($0) }
+        XCTAssertEqual(Permission.sentence(in: control.open("Notes")), "macOS doesn't let me use Notes yet. The window on your screen shows what to allow.")
+        XCTAssertEqual(Permission.sentence(in: control.press(["5"])), "macOS doesn't let me use Calculator yet. The window on your screen shows what to allow.")
+        XCTAssertEqual(apps, ["Notes", "Calculator"])
+        XCTAssertTrue(control.open("Notes").hasPrefix("error") && control.open("Notes").contains("Do not try again."))
+        XCTAssertNil(Permission.sentence(in: "error: No. Do not try again."))
+        for (version, page) in [((15, 7), "Accessibility"), ((26, 0), "Accessibility"), ((27, 0), "Device Control and Data Access"), ((27, 2), "Device Control and Data Access"), ((27, 3), "Protection Override"), ((28, 0), "Protection Override")] {
+            XCTAssertTrue(Permission.result("Notes", shows: false, mac: mac(version.0, version.1)).contains(page), page)
+        }
+    }
+
+    func testTheRefusalIsSaidAsItIs() async throws {
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        let vague = #"{"message":{"content":"I can't control that app right now."}}"#
+        for (words, call) in [("open notes", #"{"name":"open_app","arguments":{"app":"Notes"}}"#),
+                              ("press five times eight", #"{"name":"press_buttons","arguments":{"names":["5","Multiply","8","Equals"]}}"#)] {
+            ScriptedModel.replies = [#"{"message":{"content":"","tool_calls":[{"function":\#(call)}]}}"#, vague]
+            var heard = ""
+            let result = Permission.result("Notes", shows: true)
+            let meant = try await Chat(model: "scripted", mode: .text).reply(to: words, say: { heard += $0 }, act: { _, _, _ in result })
+            XCTAssertTrue(meant)
+            XCTAssertEqual(heard, Permission.sentence(in: result))
+            XCTAssertEqual(ScriptedModel.replies, [vague], "the model is not asked for its own words")
+        }
+    }
+
+    func testTheStepsOfThePermission() {
+        // Before macOS 27.3 the answer is about every app.
+        var p = Permission(mac: mac(27, 2))
+        p.heard(allowed: true)
+        XCTAssertEqual(p.step, .hidden, "with the permission there is no window")
+        p.heard(allowed: false)
+        XCTAssertEqual(p.step, .missing)
+        p.close()
+        p.heard(allowed: false)
+        XCTAssertEqual(p.step, .hidden, "the person closed it")
+        p.refused("Notes")
+        XCTAssertEqual(p.step, .refused("Notes"))
+        p.heard(allowed: false)
+        XCTAssertEqual(p.step, .refused("Notes"))
+        p.heard(allowed: true)
+        XCTAssertEqual(p.step, .there)
+        p.heard(allowed: false)
+        XCTAssertEqual(p.step, .missing, "it was taken back")
+        // From 27.3 on, "yes" is only about some app.
+        p = Permission(mac: mac(27, 3))
+        p.refused("Notes")
+        p.heard(allowed: true)
+        XCTAssertEqual(p.step, .refused("Notes"))
+        p.worked()
+        XCTAssertEqual(p.step, .hidden)
+        p.refused("Notes")
+        p.heard(allowed: false)
+        p.heard(allowed: true)
+        XCTAssertEqual(p.step, .there)
+        XCTAssertTrue(p.words.text.contains("at least one app"))
+        XCTAssertFalse(p.words.title.contains("its permission"))
+        p.worked()
+        p.close()
+        p.reopen()
+        p.heard(allowed: false)
+        XCTAssertEqual(p.step, .missing)
+    }
+
+    /// The window is made, but never shown.
+    @MainActor func testThePermissionWindow() throws {
+        _ = NSApplication.shared
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        for version in [mac(26, 0), mac(27, 2), mac(27, 3)] {
+            var got: [String] = [], fronts = 0
+            let app = URL(fileURLWithPath: "/Applications/Blood Drive.app")
+            let w = PermissionWindow(app, Permission(mac: version), stays: 0.1, open: { got.append($0.absoluteString) }, show: { got.append($0.path) }, restart: { got.append("restart") })
+            func change(_ c: (inout Permission) -> Void) { w.change(front: { _ in fronts += 1 }, c) }
+            let all = views(try XCTUnwrap(w.window.contentView))
+            func shown() -> String { all.filter { !$0.isHiddenOrHasHiddenAncestor }.compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: " ") }
+            for (name, step) in [("missing", { $0.heard(allowed: false) }), ("refused", { $0.refused("Notes") })] as [(String, (inout Permission) -> Void)] {
+                change(step)
+                XCTAssertTrue(shown().contains(Permission.page(version)) && shown().contains("older Blood Drive"), shown())
+                w.window.layoutIfNeeded()
+                for label in all.compactMap({ $0 as? NSTextField }) where !label.isHidden {
+                    XCTAssertLessThanOrEqual(label.frame.maxX, w.window.frame.width, label.stringValue)
+                    XCTAssertGreaterThanOrEqual(label.frame.height + 1, label.sizeThatFits(NSSize(width: label.frame.width, height: 10000)).height, label.stringValue)
+                }
+                if let folder = ProcessInfo.processInfo.environment["BLOOD_VOICE_PICTURES"], let view = w.window.contentView?.superview {
+                    let picture = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                    view.cacheDisplay(in: view.bounds, to: picture)
+                    try picture.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(folder)/permission-\(name)-\(version.majorVersion).\(version.minorVersion).png"))
+                }
+            }
+            all.compactMap { $0 as? NSButton }.forEach { $0.performClick(nil) }
+            XCTAssertEqual(got.sorted(), ["/Applications/Blood Drive.app", "restart", Permission.settings.absoluteString].sorted())
+            change { $0.heard(allowed: false); $0.heard(allowed: true) }
+            XCTAssertEqual(w.permission.step, .there)
+            XCTAssertTrue(all.compactMap { $0 as? NSButton }.allSatisfy(\.isHiddenOrHasHiddenAncestor))
+            XCTAssertEqual(fronts, 3)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertEqual(w.permission.step, .hidden, "it goes away by itself")
+            XCTAssertFalse(w.window.isVisible)
+        }
+    }
+
+    func testAConnectionFollowsARestart() throws {
+        let path = NSTemporaryDirectory() + "bd-\(UUID().uuidString.prefix(8)).sock"
+        defer { unlink(path) }
+        /// Serves one connection for one request, and then ends.
+        func serve(_ name: String) {
+            unlink(path)
+            let server = socket(AF_UNIX, SOCK_STREAM, 0)
+            var address = sockaddr_un()
+            address.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(path.utf8)) }
+            _ = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(server, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+            listen(server, 4)
+            DispatchQueue.global().async {
+                let fd = accept(server, nil, nil)
+                var bytes = [UInt8](repeating: 0, count: 4096)
+                let n = read(fd, &bytes, bytes.count)
+                if n > 0 { _ = "{\"ok\":true,\"from\":\"\(name)\"}\n".withCString { write(fd, $0, strlen($0)) } }
+                close(server)
+                close(fd)
+            }
+        }
+        serve("old")
+        let line = try LineSocket(path: path)
+        XCTAssertEqual(try line.ask(["id": 1])["from"] as? String, "old")
+        usleep(100_000)
+        // The new one needs a moment to start.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { serve("new") }
+        XCTAssertEqual(try line.ask(["id": 2])["from"] as? String, "new")
+        usleep(100_000)
+        unlink(path)
+        XCTAssertThrowsError(try line.ask(["id": 3]))
     }
 
     func testMeterAllowsRefusesAndMayBeMissing() throws {
