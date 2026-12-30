@@ -51,3 +51,5 @@ All limits are in [Let Claude use Blood Drive](https://github.com/Mariano215/blo
 - The start after a restart of the Mac.
 
 This is still early software. Don't use it for anything you can't undo.
+
+SHA-256 of the disk image: `a6ae73a556223fa514ac6431b60defa341a275578ecfefe021520291bafdcb50`
