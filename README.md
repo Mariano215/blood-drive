@@ -153,6 +153,8 @@ The pages in `docs` write the command as `build/blood-drive`, which is the copy 
 
 ### Let Claude use your apps
 
+This comes with the version after 0.2.1. Version 0.2.1 does not have it.
+
 Claude Code and the Claude app can use Blood Drive as a tool. They get a window as text and press buttons by name:
 
 ```sh

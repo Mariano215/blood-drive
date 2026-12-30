@@ -5,7 +5,7 @@ as text, with the names of the buttons and fields, and presses them by name.
 
 ## Before you install it
 
-- **You need the Blood Drive app.** Get the [newest version](https://github.com/Mariano215/blood-drive/releases/latest), open it, and give it
+- **You need the Blood Drive app, in a version newer than 0.2.1.** Get the [newest version](https://github.com/Mariano215/blood-drive/releases/latest), open it, and give it
   the permission that it asks for. The plugin only starts the connector inside that app. It does not download or install anything.
 - **Text leaves your Mac.** The text in the windows that Claude works with, the names in the menus and what Claude types go to Anthropic.
 - **You say Yes to each app.** Blood Drive asks you the first time that Claude wants an app. An earlier Yes that you gave Blood Drive for your own

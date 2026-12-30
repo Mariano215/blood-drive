@@ -3,6 +3,8 @@
 Claude can work in the apps on your Mac through Blood Drive. It gets a window as text, with the names of the buttons and
 fields, and presses them by name. So it needs no screenshot for these steps.
 
+**You need a version of Blood Drive newer than 0.2.1.** Version 0.2.1 does not have this yet.
+
 This works with any assistant that can start a local MCP server ([Model Context Protocol](https://modelcontextprotocol.io)).
 
 ## Set it up
