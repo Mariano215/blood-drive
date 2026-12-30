@@ -6,7 +6,7 @@ Blood Drive is a free Mac app that presses buttons in other apps by name. Your p
 
 You can talk to it, and it talks back. Interrupt it whenever you like.
 
-> **Early software.** So far it has been tested on two Macs, mostly in Calculator. It is written in [Blood](https://github.com/anomalyco/blood), a language labeled early pre-alpha. Expect things to break, and don't use it for anything you can't undo.
+> **Early software.** So far it has been tested on two Macs, mostly in Calculator and by opening and closing apps. It is written in [Blood](https://github.com/anomalyco/blood), a language labeled early pre-alpha. Expect things to break, and don't use it for anything you can't undo.
 
 https://github.com/user-attachments/assets/a151d623-594d-411e-8e47-5e9acd5ab71c
 
@@ -26,8 +26,9 @@ Also animated, with the same AI voice. It shows typing, privacy, costs and limit
 - **Presses buttons by name.** It uses the Mac's Accessibility features, not pictures of the screen.
 - **Stays in the background.** Other programs on your Mac can send it requests through a private local socket.
 - **Follows plain English.** Type a request such as "What is 12 times 9? Use Calculator", and an AI model picks the steps: a local one, or Claude if you choose it.
-- **Asks first.** It asks before it uses an app for the first time.
-- **Asks before risky presses.** A yes or no window appears before it presses a button that looks like sending, paying, deleting or publishing.
+- **Asks first.** It asks before it uses an app for the first time. You can also add an app yourself in **Settings**, with other names that you say for it.
+- **Closes apps.** It always asks before that, because work that is not saved can be lost. It never forces an app to end.
+- **Asks before risky presses.** A yes or no window appears before it presses a button that looks like sending, paying, deleting, publishing, replacing or resetting.
 - **Talks and listens.** Voice can run on your Mac or through Google's Gemini Live. You can also just type.
 - **Shows what AI models cost.** You can see today and this month, and set a limit.
 
@@ -40,7 +41,7 @@ Also animated, with the same AI voice. It shows typing, privacy, costs and limit
 
 ## Install
 
-1. Download `Blood-Drive-0.3.1.dmg` from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest). It is about 8 MB.
+1. Download `Blood-Drive-0.4.0.dmg` from the [newest release](https://github.com/Mariano215/blood-drive/releases/latest). It is about 8 MB.
 2. Open it, drag **Blood Drive** to **Applications**, and open it from there. Apple has checked the app for malicious software. macOS can still ask if you want to open an app from the internet.
 3. A window shows how to give Blood Drive its permission, and opens the right page. Only you can give it. More is [below](#give-the-permission).
 4. For plain English requests and local voice, install Ollama, open it once, and get the AI model (about 9.5 GB):
@@ -55,8 +56,10 @@ A small window opens with **Start Talking** and **Settings**, and an icon appear
 
 - On one Mac with macOS 27.2, version 0.2.1 of the download noticed its new permission by itself, and then pressed buttons in Calculator by voice.
 - On another Mac with macOS 27.3.1, the unpublished version 0.2.0 pressed buttons in Calculator by voice, but only after a restart of Blood Drive by hand. An update to 0.2.1 with **Update Now** then kept the permissions, and Calculator worked by voice right after.
+- On the first Mac, now with macOS 27.3.1, test copies of 0.4.0 opened Comfy Desktop and DaVinci Resolve, closed both of them, Xcode and Calculator after a question, and worked out 20 percent of 5400 in Calculator, all by voice.
+- On the same Mac, the signed 0.4.0 was installed over 0.3.0 by hand. Then **Connect…** added it to the Claude app, and Claude worked out 6 times 7 in Calculator.
 
-**Not tested yet:** **Update Now** from 0.2.1 to 0.3.0, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
+**Not tested yet:** an update to 0.4.0 with **Update Now**, **Connect…** for Claude Code in **Settings > Claude**, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
 
 ### If you have version 0.1
 
@@ -97,7 +100,7 @@ If an older Blood Drive is in the list, remove it with **−** first, then add t
 
 On macOS 27.3 or later, macOS only says that Blood Drive may use at least one app, not which. If it refuses an app, the window comes back and names that app.
 
-With any of these choices, Blood Drive itself asks before it uses an app for the first time. By default, it leaves password managers, banking apps it knows, terminals and System Settings alone.
+With any of these choices, Blood Drive itself asks before it uses an app for the first time. By default, it leaves password managers, banking apps it knows, terminals and System Settings alone. You can allow one of these for yourself in **Settings > Safety and Privacy**, after a warning. AI assistants and cloud models can never use them.
 
 ### Update or remove it
 
@@ -105,8 +108,8 @@ To update, click **Update Now** when the app shows a new version. See [Updates](
 
 To remove Blood Drive:
 
-1. Run `"/Applications/Blood Drive.app/Contents/Helpers/blood-drive" quit` in Terminal, and choose **Quit Voice** in the menu bar.
-2. Move `/Applications/Blood Drive.app` to the Trash, and remove its entries in System Settings. If you set up the command, also delete the link `~/.local/bin/blood-drive`, and the lines from `# >>> Blood Drive >>>` to `# <<< Blood Drive <<<` in `~/.zshrc`.
+1. Choose **Quit Blood Drive** in the menu bar. It ends all parts of the app. If a task still runs, it asks first.
+2. Move `/Applications/Blood Drive.app` to the Trash, and remove its entries in System Settings. If you had version 0.1, also delete `~/Library/LaunchAgents/local.blood-drive.start.plist`, which opens Blood Drive at login. If you set up the command, also delete the link `~/.local/bin/blood-drive`, and the lines from `# >>> Blood Drive >>>` to `# <<< Blood Drive <<<` in `~/.zshrc`.
 3. Your settings and records are in `~/Library/Application Support/Blood Drive`. Delete that folder too if you don't want to keep them. API keys are in your Keychain, under names that begin with `blood-drive`.
 
 ### What the permission means
@@ -116,6 +119,8 @@ With it, Blood Drive can read and press controls in your other apps, through mac
 ```sh
 blood-drive quit
 ```
+
+**Quit Blood Drive** in the menu bar does that too, and also ends the voice app. A program that you connected, such as Claude Code, starts the background part again when it needs it, without the voice app and the microphone. Quitting does not turn off a start at login.
 
 ## Try it
 
@@ -152,7 +157,7 @@ It lists each step, including the buttons it presses, and should end with 108. T
 
 Requests have worked in real tests in Calculator and TextEdit. More is in [docs/brain.md](docs/brain.md).
 
-You can choose Claude for typed requests instead, with your own Anthropic API key. Then your request, the text in the window and the names in the menus go to Anthropic at each step, and Anthropic charges for it. Blood Drive asks you once before that. Voice can't use Claude yet. The setup is in [docs/brain.md](docs/brain.md#claude).
+You can choose Claude for typed requests instead, with your own Anthropic API key. Then your request, the text in the window and the names in the menus go to Anthropic at each step, and Anthropic charges for it. Blood Drive asks you once before that. Claude then has the same limits as an [assistant](docs/assistants.md): it needs its own Yes for each app, and it can't use password managers, terminals and the other blocked apps, also if you allowed them. Voice can't use Claude yet. The setup is in [docs/brain.md](docs/brain.md#claude).
 
 The pages in `docs` write the command as `build/blood-drive`, which is the copy in the folder where you built it.
 
@@ -160,7 +165,7 @@ The pages in `docs` write the command as `build/blood-drive`, which is the copy 
 
 This needs Blood Drive 0.3.0 or later.
 
-Claude Code and the Claude app can use Blood Drive as a tool. They get a window as text and press buttons by name:
+Claude Code and the Claude app can use Blood Drive as a tool. They get a window as text and press buttons by name. Version 0.4.0 and later have this in **Settings > Claude**. Or type one of these:
 
 ```sh
 blood-drive connect claude-code
@@ -173,7 +178,7 @@ To connect your own program, see [docs/protocol.md](docs/protocol.md).
 
 ## Voice
 
-Voice is a prototype in the `voice` folder. **By voice, it can open apps, but it can only press buttons in Calculator for now.**
+Voice is a prototype in the `voice` folder. **By voice, it opens and closes apps and does tasks in the apps that you allow. So far, only opening and closing apps and Calculator were tried by voice on a real Mac.** If it is not sure what it heard, it asks, for example "Do you want me to open or close Comfy Desktop?".
 
 | Mode | Where it runs | Cost |
 |---|---|---|
@@ -311,7 +316,7 @@ Once a day, the voice app asks GitHub if there is a new version, but not during 
 - **With the download,** click **Update Now**. The app gets the new version, checks its signature, replaces itself and opens again. If the new version doesn't start within 90 seconds, the old one comes back.
 - **With a source build,** the button opens the release page.
 
-The one-click update of the real download worked once, from 0.2.0 to 0.2.1 on macOS 27.3.1. It kept the permissions, and Calculator worked by voice right after. **Not tested yet:** going back to the old version outside of the automatic tests.
+The one-click update of the real download worked from 0.2.0 to 0.2.1 and from 0.3.0 to 0.3.1, on macOS 27.3.1. The first one kept the permissions, and Calculator worked by voice right after. **Not tested yet:** going back to the old version outside of the automatic tests.
 
 The check sends nothing about how you use Blood Drive. GitHub sees your internet address, as with any visit. To turn it off, open **Settings > Updates** and turn off **Check for updates once a day**.
 
@@ -330,8 +335,9 @@ Ollama keeps its prompt cache for 24 hours after the last use by default, up to 
 ## Known limits
 
 - Mac only.
+- It can't add to a text that has several lines. It can only replace the whole text, and only if you say so, as in "replace the note with milk".
 - Tried in very few real apps. Apps that don't label their buttons may not work.
-- By voice, it presses buttons in Calculator only.
+- By voice, longer tasks in other apps were tested only with simulated apps. The local speech recognition can also mishear the names of apps.
 - With a Bluetooth or AirPlay speaker, it doesn't listen while it talks, so you interrupt it with a keyboard shortcut.
 - Plain English requests that search inside an app have been tested only on simulated apps.
 - iPhone apps on the Mac are new here. Only one has been tested.

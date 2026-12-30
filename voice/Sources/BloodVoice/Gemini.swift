@@ -35,6 +35,9 @@ final class GeminiEngine: Engine {
     private var quiet = 0
     private var lastActivity = Date()
     private var closed = false
+    /// The turn that asked for the last task.
+    private var taskTurn: Int?
+    private var working = false
     private var opened = now()
     private var ended: Double?
     private var reconnect = false
@@ -73,7 +76,7 @@ final class GeminiEngine: Engine {
         devicesChanged()
         ear.started = { [unowned self] in interrupt() }
         ear.paused = { [unowned self] _ in userTalks = false; ended = now() }
-        let functions = tools.map { $0.merging(["type": "function"]) { a, _ in a } }
+        let functions = allTools.map { $0.merging(["type": "function"]) { a, _ in a } }
         var request = URLRequest(url: URL(string: "http" + Self.host)!)
         request.httpMethod = "POST"
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
@@ -137,7 +140,8 @@ final class GeminiEngine: Engine {
         queue.async { [self] in
             guard !closed else { return }
             ear.hear(samples)
-            if userTalks { lastActivity = Date() }
+            // A task can take longer than a minute without a word.
+            if userTalks || working { lastActivity = Date() }
             if Date().timeIntervalSince(lastActivity) > Self.idleLimit {
                 log("Nobody talked for a minute, so the Gemini session is closed.")
                 finish()
@@ -161,6 +165,7 @@ final class GeminiEngine: Engine {
     private let deaf = DeafWhileTalking()
     func devicesChanged() { if deaf.follow(speaker) { onNotice(DeafWhileTalking.notice(settings)) } }
     var onNotice: (String) -> Void = { _ in }
+    var onHeard: (String) -> Void = { _ in }
     /// The last sound began while Gemini talked, so it can be the echo.
     private var maybeEcho = false
     private var answers = ""
@@ -203,11 +208,16 @@ final class GeminiEngine: Engine {
             if let id = event["transcript_id"] as? String { transcripts[id] = (event["source"] as? String ?? "model", "") }
         case "output.transcript.delta":
             guard let id = event["transcript_id"] as? String, let text = event["text"] as? String else { return }
-            if transcripts[id]?.source == "user" { said += " " + text }
+            if transcripts[id]?.source == "user" {
+                said += " " + text
+                // The words of the request itself can still arrive after the task started.
+                if !withoutFiller(text).isEmpty, turn != taskTurn, !(control.isAsking && isOnlyConsent(text)) { control.stopAll() }
+            }
             if event["transcription_type"] as? String != "interim" { transcripts[id]?.text += text }
         case "output.transcript.stop":
             if let id = event["transcript_id"] as? String, let t = transcripts.removeValue(forKey: id), !t.text.isEmpty {
                 log("\(t.source == "user" ? "You" : "Gemini"): \(t.text)")
+                if t.source == "user" { onHeard(t.text.trimmingCharacters(in: .whitespacesAndNewlines)) }
                 if t.source != "user" { answers = String((answers + " " + t.text).suffix(2000)) }
                 // Google decides what it hears, so its own voice must not get there again.
                 else if maybeEcho, Echo.matches(t.text, answers + " " + transcripts.values.filter { $0.source != "user" }.map(\.text).joined(separator: " ")), deaf.start() {
@@ -237,13 +247,17 @@ final class GeminiEngine: Engine {
             // The user's words can arrive a little after the call.
             let giveUp = now() + 1
             let asked = { [self] in queue.sync {
-                name == "open_app" ? asksToOpen(said) : asksForCalculator(said)
+                asksFor(name, said)
             } }
             while !stale, now() < giveUp, !asked() { usleep(20_000) }
-            let (current, words) = queue.sync { (turn == mine, said) }
+            let (current, words) = queue.sync { () -> (Bool, String) in
+                if name == taskName, turn == mine { taskTurn = mine; working = true }
+                return (turn == mine, said)
+            }
             let result = stale || !current ? "stopped before it ran"
                 : runTool(name, event["arguments"], said: words, control: control)
             queue.async { [self] in
+                if name == taskName { working = false; lastActivity = Date() }
                 send(["event_type": "function_result", "call_id": call, "name": name,
                       "is_error": result.hasPrefix("error"), "result": ["output": result]])
             }
@@ -278,7 +292,7 @@ final class GeminiEngine: Engine {
     }
 
     func close() async {
-        queue.sync { control.stop(); finish() }
+        queue.sync { control.stopAll(); finish() }
         try? await Task.sleep(for: .milliseconds(1200))
     }
 }

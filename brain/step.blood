@@ -17,7 +17,7 @@ struct Choice {
 }
 
 /// The same as a JSON schema. The model server keeps the model to it if it can.
-const SHAPE: str = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"open\",\"press\",\"type\",\"submit\",\"choose\",\"set\",\"wait\",\"done\",\"fail\"]},\"app\":{\"type\":\"string\"},\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"position\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"on\":{\"type\":\"boolean\"},\"window\":{\"type\":\"string\"},\"answer\":{\"type\":\"string\"}},\"required\":[\"op\"]}"
+const SHAPE: str = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"open\",\"close\",\"press\",\"type\",\"submit\",\"choose\",\"set\",\"wait\",\"done\",\"fail\"]},\"app\":{\"type\":\"string\"},\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"position\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"on\":{\"type\":\"boolean\"},\"window\":{\"type\":\"string\"},\"answer\":{\"type\":\"string\"}},\"required\":[\"op\"]}"
 
 /// The same for a model that may only end the task.
 const END_SHAPE: str = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"done\",\"fail\"]},\"answer\":{\"type\":\"string\"}},\"required\":[\"op\",\"answer\"]}"
@@ -45,7 +45,7 @@ fn read_step(text: str, screen: Screen) -> Step fails { Wrong } {
     }
     let r = control.new_request(c.op)
     match c.op {
-        "open" => { r.app = c.app.clone() }
+        "open" | "close" => { r.app = c.app.clone() }
         "press" => {
             // Some models put empty names between the others.
             r.names = .Some((c.names ?? []).filter({ n => !n.is_empty() }).map({ n => n.clone() }))
@@ -61,9 +61,9 @@ fn read_step(text: str, screen: Screen) -> Step fails { Wrong } {
         "set" => { r.name = c.name.clone(); r.on = c.on }
         "wait" => { r.name = c.name.clone(); r.window = c.window.clone(); r.timeout_ms = .Some(WAIT_TIME) }
         // The socket knows more, such as stop and allow. The model may not use those.
-        _ => fail Wrong { message: "op must be open, press, type, submit, choose, set, wait, done or fail." },
+        _ => fail Wrong { message: "op must be open, close, press, type, submit, choose, set, wait, done or fail." },
     }
-    if c.op != "open" {
+    if c.op != "open" && c.op != "close" {
         if screen.pid.is_none() { fail Wrong { message: "No app is open yet. Use open first." } }
         r.pid = screen.pid
     }
@@ -163,6 +163,7 @@ fn shown(r: control.Request) -> str {
     let name = text_json(r.name ?? r.window ?? "")
     match r.op {
         "open" => "open ${text_json(r.app ?? "")}",
+        "close" => "close ${text_json(r.app ?? "")}",
         "press" => "press ${std.text.join((r.names ?? []).map({ n => text_json(n) }), ", ")}",
         "type" => "type in $name",
         "submit" => "press Return in $name",

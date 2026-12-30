@@ -8,7 +8,11 @@ func withoutFiller(_ text: String) -> String {
     let never: Set = ["um", "umm", "uh", "uhh", "uhm", "erm", "hmm", "hm", "mhm"]
     // These can be words inside a sentence, so they only count as filler when nothing else was said.
     let alone: Set = ["mm", "huh", "ah", "er"]
-    let kept = text.split(separator: " ").filter { !$0.lowercased().split { !$0.isLetter && !$0.isNumber }.allSatisfy { never.contains(String($0)) } }
+    let kept = text.split(separator: " ").filter {
+        let parts = $0.lowercased().split { !$0.isLetter && !$0.isNumber }
+        // A sign alone has no parts. It counts, as in "20 %".
+        return parts.isEmpty || !parts.allSatisfy { never.contains(String($0)) }
+    }
     let hasWords = kept.contains { word in
         word.lowercased().split { !$0.isLetter && !$0.isNumber }.contains { !never.contains(String($0)) && !alone.contains(String($0)) }
     }
@@ -51,6 +55,35 @@ func plain(_ text: String) -> String {
         .split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
 }
 
+/// "I cannot close Comfy Desktop." The model doesn't know what Blood Drive can do, so it may not say that.
+func deniesPower(_ text: String) -> Bool {
+    plain(text).contains(#/\b(i (cant|cannot|can not|could not|couldnt|wont be able|am unable|am not able|am not allowed|do not have|dont have)|im (unable|not able|not allowed))\b/#)
+}
+
+/// Holds back the first sentence of an answer until it is clear that it does not deny what Blood Drive can do.
+struct DenialGuard {
+    private var held = "", decided = false
+    private(set) var denied = false
+
+    /// `on` is false if the user asked for nothing on this Mac. Then nothing is held back.
+    init(on: Bool) { decided = !on }
+
+    /// What may be spoken now.
+    mutating func add(_ text: String) -> String {
+        if denied { return "" }
+        if decided { return text }
+        held += text
+        return held.contains { ".!?\n".contains($0) } ? finish() : ""
+    }
+
+    mutating func finish() -> String {
+        if decided || denied { return "" }
+        if deniesPower(held) { denied = true; return "" }
+        decided = true
+        return held
+    }
+}
+
 /// Finds the start of an answer that must never be spoken: the mark for speech that was meant for somebody else,
 /// or a tool call that a small model wrote as text.
 struct SkipMark {
@@ -59,7 +92,7 @@ struct SkipMark {
     private var decided = false
     private(set) var skipped = false
     private(set) var brokenCall = false
-    private static let calls = tools.compactMap { $0["name"] as? String }.flatMap { [$0 + "{", $0 + "[", $0 + "(", "call:" + $0] }
+    private static let calls = allTools.compactMap { $0["name"] as? String }.flatMap { [$0 + "{", $0 + "[", $0 + "(", "call:" + $0] }
 
     /// Returns what may be spoken. Holds text back only while it can still be the mark.
     mutating func add(_ piece: String) -> String {
@@ -79,11 +112,15 @@ struct SkipMark {
     /// `runTool` checks it against the user's words like any other call.
     var call: (name: String, arguments: [String: Any])? {
         let text = start.replacingOccurrences(of: "<|\"|>", with: "\"").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard brokenCall, let end = text.last, "}])".contains(end), let name = tools.compactMap({ $0["name"] as? String }).first(where: text.contains),
+        guard brokenCall, let end = text.last, "}])".contains(end), let name = allTools.compactMap({ $0["name"] as? String }).first(where: text.contains),
               let colon = text.range(of: name).flatMap({ text[$0.upperBound...].firstIndex { ":=".contains($0) } }) else { return nil }
         let values = text[text.index(after: colon)...].split { "{}[](),\"'".contains($0) }.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         guard !values.isEmpty else { return nil }
-        return name == "open_app" ? (name, ["app": values[0]]) : (name, ["names": values])
+        switch name {
+        case "open_app", "close_app": return (name, ["app": values[0]])
+        case taskName: return (name, ["request": values.joined(separator: ", ")])
+        default: return (name, ["names": values])
+        }
     }
 
     /// Text that was held back but was not the mark after all.

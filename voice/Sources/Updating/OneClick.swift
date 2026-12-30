@@ -49,7 +49,7 @@ public final class OneClick: NSObject {
         try await Task.detached {
             try Trial.begin(app, to: version)
             // The voice app is this program. The installer ends it.
-            try Background.quit([app.url], sparing: app.voice)
+            try Background.quit([app.url], sparing: [app.voice, app.command])
         }.value
     }
 
@@ -116,6 +116,14 @@ extension OneClick: SPUUserDriver {
     public func showExtractionReceivedProgress(_ progress: Double) { shown.showExtractionReceivedProgress(progress) }
     public func showInstallingUpdate(withApplicationTerminated ended: Bool, retryTerminatingApplication retry: @escaping () -> Void) {
         shown.showInstallingUpdate(withApplicationTerminated: ended, retryTerminatingApplication: retry)
+        // The installer asks this program to quit. That request can get lost, and the update would then wait forever.
+        guard !ended else { return }
+        Task {
+            while isBusy {
+                try? await Task.sleep(for: .seconds(3))
+                if isBusy { retry() }
+            }
+        }
     }
     public func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) { shown.showUpdateInstalledAndRelaunched(relaunched, acknowledgement: acknowledgement) }
     public func dismissUpdateInstallation() { shown.dismissUpdateInstallation() }

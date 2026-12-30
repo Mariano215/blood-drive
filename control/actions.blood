@@ -30,14 +30,20 @@ pub shareable service Actions {
     fn find_app(name: str) -> App fails { Fault }
     /// Starts exactly this app or brings it forward, and gives its process once it has a window.
     fn open(app: App, ms: u64, ticket: Ticket) -> i32 fails { Fault }
+    /// The process that runs this app now.
+    fn running(app: App) -> Option<i32>
+    /// Asks the process to quit, as Quit in its menu does, and waits for its end. It never forces it.
+    fn close(pid: i32, ms: u64, ticket: Ticket) fails { Fault }
 }
 
 /// How long an app may take to show a window, in milliseconds.
 const OPEN_TIME: u64 = 15000
+/// How long an app may take to quit. After that, it probably asks about work that is not saved.
+const CLOSE_TIME: u64 = 5000
 
 /// What a request is about. This `match` has every kind of request, so a new one can't be added
 /// without an app for the check.
-fn subject_of(action: Action) -> (Subject, Option<App>) needs { Actions } fails { Fault } {
+fn subject_of(action: Action, mut note: usage.Deed) -> (Subject, Option<App>) needs { Actions } fails { Fault } {
     match action {
         .List { pid } => (Subject.Process { pid: match pid { .Some(p) => p, .None => Actions.front()? } }, .None),
         .Menus { pid } | .Wait { pid, .. } | .Do { pid, .. } => (Subject.Process { pid: pid }, .None),
@@ -45,6 +51,14 @@ fn subject_of(action: Action) -> (Subject, Option<App>) needs { Actions } fails 
             if std.text.eq_fold(app, "Blood Drive") { fail Fault { code: "own_window", message: "Blood Drive does not open itself." } }
             let found = Actions.find_app(app)?
             (Subject.Program { path: found.program.clone() }, .Some(found))
+        }
+        .Close { app } => {
+            if std.text.eq_fold(app, "Blood Drive") { fail Fault { code: "own_window", message: "Blood Drive does not close itself." } }
+            let found = Actions.find_app(app)?
+            // An installed app, so its name can be in the log. Without it, nobody can tell later which app was not open.
+            note.app = .Some(plain_app_name(found.program))
+            let .Some(pid) = Actions.running(found) else { fail Fault { code: "not_open", message: "${app_name(found.program)} is not open." } }
+            (Subject.Process { pid: pid }, .Some(found))
         }
     }
 }
@@ -58,8 +72,8 @@ pub fn perform(folder: str, id: u64, action: Action, ticket: Ticket, mut note: u
     let entered: Option<Entry> = .None
     let r = try {
         if ticket.stopped() { fail stopped_fault() }
-        let (subject, app) = subject_of(action)?
-        let entry = enter(folder, subject, ticket, mut note)?
+        let (subject, app) = subject_of(action, mut note)?
+        let entry = enter(folder, subject, action is .Close { .. }, ticket, mut note)?
         entered = .Some(entry.clone())
         let r = Reply.done(id)
         match action {
@@ -77,6 +91,16 @@ pub fn perform(folder: str, id: u64, action: Action, ticket: Ticket, mut note: u
             .Open { app: name } => {
                 let .Some(a) = app else { fail app_changed() }
                 r.pid = .Some(open_app(name, a, entry, ticket, mut note)?.to_i64())
+                done = 1
+            }
+            .Close { app: name } => {
+                let .Process { pid } = subject else { fail app_changed() }
+                check(entry, [Act.Close { app: name.clone() }], ticket, mut note)?
+                if ticket.stopped() { fail stopped_fault() }
+                entry.still()?
+                Actions.close(pid, CLOSE_TIME, ticket)?
+                // The app is gone, so `still` can't look at it any more.
+                entered = .None
                 done = 1
             }
             .Wait { pid, sight, ms } => {
@@ -100,7 +124,7 @@ pub fn perform(folder: str, id: u64, action: Action, ticket: Ticket, mut note: u
     } catch { Fault { code, message } => {
         let f = Fault { code: code.clone(), message: message.clone() }
         // The message can have names from the window, and they can be those of another app by now.
-        if entered is .Some(e) { try { e.still()? } catch { Fault { code, message } => { f = Fault { code: code.clone(), message: message.clone() } } } }
+        if entered is .Some(e) && !(action is .Close { .. }) { try { e.still()? } catch { Fault { code, message } => { f = Fault { code: code.clone(), message: message.clone() } } } }
         note.code = f.code.clone()
         Reply.failed(.Some(id), f.code, f.message)
     } }
@@ -116,7 +140,7 @@ pub fn perform(folder: str, id: u64, action: Action, ticket: Ticket, mut note: u
 
 /// Only buttons and menu items have a name in the log.
 fn Act.log_name(a: Act) -> Option<str> {
-    match a { .Press { name, .. } => .Some(name.clone()), .Choose { path } => .Some(std.text.join(path, " > ")), .Type { .. } | .Submit { .. } | .Set { .. } | .Open { .. } => .None }
+    match a { .Press { name, .. } => .Some(name.clone()), .Choose { path } => .Some(std.text.join(path, " > ")), .Type { .. } | .Submit { .. } | .Set { .. } | .Open { .. } | .Close { .. } => .None }
 }
 
 fn open_app(name: str, app: App, entry: Entry, ticket: Ticket, mut note: usage.Deed) -> i32 needs { Actions, Guard } fails { Fault } {

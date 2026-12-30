@@ -1,11 +1,15 @@
 /// blood-drive connect claude-code      lets Claude Code use Blood Drive, in every project of this user
 /// blood-drive connect claude-app       makes an extension for the Claude app and opens it there
+/// blood-drive connect status           says what is connected, one line for each, and changes nothing
+/// blood-drive disconnect claude-code   ends the first one. The Claude app removes an extension only itself.
+///
+/// The Settings window of the voice app runs these too, in a terminal of its own, and shows the notice in a question.
 ///
 /// It says first what then leaves this Mac, and goes on only after a person typed yes. It writes in no settings of
 /// Claude itself: Claude Code has a command for that, and the Claude app asks in its own window.
 namespace client
 
-const CONNECT_USAGE: str = "usage: blood-drive connect (claude-code | claude-app)"
+const CONNECT_USAGE: str = "usage: blood-drive connect (claude-code | claude-app | status) | blood-drive disconnect claude-code"
 
 const CONNECT_NOTICE: str = "Claude can then use the apps on this Mac through Blood Drive.
 
@@ -18,11 +22,12 @@ const CONNECT_APP_NOTICE: str = "
 The Claude app also lets Claude sessions elsewhere, such as threads in the cloud, use what is installed in it. A Yes for an app covers them too."
 
 fn connect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if args == ["status"] { return connect_status() }
     if args.len() != 1 || (args[0] != "claude-code" && args[0] != "claude-app") { return explain(CONNECT_USAGE, 2) }
     let me = own_path()
     if me.is_empty() { return explain("Blood Drive's command could not find itself.", 1) }
     let code = args[0] == "claude-code"
-    let claude = if code { std.sys.which("claude", .AllowScripts) ?? "" } else { "" }
+    let claude = if code { find_claude() } else { "" }
     if code && claude.is_empty() { return explain("The command claude was not found. Install Claude Code first: https://code.claude.com/docs", 1) }
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { return explain("A person must run this in a terminal, because it asks a question.", 2) }
     std.sys.Stdio.eprintln(CONNECT_NOTICE)
@@ -43,10 +48,64 @@ fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
     } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
 }
 
-fn connect_code(claude: str, me: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
-    let add = std.sys.command(claude)
-    add.args = ["mcp", "add", "--transport", "stdio", "--scope", "user", "blood-drive", "--", me.clone(), "mcp"]
-    let done = try { std.sys.Process.run(add)?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+/// Claude Code, or "". The voice app does not get the PATH of a terminal, so the usual places count too.
+fn find_claude() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("claude", .AllowScripts) is .Some(found) { return found }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let folders: Vec<str> = ["$home/.local/bin", "$home/.claude/local", "/opt/homebrew/bin", "/usr/local/bin", "$home/.npm-global/bin", "$home/.volta/bin", "$home/.bun/bin"]
+    let nvm = "$home/.nvm/versions/node"
+    for version in std.sys.Fs.list(nvm) ?? [] { folders.push("$nvm/${version.name}/bin") }
+    for folder in folders {
+        if std.sys.Fs.exists("$folder/claude") ?? false { return "$folder/claude" }
+    }
+    ""
+}
+
+/// Runs Claude Code. One from npm is a script that needs `node`, which is often in the same folder.
+/// In our own folder, which nobody told Claude Code to trust, it starts no server only to look at it.
+fn run_claude(claude: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let run = std.sys.command("/usr/bin/env")
+    run.args = ["PATH=${std.path.parent(claude) ?? "/"}:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", claude.clone()]
+    for a in args { run.args.push(a.clone()) }
+    run.cwd = if std.sys.Fs.exists(control.folder()) ?? false { control.folder() } else { "/" }
+    run.timeout_ns = 30000000000
+    (try std.sys.Process.run_status(run)).ok()
+}
+
+fn worked(o: Option<std.sys.Output>) -> bool { if o is .Some(done) { done.status == std.sys.Exit.Code { code: 0 } } else { false } }
+
+/// One word for each. `other` is an entry that starts another copy of Blood Drive, `plugin` is the one of our plugin.
+fn connect_status() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let claude = find_claude()
+    let code = if claude.is_empty() { "missing" } else { code_status(run_claude(claude, ["mcp", "get", "blood-drive"]), own_path()) }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    // The Claude app has no command to ask. This is the folder where it puts our extension, and only its presence counts.
+    let app = if !(std.sys.Fs.exists("/Applications/Claude.app") ?? false) && !(std.sys.Fs.exists("$home/Applications/Claude.app") ?? false) { "missing" }
+        else if std.sys.Fs.exists("$home/Library/Application Support/Claude/Claude Extensions/local.mcpb.blood-drive.blood-drive") ?? false { "on" } else { "off" }
+    try { std.sys.Stdio.write_out("claude-code $code\nclaude-app $app\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
+fn code_status(answer: Option<std.sys.Output>, me: str) -> str {
+    let .Some(got) = answer else { return "unknown" }
+    let all = "${got.stdout}\n${got.stderr}"
+    if worked(answer) {
+        for line in all.split("\n") { if std.text.trim(line) == "Command: $me" { return "on" } }
+        return if all.contains("Command: ") { "other" } else { "unknown" }
+    }
+    if !all.contains("No MCP server named") { return "unknown" }
+    if all.contains("plugin:blood-drive:blood-drive") { "plugin" } else { "off" }
+}
+
+fn disconnect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if args != ["claude-code"] { return explain(CONNECT_USAGE, 2) }
+    let claude = find_claude()
+    if claude.is_empty() { return explain("The command claude was not found.", 1) }
+    if !worked(run_claude(claude, ["mcp", "remove", "--scope", "user", "blood-drive"])) { return explain("Claude Code did not remove it. Type this in Terminal to see why: claude mcp remove --scope user blood-drive", 1) }
+    explain("Claude Code no longer uses Blood Drive. A session that runs now keeps it until it ends.", 0)
+}
+
+fn connect_code(claude: str, me: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let done = worked(run_claude(claude, ["mcp", "add", "--transport", "stdio", "--scope", "user", "blood-drive", "--", me.clone(), "mcp"]))
     if !done { return explain("Claude Code did not add it. If it is there already, remove it first: claude mcp remove --scope user blood-drive", 1) }
     explain("Claude Code can use Blood Drive now. Start a new session and ask, for example: Use Blood Drive to work out 6 times 7 in Calculator.\nTo undo it: claude mcp remove --scope user blood-drive", 0)
 }

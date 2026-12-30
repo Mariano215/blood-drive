@@ -48,13 +48,13 @@ struct Reports {
 
     static func action(_ id: Int, _ a: [String: Any]) -> Action {
         let kind = a["action"] as? String ?? "action"
-        let verb = ["press": "Press", "open": "Open", "menu": "Choose", "type": "Type text", "list": "Look at the window"][kind] ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
+        let verb = ["press": "Press", "open": "Open", "close": "Close", "menu": "Choose", "choose": "Choose", "type": "Type text", "list": "Look at the window"][kind] ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
         let names = (a["names"] as? [String])?.joined(separator: ", ")
         let app = a["app"] as? String
-        let what = kind == "open" ? [verb, app ?? "an app"] : [verb, names, app.map { "in \($0)" }].compactMap { $0 }
+        let what = ["open", "close"].contains(kind) ? [verb, app ?? "an app"] : [verb, names, app.map { "in \($0)" }].compactMap { $0 }
         let code = a["code"] as? String ?? ""
         let results = ["ok": "Done", "declined": "You said no", "not_found": "Not found", "stopped": "Stopped", "blocked_app": "This app is blocked",
-                       "bad_settings": "The settings are damaged", "timeout": "Took too long"]
+                       "bad_settings": "The settings are damaged", "timeout": "Took too long", "not_open": "It was not open", "still_open": "Still open", "not_trusted": "macOS did not allow it"]
         var result = results[code] ?? code.replacingOccurrences(of: "_", with: " ").capitalized
         if code == "ok", [a["app_answer"], a["action_answer"]].contains(where: { $0 as? String == "yes" }) { result += ", you said yes" }
         return Action(id: id, when: time(a["at"] as? String), what: what.joined(separator: " "), result: result)

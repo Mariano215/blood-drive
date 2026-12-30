@@ -162,7 +162,7 @@ func echoTest(_ make: (Speaker) throws -> Engine) async throws {
 }
 
 /// Sends sound in real time, and silence when nobody talks, like a real microphone.
-private final class FakeMic {
+final class FakeMic {
     private let engine: Engine
     private let lock = NSLock()
     private var pending: [Float] = []

@@ -19,6 +19,8 @@ pub enum Act {
     Set { name: str, on: bool }
     /// Never looks risky. `enter` has asked about the app.
     Open { app: str }
+    /// Always asks, because work that is not saved can be lost.
+    Close { app: str }
 }
 
 /// Which app the acts are for.
@@ -47,13 +49,24 @@ pub shareable service Guard {
 }
 
 @derive(Copy)
-enum Risk { Send, Pay, Delete, Publish, Move }
+enum Risk { Send, Pay, Delete, Publish, Move, Overwrite, End, Service, Close }
 
 // Whole words, in small letters. A phrase has spaces.
 const SEND: str = "send,resend,submit,reply"
 const PAY: str = "buy,pay,purchase,checkout,check out,subscribe,donate,transfer,place order,order now,place your order,complete order,confirm order,preorder,pre order,place bid"
 const DELETE: str = "delete,erase,trash,bin,remove,discard,clear,wipe,destroy,uninstall,don t save"
+/// The menu item that ends an app. `Close` asks in the same words.
+const CLOSE: str = "quit"
 const PUBLISH: str = "publish,republish,post,repost,tweet,retweet,deploy,go live,share now"
+
+/// Buttons and menu items that overwrite a file or throw changes away. In the names of fields they are harmless. The Replace of a Find bar
+/// asks too, because it has the same name as the one that overwrites a file.
+const OVERWRITE: str = "replace,revert,reset,restore,reformat"
+/// The Services menu inside an app's own menu starts other apps, with what is selected here, and also the user's own scripts. So everything
+/// in it asks. These are its names in every language, from Services.loctable in AppKit on macOS 27.3.
+const SERVICES: str = "Dienste,Dịch vụ,Layanan,Palvelut,Perkhidmatan,Serveis,Services,Servicii,Servicios,Servisler,Servizi,Serviços,Služby,Storitve,Szolgáltatások,Tjenester,Tjänster,Usluge,Usługi,Voorzieningen,Υπηρεσίες,Служби,Службы,שירותים,خدمات,सेवाएँ,บริการ,サービス,服务,服務,서비스"
+/// They end what runs, or a session.
+const END: str = "restart,shut down,log out,logout,sign out"
 
 /// In Finder these words move, rename or overwrite files. In other apps they are mostly harmless,
 /// so they count only there. They come from the titles in Finder's own files on macOS 27.2.
@@ -100,7 +113,8 @@ pub fn check(entry: Entry, acts: Vec<Act>, ticket: Ticket, mut note: usage.Deed)
         if first < i { continue }
         let what = acts[i].shown()
         let detail = if times == 1 { "It wants to $what." } else { "It wants to $what, $times times." }
-        confirm("Allow Blood Drive to ${risk.shown()} in ${app_name(program)}?", detail, ticket, mut note)?
+        let question = if acts[i] is .Close { .. } { "Allow Blood Drive to close ${app_name(program)}?" } else { "Allow Blood Drive to ${risk.shown()} in ${app_name(program)}?" }
+        confirm(question, detail, ticket, mut note)?
         asked = true
     } }
     // The process can end while the question is open, and another app can get its number.
@@ -145,10 +159,14 @@ fn Act.risk(a: Act, program: str) -> Option<Risk> {
     match a {
         .Press { name, .. } => {
             if program == CALCULATOR && CALCULATOR_KEYS.split(",").contains(name) { return .None }
-            risk_in(program, name)
+            if risk_in(program, name) is .Some(r) { return .Some(r) }
+            act_risk(name)
         }
         .Choose { path } => {
             for name in path { if risk_of(name) is .Some(r) { return .Some(r) } }
+            if path.len() > 2 && SERVICES.split(",").contains(std.text.trim(path[1])) { return .Some(Risk.Service) }
+            // The first name is a whole menu, such as Format, and Edit > Find has only search.
+            if !path[1..path.len()].any({ n => words_of(n).contains(" find ") }) { for i in 1..path.len() { if act_risk(path[i]) is .Some(r) { return .Some(r) } } }
             // The Window menu has Move & Resize and Merge All Windows, which touch no file.
             if path[0] == "Window" { return .None }
             for name in path { if risk_in(program, name) is .Some(r) { return .Some(r) } }
@@ -165,6 +183,7 @@ fn Act.risk(a: Act, program: str) -> Option<Risk> {
         .Submit { field, search } => if search { risk_in(program, field) } else { .Some(risk_of(field) ?? Risk.Send) },
         .Set { name, .. } => risk_in(program, name),
         .Open { .. } => .None,
+        .Close { .. } => .Some(Risk.Close),
     }
 }
 
@@ -179,6 +198,18 @@ fn risk_of(name: str) -> Option<Risk> {
     if has_any(words, PAY) { return .Some(Risk.Pay) }
     if has_any(words, PUBLISH) { return .Some(Risk.Publish) }
     if has_any(words, SEND) { return .Some(Risk.Send) }
+    if has_any(words, CLOSE) { return .Some(Risk.Close) }
+    .None
+}
+
+/// For names that count on a button or a menu item only.
+fn act_risk(name: str) -> Option<Risk> {
+    let words = words_of(name)
+    // "Replace & Find" and "Find and Replace…" belong to a search and overwrite no file.
+    if words.contains(" find ") { return .None }
+    // "Format Cells…" is about how a text looks.
+    if has_any(words, OVERWRITE) || words == " format " { return .Some(Risk.Overwrite) }
+    if has_any(words, END) { return .Some(Risk.End) }
     .None
 }
 
@@ -218,6 +249,10 @@ fn Risk.shown(r: Risk) -> str {
         .Delete => "delete something",
         .Publish => "publish something",
         .Move => "move or change files",
+        .Overwrite => "replace or reset something",
+        .End => "end a session or restart something",
+        .Service => "use a service of another app",
+        .Close => "close the app",
     }
 }
 
@@ -232,6 +267,7 @@ fn Act.shown(a: Act) -> str {
         .Submit { field, .. } => "press Return in ${field_shown(field)}",
         .Set { name, on } => "turn ${quoted(name)} ${if on { "on" } else { "off" }}",
         .Open { app } => "open ${quoted(app)}",
+        .Close { app } => "close ${quoted(app)}. Work that is not saved can be lost",
     }
 }
 

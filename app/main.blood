@@ -2,6 +2,7 @@
 /// blood_drive PID                  lists the controls in that process's window
 /// blood_drive PID press NAME...    presses the buttons with those names, in order
 /// blood_drive open APP             opens an installed app, or brings it forward
+/// blood_drive close APP            asks a running app to quit, after a question
 /// blood_drive PID COMMAND ...      the other commands are in docs/protocol.md
 /// blood_drive allowed              exit status 0 if macOS lets it control apps, and 1 if not
 /// blood_drive serve                stays in the background and serves the control socket
@@ -19,8 +20,8 @@ namespace blood_drive
 
 /// Connects the actions to macOS. It looks the window up for every action, so it never uses a
 /// window that is gone.
-/// `home` is the user's folder, for ~/Applications.
-layer Desktop(home: str): control.Actions needs { mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, mac_desktop.Code, std.tasks.Tasks, std.sys.Fs } {
+/// `home` is the user's folder, for ~/Applications. `folder` has settings.json.
+layer Desktop(home: str, folder: str): control.Actions needs { mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, mac_desktop.Code, std.tasks.Tasks, std.sys.Fs } {
     fn front() -> i32 fails { control.Fault } { try { mac_desktop.front_pid()? } catch { e => fail fault(e, "") } }
     fn list(pid: Option<i32>, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
         try {
@@ -44,7 +45,7 @@ layer Desktop(home: str): control.Actions needs { mac_desktop.Sys, mac_desktop.A
                 .Submit { field, .. } => mac_desktop.pin_submit(pid, target(field, .None), mac_pin(old)) { => !ticket.stopped() }?,
                 .Choose { path } => mac_desktop.pin_choose(pid, path, mac_pin(old)) { => !ticket.stopped() }?,
                 .Set { name, on } => mac_desktop.pin_set(pid, target(name, .None), on, mac_pin(old)) { => !ticket.stopped() }?,
-                .Open { .. } => fail mac_desktop.Error.NotFound,
+                .Open { .. } | .Close { .. } => fail mac_desktop.Error.NotFound,
             }
             control.Pin { el: p.el, count: p.count, search: p.search }
         } catch { e => fail fault(e, mac_desktop.program(pid)) }
@@ -62,8 +63,8 @@ layer Desktop(home: str): control.Actions needs { mac_desktop.Sys, mac_desktop.A
                 }
                 .Choose { path } => mac_desktop.choose(pid, path, mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
                 .Set { name, on } => return mac_desktop.set_state(pid, target(name, .None), on, mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
-                // It has its own function below.
-                .Open { .. } => fail mac_desktop.Error.NotFound,
+                // They have their own functions below.
+                .Open { .. } | .Close { .. } => fail mac_desktop.Error.NotFound,
             }
             true
         } catch { e => fail fault(e, mac_desktop.program(pid)) }
@@ -76,7 +77,7 @@ layer Desktop(home: str): control.Actions needs { mac_desktop.Sys, mac_desktop.A
         try { mac_desktop.wait_for(pid, what, ms) { => !ticket.stopped() }? } catch { e => fail fault(e, mac_desktop.program(pid)) }
     }
     fn find_app(name: str) -> control.App fails { control.Fault } {
-        let bundle = control.find_bundle(name, control.app_folders(home))?
+        let bundle = control.find_bundle(name, control.app_folders(home), control.added_apps(folder))?
         let file = try { mac_desktop.program_of(bundle)? } catch { e => fail fault(e, bundle) }
         // macOS names a process by the real file. It must be a part of the app that was found.
         let program = std.sys.Fs.resolve(file) ?? ""
@@ -87,6 +88,11 @@ layer Desktop(home: str): control.Actions needs { mac_desktop.Sys, mac_desktop.A
         let pid = try { mac_desktop.open_app(app.bundle, app.program, ms) { => !ticket.stopped() }? } catch { e => fail fault(e, app.program) }
         if ticket.watched() { if mac_desktop.window_place(pid) is .Some(p) { ticket.place(shared(p)) } }
         pid
+    }
+    fn running(app: control.App) -> Option<i32> { mac_desktop.process_of(app.program) }
+    fn close(pid: i32, ms: u64, ticket: control.Ticket) fails { control.Fault } {
+        let program = mac_desktop.program(pid)
+        try { mac_desktop.quit_app(pid, ms) { => !ticket.stopped() }? } catch { e => fail fault(e, program) }
     }
 }
 
@@ -134,7 +140,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     if args.len() == 1 && args[0] == "allowed" { return provide { mac_desktop.Sys } { if mac_desktop.allowed() { 0 } else { 1 } } }
     let home = std.sys.Env.var("HOME") ?? ""
     if control.serves(args, std.sys.Env.var("BLOOD_DRIVE_STATUS") ?? "") {
-        return provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Clock.Live, mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, Desktop(home), Question } {
+        return provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Clock.Live, mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, Desktop(home, control.folder()), Question } {
             try { control.start(control.CLEAN_EVERY)?; 0 } catch {
                 control.StartError.Running => { std.sys.Stdio.eprintln("Blood Drive is already running."); 0 }
                 control.StartError.Folder { message } => explain(message)
@@ -142,7 +148,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             }
         }
     }
-    let code = provide { std.tasks.PoolTasks, std.sys.Clock.Live, mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, Desktop(home), Question } {
+    let code = provide { std.tasks.PoolTasks, std.sys.Clock.Live, mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, Desktop(home, control.folder()), Question } {
         try { run(args)? } catch {
             std.sys.IoError { .. } => explain("Could not write the output.")
         }

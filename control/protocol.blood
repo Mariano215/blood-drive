@@ -9,7 +9,7 @@ pub const MAX_WAIT: u64 = 60000
 
 /// What this version can do beyond the first one. A client reads it from the reply to `ping`,
 /// because an older version refuses unknown fields and requests.
-const FEATURES: str = "apps,caller,reports,session,submit,search,watch,quit_idle"
+const FEATURES: str = "apps,caller,close,questions,reports,session,submit,search,watch,quit_idle"
 
 @derive(std.Json) @std.Json(deny_unknown_fields)
 pub struct Request {
@@ -33,6 +33,8 @@ pub struct Request {
     @std.Json(omit_empty) pub session: Option<str>
     /// The AI assistant that gets what this request reads, such as "Claude Code". The user allows each app for it.
     @std.Json(omit_empty) pub caller: Option<str>
+    /// True if this client wants to know when a question to the user opens and closes, before the reply.
+    @std.Json(omit_empty) pub questions: Option<bool>
     /// What `report` is about: "actions", "session" or "sent".
     @std.Json(omit_empty) pub about: Option<str>
     @std.Json(omit_empty) pub last: Option<u64>
@@ -75,7 +77,7 @@ pub struct Reply {
     @std.Json(omit_empty) pub usage: Option<usage.Summary>
     @std.Json(omit_empty) pub report: Option<usage.Report>
     @std.Json(omit_empty) pub features: Option<Vec<str>>
-    /// "open" or "closed", for the client with the open task whose action asks.
+    /// "open" or "closed": a question to the user, about a request with `questions` or for the client with the open task.
     @std.Json(omit_empty) pub question: Option<str>
     /// Where the next change happens, for a client with `watch`.
     @std.Json(omit_empty) pub place: Option<Place>
@@ -90,6 +92,8 @@ pub enum Action {
     Do { pid: i32, acts: Vec<Act> }
     Wait { pid: i32, sight: Sight, ms: u64 }
     Open { app: str }
+    /// Asks a running app to quit.
+    Close { app: str }
 }
 
 pub enum Sight { Control { name: str }, Window { title: str } }
@@ -143,14 +147,14 @@ pub fn valid_pid(pid: i64) -> Option<i32> {
 }
 
 /// Reads one request line. Anything that is not exactly a known request is refused.
-/// Also gives the session and the caller, if it has them.
-pub fn parse(line: [u8]) -> (u64, Op, Option<str>, Option<str>) fails { Refused } {
+/// Also gives the session and the caller, if it has them, and if the client wants to hear of questions.
+pub fn parse(line: [u8]) -> (u64, Op, Option<str>, Option<str>, bool) fails { Refused } {
     let r = try { std.json.decode_bytes<Request>(line)? } catch {
         std.json.Bad { .. } => fail Refused { id: .None, message: "The line is not a valid request." }
     }
     let id = r.id
     let op = try { read_op(r)? } catch { Wrong { message } => fail Refused { id: .Some(id), message: message.clone() } }
-    (id, move op, r.session.clone(), r.caller.clone())
+    (id, move op, r.session.clone(), r.caller.clone(), r.questions ?? false)
 }
 
 const MAX_CALLER: u64 = 40
@@ -165,14 +169,14 @@ struct Wrong { message: str }
 
 fn read_op(r: Request) -> Op fails { Wrong } {
     let used = match r.op {
-        "list" | "menus" => "pid,session,caller",
-        "press" => "pid,names,position,session,caller",
-        "type" => "pid,name,search,text,session,caller",
-        "choose" => "pid,path,session,caller",
-        "submit" => "pid,name,search,session,caller",
-        "set" => "pid,name,on,session,caller",
-        "wait" => "pid,name,window,timeout_ms,session,caller",
-        "open" => "app,session,caller",
+        "list" | "menus" => "pid,session,caller,questions",
+        "press" => "pid,names,position,session,caller,questions",
+        "type" => "pid,name,search,text,session,caller,questions",
+        "choose" => "pid,path,session,caller,questions",
+        "submit" => "pid,name,search,session,caller,questions",
+        "set" => "pid,name,on,session,caller,questions",
+        "wait" => "pid,name,window,timeout_ms,session,caller,questions",
+        "open" | "close" => "app,session,caller,questions",
         "forget" => "app",
         "report" => "about,session,last",
         "record" | "allow" => "call",
@@ -184,7 +188,7 @@ fn read_op(r: Request) -> Op fails { Wrong } {
         ("pid", r.pid.is_some()), ("names", r.names.is_some()), ("position", r.position.is_some()),
         ("name", r.name.is_some()), ("search", r.search.is_some()), ("text", r.text.is_some()), ("path", r.path.is_some()), ("on", r.on.is_some()),
         ("window", r.window.is_some()), ("timeout_ms", r.timeout_ms.is_some()), ("app", r.app.is_some()), ("call", r.call.is_some()),
-        ("session", r.session.is_some()), ("caller", r.caller.is_some()), ("about", r.about.is_some()), ("last", r.last.is_some()),
+        ("session", r.session.is_some()), ("caller", r.caller.is_some()), ("questions", r.questions.is_some()), ("about", r.about.is_some()), ("last", r.last.is_some()),
     ]
     for g in given {
         if g.1 && !used.split(",").contains(g.0) { fail Wrong { message: "${r.op} does not take ${g.0}." } }
@@ -198,10 +202,10 @@ fn read_op(r: Request) -> Op fails { Wrong } {
         "ping" => return Op.Ping,
         "quit" => return Op.Quit,
         "quit_idle" => return Op.QuitIdle,
-        "open" => {
+        "open" | "close" => {
             let app = (r.app ?? "").clone()
             if app_name_problem(app) is .Some(p) { fail Wrong { message: p.clone() } }
-            return Op.Run { action: Action.Open { app: move app } }
+            return Op.Run { action: if r.op == "open" { Action.Open { app: move app } } else { Action.Close { app: move app } } }
         }
         "forget" => {
             let .Some(app) = r.app else { fail Wrong { message: "forget needs an app." } }

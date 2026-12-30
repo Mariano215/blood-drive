@@ -109,6 +109,15 @@ key events, so an app may show the text but not act on it.
 - An app whose program file is a script usually ends in `timeout`, because macOS names the process
   after the program that runs the script.
 
+## Close an app
+
+`{"id":6,"op":"close","app":"Xcode"}` asks a running app to quit. `app` follows the same rules as in `open`.
+
+- It always asks the user first, whoever sends it, because work that is not saved can be lost. That Yes is never remembered.
+- Blood Drive presses the Quit item in the app's own menu, and never ends an app by force. The app can still ask about work that is
+  not saved. Then the reply is `still_open` after 5 seconds, and the app waits for the user.
+- `not_open` means that the app does not run, and `not_possible` that it has no Quit in its menu.
+
 ## Replies
 
 ```json
@@ -117,7 +126,7 @@ key events, so an app may show the text but not act on it.
 {"id":3,"ok":true,"cancelled":4}
 {"id":4,"ok":true,"changed":false}
 {"id":5,"ok":true,"pid":123}
-{"id":4,"ok":true,"features":["apps","caller","reports","session","submit","search","watch","quit_idle"]}
+{"id":4,"ok":true,"features":["apps","caller","close","questions","reports","session","submit","search","watch","quit_idle"]}
 {"id":10,"ok":true,"changed":true}
 {"id":1,"ok":false,"pressed":1,"error":{"code":"not_found","message":"No button has that name."}}
 ```
@@ -187,6 +196,8 @@ Use the code in programs. The message is for people, and it can change.
   on its way during the stop does not run. A connection has one open task.
   A `task` can have a `caller` too. An assistant keeps it open between its calls, so it does not hold up `quit_idle`. Then the connection
   just ends, without `stopped`, because nobody stopped the assistant.
+- An action can also have `"questions":true`. Then the app sends `{"id":2,"ok":true,"question":"open"}` with the id of the action
+  when a question opens, `closed` when it ends, and the reply after that. `ping` lists `questions` if the app can do it.
 - If an action from the connection of a `task` opens the safety question, the app sends
   `{"id":2,"ok":true,"question":"open"}` with the id of the `task`, and the same with `closed` when the
   question ends. The task stays open.

@@ -34,6 +34,7 @@ test "a good answer becomes the same request" {
     assert step("{\"op\":\"set\",\"name\":\"Wrap\",\"on\":true}").contains("\"on\":true")
     assert step("{\"op\":\"wait\",\"window\":\"Save\"}").contains("\"timeout_ms\":5000")
     assert step("{\"op\":\"open\",\"app\":\"Notes\"}") == "{\"id\":1,\"op\":\"open\",\"pid\":null,\"app\":\"Notes\"}"
+    assert step("{\"op\":\"close\",\"app\":\"Notes\"}") == "{\"id\":1,\"op\":\"close\",\"pid\":null,\"app\":\"Notes\"}"
     assert step("{\"op\":\"done\",\"answer\":\"40\"}") == "done 40"
     assert step("```json\n{\"op\":\"done\",\"answer\":\"40\"}\n```") == "done 40"
 }
@@ -61,6 +62,20 @@ test "text is replaced only with text from the request" {
     let empty = item("AXTextArea", "")
     empty.target = .Some("Body")
     assert overwrites(r, "Write a note about tea", [move empty]).is_none()
+    // An addition keeps what is there.
+    let note = item("AXTextArea", "eggs and bread")
+    note.target = .Some("Body")
+    r.text = .Some("milk")
+    assert (overwrites(r, "Add milk to my note", [note.clone()]) ?? "").contains("only adds to it")
+    assert overwrites(r, "Replace the note with milk", [note.clone()]).is_none()
+    r.text = .Some("eggs and bread milk")
+    assert overwrites(r, "Add milk to my note", [note.clone()]).is_none()
+    note.value = .Some("eggs\nbread")
+    r.text = .Some("eggs bread milk")
+    assert (overwrites(r, "Add milk to my note", [note.clone()]) ?? "").contains("several lines")
+    r.text = .Some("milk")
+    for part in ["Put milk on my shopping list", "Write milk in my note"] { assert (overwrites(r, part, [note.clone()]) ?? "").contains("several lines") }
+    assert overwrites(r, "Replace everything in TextEdit with milk", [note.clone()]).is_none()
 }
 
 test "a bad answer is refused" {
@@ -412,4 +427,10 @@ test "Replace is refused only if it could find the new word again" {
         assert finds_itself(press(["Replace"]), screen) == w.2
         assert !finds_itself(press(["Replace All"]), screen) && !finds_itself(press(["Replace…"]), screen) && !finds_itself(press(["All"]), screen)
     }
+}
+
+test "the apps that a request can mean" {
+    let apps: Vec<str> = ["Finder", "Comfy Desktop", "Notes", "Google Chrome", "Go"]
+    let with = [("Close the Comfy Desktop, please", "Comfy Desktop"), ("shut comfy", "Comfy Desktop"), ("write in notes about chrome", "Notes"), ("bring up chrome", "Google Chrome"), ("close the window", ""), ("let it run", "")]
+    for w in with { assert std.text.join(meant_apps(w.0, apps), ",") == w.1 }
 }

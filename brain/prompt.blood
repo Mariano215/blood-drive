@@ -6,6 +6,7 @@ const SYSTEM: str = "You operate a Mac for a user, one action at a time. You can
 
 Actions:
 {\"op\":\"open\",\"app\":\"Calculator\"} opens an app or brings it forward. Always do this first.
+{\"op\":\"close\",\"app\":\"Mail\"} quits an app. Only if REQUEST asks to close or quit that app. It needs no open. To close only a window, use MENUS.
 {\"op\":\"press\",\"names\":[\"7\",\"Add\",\"2\",\"Equals\"]} presses buttons in this order, all in one action. If buttons share a name, press one and add \"position\", counted from 1.
 {\"op\":\"type\",\"name\":\"Subject\",\"text\":\"Hello\"} replaces the content of a text field in WINDOW.
 {\"op\":\"submit\",\"name\":\"Search\"} presses Return in a text field in WINDOW, for example to start a search after type.

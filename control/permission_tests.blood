@@ -21,14 +21,17 @@ layer Scene(program: str, app_yes: bool, yes: bool): Guard needs { std.sys.Fs } 
 }
 
 /// One request that presses `names`. Gives the code of the fault or "ok". The files stay for the next one.
-fn go(program: str, app_yes: bool, yes: bool, names: Vec<str>) -> str needs { std.sys.Fs } {
+fn go(program: str, app_yes: bool, yes: bool, names: Vec<str>) -> str needs { std.sys.Fs } { go_as(.None, program, app_yes, yes, names) }
+
+fn go_as(caller: Option<str>, program: str, app_yes: bool, yes: bool, names: Vec<str>) -> str needs { std.sys.Fs } {
     std.sys.Fs.remove("/asked") ?? ()
     provide { Scene(program, app_yes, yes) } {
         let limit = std.sync.Atomic.new(0u64)
         let ticket = Ticket { number: 1, limit: limit }
         let note = usage.Deed.new("press", .None)
+        note.caller = caller.clone()
         try {
-            let entry = enter("/", Subject.Process { pid: 7 }, ticket, mut note)?
+            let entry = enter("/", Subject.Process { pid: 7 }, false, ticket, mut note)?
             check(entry, presses(names), ticket, mut note)?
             entry.still()?
             "ok"
@@ -109,6 +112,26 @@ test "the never-touch list refuses without a question, also an app with a rememb
         save("id", "com.chase")
         save("allowed-apps.json", "[{\"program\":\"$NOTES\",\"bundle_id\":\"com.chase\"}]")
         assert go(NOTES, true, true, ["OK"]) == "blocked_app" && count_asked() == 0
+    }
+}
+
+fn added(path: str, id: str) -> str { "{\"added_apps\":[{\"path\":\"$path\",\"bundle_id\":\"$id\",\"names\":[\"X\"]}]}" }
+
+test "an app that the user added needs no question, but an assistant does" {
+    provide { std.sys.MemFs } {
+        save("id", "com.example.x")
+        save("settings.json", added("/System/Applications/Notes.app", "com.example.x"))
+        assert go(NOTES, false, true, ["OK"]) == "ok" && count_asked() == 0
+        assert go_as(.Some("Claude Code"), NOTES, false, true, ["OK"]) == "declined" && count_asked() == 1
+        // Another app at this place, the same app at another place, and wrong entries are no Yes.
+        for other in [added("/System/Applications/Notes.app", "com.example.y"), added("/Other/Notes.app", "com.example.x"), "{\"added_apps\":5}", "{\"added_apps\":[5,{\"path\":\"/System/Applications/Notes.app\"}]}"] {
+            save("settings.json", other)
+            assert go(NOTES, false, true, ["OK"]) == "declined"
+        }
+        // The lists of blocked apps win.
+        save("id", "com.apple.Terminal")
+        save("settings.json", added("/System/Applications/Notes.app", "com.apple.Terminal"))
+        assert go(NOTES, true, true, ["OK"]) == "blocked_app"
     }
 }
 

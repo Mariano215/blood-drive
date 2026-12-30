@@ -5,14 +5,25 @@ import Foundation
 protocol Control: AnyObject {
     func press(_ names: [String]) -> String
     func open(_ app: String) -> String
+    /// Asks an app to quit. Blood Drive's own window always asks the user first.
+    func close(_ app: String) -> String
+    /// A new sound. It ends a press at once, but not a task or an open question: a cough would then count as a No.
     func stop()
+    /// The user said something, or the talk is over. It ends a task too.
+    func stopAll()
+    /// Waits for the end of the task. `say` is for what the user must know before that.
+    func task(_ request: String, say: (String) -> Void) -> TaskEnd
+    /// A question of Blood Drive is on the screen. Only a click there can answer it.
+    var isAsking: Bool { get }
+    /// Runs when such a question opens.
+    var asks: (() -> Void)? { get set }
     /// The talk that asks, as the cost meter knows it, so that a report can put both together.
     var session: String? { get set }
 }
 
 let pressTool: [String: Any] = [
     "name": "press_buttons",
-    "description": "Presses buttons in the Calculator app, in order. It opens Calculator by itself. Use the names 0 to 9, Add, Subtract, Multiply, Divide, Point, Equals, Clear.",
+    "description": "Presses buttons in the Calculator app, in order. It opens Calculator by itself. Use whole numbers such as 7 or 5400, and the names Add, Subtract, Multiply, Divide, Percent, Change Sign, Point, Equals, Clear. Percent comes after its number: 20 percent of 50 is 50, Multiply, 20, Percent, Equals.",
     "parameters": [
         "type": "object",
         "properties": ["names": ["type": "array", "items": ["type": "string"], "description": "Button names in order"]],
@@ -20,7 +31,7 @@ let pressTool: [String: Any] = [
     ] as [String: Any],
 ]
 
-let calculatorButtons = Set((0...9).map(String.init) + ["Add", "Subtract", "Multiply", "Divide", "Point", "Equals", "Clear"])
+let calculatorButtons = Set((0...9).map(String.init) + ["Add", "Subtract", "Multiply", "Divide", "Percent", "Change Sign", "Point", "Equals", "Clear"])
 
 let openTool: [String: Any] = [
     "name": "open_app",
@@ -32,62 +43,202 @@ let openTool: [String: Any] = [
     ] as [String: Any],
 ]
 
-let tools = [openTool, pressTool]
+let closeTool: [String: Any] = [
+    "name": "close_app",
+    "description": "Quits a Mac app. Use it only when the user asks to close or quit an app, and not for a window, a tab or a document.",
+    "parameters": [
+        "type": "object",
+        "properties": ["app": ["type": "string", "description": "The app's name, such as Calculator"]],
+        "required": ["app"],
+    ] as [String: Any],
+]
+
+/// The small models on this Mac get these. A task starts another way there, see `kindInstructions`.
+let tools = [openTool, closeTool, pressTool]
+let allTools = tools + [taskTool]
 
 /// Runs a tool that the model chose, but only if the user's own words ask for it.
-func runTool(_ name: String, _ arguments: Any?, said: String, control: Control) -> String {
+func runTool(_ name: String, _ arguments: Any?, said: String, control: Control, say: @escaping (String) -> Void = { _ in }) -> String {
     if tookItBack(said) { return "refused: the user took it back. Do nothing." }
+    control.asks = { say(questionText) }
+    defer { control.asks = nil }
     switch name {
     case "press_buttons":
         guard asksForCalculator(said) else { return "refused: the user did not ask for Calculator. Answer without it." }
-        let names = buttonNames(arguments)
+        var names = buttonNames(arguments)
         // All or nothing: a model once put the word "no" from a correction between the buttons.
         if let odd = names.first(where: { !calculatorButtons.contains($0) }) {
+            // Another button, such as a square root. A task sees every button in the window.
+            if afterCorrection(said) == nil, !odd.isEmpty, !(control is PracticeControl) { return Permission.tell(runTask(said, control, say)) }
             return "error: nothing was pressed, because \(odd) is not a button. Call press_buttons once more with only the final version."
         }
         let signs: Set = ["Add", "Subtract", "Multiply", "Divide"]
         if zip(names, names.dropFirst()).contains(where: { signs.contains($0) && signs.contains($1) }) {
             return "error: nothing was pressed, because two signs follow each other. Ask the user to say the sum again."
         }
-        return control.press(names)
+        if asksForSum(said), afterCorrection(said) == nil {
+            if let missing = missingNumber(names, said: said) {
+                return "error: nothing was pressed, because the number \(missing) is missing. Call press_buttons once more with every number."
+            }
+            guard let placed = withPercentInPlace(names, said: said) else {
+                return "error: nothing was pressed, because Percent was there too often. Call press_buttons once more with Percent only after the number that the user called percent."
+            }
+            names = placed
+        }
+        // Without it, Calculator shows only the last number, and that would be said as the result.
+        if asksForSum(said), !signs.isDisjoint(with: names), let last = names.last, last == "Percent" || Int(last) != nil { names.append("Equals") }
+        // Something that is still open there, such as "54 times", would become a part of this sum. "Times three" goes on with the last result.
+        if asksForSum(said), !signs.isDisjoint(with: names), !names.contains("Clear"), let first = names.first, Int(first) != nil || first == "Point" { names.insert("Clear", at: 0) }
+        let result = control.press(names)
+        return asksForSum(said) ? withSumSaid(result, names) : result
     case "open_app":
         let app = toolArguments(arguments)["app"] as? String ?? ""
-        guard asksToOpen(said) else { return "refused: the user did not ask to open an app. Answer without it." }
-        switch Apps.match(app, said: said, installed: Apps.installed()) {
-        case .one(let name): return control.open(name)
-        case .several(let names): return "error: several apps fit. Ask which one: \(names.prefix(4).joined(separator: ", "))"
-        case .none: return "error: no installed app has that name. Ask which app they mean."
+        guard asksToOpen(said) else {
+            if !asksToClose(said), let text = misheard(app, said, "open") { return text }
+            return "refused: the user did not ask to open an app. Answer without it."
         }
+        return inApp(app, said) { control.open($0) }
+    case "close_app":
+        let app = toolArguments(arguments)["app"] as? String ?? ""
+        // "Windows App" is a name, and not a window.
+        guard asksToClose(said) || directRequest(said, installed: Apps.installed)?.tool == "close_app" else {
+            if !asksToOpen(said), let text = misheard(app, said, "close") { return text }
+            return "refused: the user did not ask to close an app. Answer without it."
+        }
+        return inApp(app, said) { control.close($0) }
+    case taskName:
+        guard asksForTask(said, installed: Apps.installed()) else { return "refused: the user did not ask for a task. Answer without it." }
+        return runTask(taskRequest(arguments, said: said), control, say)
     default: return "error: no such tool"
     }
 }
 
-func asksToOpen(_ text: String) -> Bool {
-    let lower = text.lowercased()
-    return ["open", "launch", "start", "bring up", "show", "switch to"].contains { lower.contains($0) }
+/// "5,400" as "5400".
+func withoutCommas(_ text: String) -> String { text.replacingOccurrences(of: ",(?=[0-9]{3}([^0-9]|$))", with: "", options: .regularExpression) }
+
+/// The numbers that the user called percent, in digits.
+func percentNumbers(_ said: String) -> [String] {
+    let words = withoutCommas(said.lowercased()).replacingOccurrences(of: "%", with: " percent ")
+        .split { !$0.isLetter && !$0.isNumber && $0 != "." }.map(String.init)
+    let speller = NumberFormatter()
+    speller.locale = Locale(identifier: "en_US")
+    speller.numberStyle = .spellOut
+    return words.indices.filter { words[$0] == "percent" && $0 > 0 }.compactMap { end in
+        if Double(words[end - 1]) != nil { return words[end - 1] }
+        let two = words[max(0, end - 2)..<end]
+        return [two.joined(separator: "-"), two.joined(separator: " "), words[end - 1]].lazy.compactMap { speller.number(from: $0)?.stringValue }.first
+    }
 }
+
+/// Small models put Percent after the wrong number, or after each one. The user's own words say where it belongs.
+/// Nil if there are too many and the words don't tell which one is right.
+func withPercentInPlace(_ names: [String], said: String) -> [String]? {
+    guard names.contains("Percent") else { return names }
+    let asked = percentNumbers(said), count = said.lowercased().matches(of: #/%|percent/#).count
+    var placed: [String] = [], number = "", found = 0
+    for name in names.filter({ $0 != "Percent" }) + [""] {
+        if name == "Point" || Int(name) != nil { number += name == "Point" ? "." : name } else {
+            if asked.contains(number) { placed.append("Percent"); found += 1 }
+            number = ""
+        }
+        if !name.isEmpty { placed.append(name) }
+    }
+    if asked.count == count, found == count {
+        // "Percent of" always multiplies, and a model once divided.
+        let signs = placed.indices.filter { ["Add", "Subtract", "Multiply", "Divide"].contains(placed[$0]) }
+        if signs.count == 1, said.lowercased().contains(#/(%|percent) of /#) { placed[signs[0]] = "Multiply" }
+        return placed
+    }
+    return names.filter { $0 == "Percent" }.count > count ? nil : names
+}
+
+let questionText = "Please answer the question on your screen."
+
+private func runTask(_ request: String, _ control: Control, _ say: (String) -> Void) -> String {
+    log("Task: \(request)")
+    say("On it.")
+    return spoken(control.task(request, say: say))
+}
+
+private func inApp(_ app: String, _ said: String, _ act: (String) -> String) -> String {
+    switch Apps.match(app, said: said, installed: Apps.installed()) {
+    case .one(let name): act(name)
+    case .several(let names): "error: several apps fit. Ask which one: \(names.prefix(4).joined(separator: ", "))"
+    case .none: "error: no installed app has that name. Ask which app they mean."
+    }
+}
+
+/// The model wants to open or close an app that the user named, but no word of theirs says which of the two. Speech to text
+/// often gets that one word wrong, and people also say "stop" or "end". So Blood Drive asks, and does nothing yet.
+func unsureCall(_ name: String, _ arguments: Any?, said: String, installed: [String] = Apps.installed()) -> (tool: String, app: String)? {
+    let words = Set(plain(said).split(separator: " ").map(String.init))
+    guard name == "open_app" || name == "close_app", !tookItBack(said), !asksToOpen(said), words.isDisjoint(with: closeVerbs.union(notAnApp)),
+          directRequest(said, installed: { installed }) == nil,
+          case .one(let app) = Apps.match(toolArguments(arguments)["app"] as? String ?? "", said: said, installed: installed) else { return nil }
+    return (name, app)
+}
+
+/// The user named the app, so the word before it was probably heard wrong. They can't know that without hearing it.
+private func misheard(_ app: String, _ said: String, _ verb: String) -> String? {
+    guard case .one(let name) = Apps.match(app, said: said, installed: Apps.installed()) else { return nil }
+    return Permission.tell("\(iHeard(said)) To \(verb) it, say: \(verb) \(name).")
+}
+
+/// For a request that led to nothing.
+func iHeard(_ said: String) -> String { "I heard: \(said.prefix(100)). I did nothing." }
+
+let taskName = "do_task"
+
+/// If the user's words ask for this tool.
+func asksFor(_ tool: String, _ said: String) -> Bool {
+    switch tool {
+    case "open_app": asksToOpen(said)
+    case "close_app": asksToClose(said)
+    case taskName: asksForTask(said, installed: Apps.installed())
+    default: asksForCalculator(said)
+    }
+}
+
+func asksToOpen(_ text: String) -> Bool {
+    hasWord(text, from: ["open", "opens", "opened", "opening", "launch", "start", "bring up", "show", "switch to"])
+}
+
+/// A window, a tab or a document is not an app, and to quit the app for it would close too much.
+func asksToClose(_ text: String) -> Bool {
+    let words = Set(plain(text).split(separator: " ").map(String.init))
+    return !words.isDisjoint(with: closeVerbs) && words.isDisjoint(with: notAnApp)
+}
+
+private let closeVerbs: Set = ["close", "quit", "exit", "shut"]
+private let notAnApp: Set = ["window", "windows", "tab", "tabs", "document", "file", "note", "dialog"]
 
 /// Small models sometimes press buttons for a question that has nothing to do with Calculator.
 /// This does not trust the model: the user's own words must ask for it.
 func asksForCalculator(_ text: String) -> Bool {
-    let words = ["calculat", "press", "button", "type", "enter", "clear", "push", "tap", "hit"]
-    let lower = text.lowercased()
-    return words.contains { lower.contains($0) }
+    // "Espresso" has "press" in it.
+    hasWord(text, from: ["press", "pressed", "button", "buttons", "type", "enter", "clear", "push", "tap", "hit"]) || plain(text).contains("calculat")
+}
+
+/// Whole words only.
+private func hasWord(_ text: String, from words: [String]) -> Bool {
+    let all = " " + plain(text) + " "
+    return words.contains { all.contains(" \($0) ") }
 }
 
 /// The user wants a sum in Calculator, so the answer must come from there and not from the model.
 func asksForSum(_ text: String) -> Bool {
     let numbers: Set = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
                         "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
-    let signs = ["times", "plus", "minus", "multipl", "divide", "add", "subtract"]
+    let signs = ["times", "plus", "minus", "multipl", "divide", "add", "subtract", "percent"]
     let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     return asksForCalculator(text) && !tookItBack(text)
         && words.filter { numbers.contains($0) || $0.allSatisfy(\.isNumber) }.count > 1
-        && (words.contains { word in signs.contains { word.hasPrefix($0) } } || text.contains { "+*/×÷−".contains($0) })
+        && (words.contains { word in word == "x" || signs.contains { word.hasPrefix($0) } } || text.contains { "+*/×÷−%".contains($0) })
 }
 
 /// Speech that is not meant for the assistant gets no answer. Typed text is always meant for it.
 func instructions(for mode: Settings.Mode) -> String {
+    let instructions = instructions + (mode == .gemini ? taskInstructions : "")
     let others = """
         You hear everything in the room. Decide first who the words are for. \
         Questions about facts, advice, words, people or numbers, follow-up questions, and requests for this Mac are for you, also without your name. \
@@ -108,8 +259,9 @@ func instructions(for mode: Settings.Mode) -> String {
 private let instructions = """
     You are Blood Drive, a voice assistant that controls this Mac. Talk like a calm, quick colleague. \
     Help with any question. Answer in one or two short spoken sentences unless you are asked for more. No lists, symbols or markdown. \
-    You can open an app with open_app. \
+    You can open an app with open_app and quit one with close_app. \
     You can press buttons in Calculator with press_buttons. Use it only when the user asks for Calculator, and answer everything else yourself. \
+    Never say that you can't use an app or press a button. If it is not clear what to do on this Mac, ask one short question. \
     If a press fails or is refused, say why in a few words and do not try it again unless the user asks. If several buttons share a name, ask which one. \
     People say um, like and you know, repeat words and correct themselves. Ignore the filler and never mention it. \
     When they correct themselves, do only the last version: "five times six, no wait, seven" means five times seven. \
@@ -151,7 +303,19 @@ final class PracticeControl: Control {
         return "\(Self.mark) \(app) was not opened. Tell the user that this was only practice."
     }
 
+    func close(_ app: String) -> String {
+        log("practice close: \(app)")
+        return "\(Self.mark) \(app) was not closed. Tell the user that this was only practice."
+    }
+
     func stop() { lock.withLock { stops += 1 } }
+    func stopAll() { stop() }
+    let isAsking = false
+    var asks: (() -> Void)?
+    func task(_ request: String, say: (String) -> Void) -> TaskEnd {
+        log("practice task: \(request)")
+        return .done(Self.spoken)
+    }
 }
 
 /// For a talk without the background app. It can answer, but not act.
@@ -160,7 +324,12 @@ final class NoControl: Control {
     static let result = "error: nothing was done, because the Blood Drive background app is not running. Say so, and give no result. Do not try again."
     func press(_ names: [String]) -> String { Self.result }
     func open(_ app: String) -> String { Self.result }
+    func close(_ app: String) -> String { Self.result }
+    func task(_ request: String, say: (String) -> Void) -> TaskEnd { .failed("The Blood Drive background app is not running.") }
+    let isAsking = false
+    var asks: (() -> Void)?
     func stop() {}
+    func stopAll() {}
 }
 
 /// Talks to the Blood Drive background app: one JSON object per line on a Unix socket.
@@ -174,17 +343,24 @@ final class SocketControl: Control {
     private var nextId = 0
     private var stopCount = 0
     var session: String?
-    /// Nil until it is asked. An older background app refuses an action with a session.
-    private var takesSession: Bool?
+    /// Nil until it is asked. An older background app refuses fields that it does not know.
+    private var features: Set<String>?
+    private let runner: TaskRunner?
+    var asks: (() -> Void)?
+    private var questionOpen = false
+    var isAsking: Bool { lock.withLock { questionOpen } }
+    /// Gets an app that is on the never-touch list. Only the user can change that, in Settings.
+    var blocked: ((String) -> Void)?
     /// Gets the app that macOS refused. If it is set, a window shows what to do.
     var refused: ((String) -> Void)?
     /// An action worked.
     var worked: (() -> Void)?
 
-    init(path: String, target: @escaping () -> Int32? = SocketControl.calculator) throws {
+    init(path: String, runner: TaskRunner? = nil, target: @escaping () -> Int32? = SocketControl.calculator) throws {
         requests = try LineSocket(path: path)
         stops = try LineSocket(path: path)
         self.target = target
+        self.runner = runner
     }
 
     static func calculator() -> Int32? {
@@ -239,14 +415,32 @@ final class SocketControl: Control {
         return "\(app) is open and in front"
     }
 
+    /// The app can still ask about work that is not saved. Then the error says so.
+    func close(_ app: String) -> String {
+        let reply = send(["op": "close", "app": app])
+        guard reply["ok"] as? Bool == true else { return failure(reply, app) }
+        worked?()
+        return "\(app) is closed"
+    }
+
     private func failure(_ reply: [String: Any], _ app: String) -> String {
         let error = reply["error"] as? [String: Any]
         if error?["code"] as? String == "not_trusted" {
             refused?(app)
             return Permission.result(app, shows: refused != nil)
         }
-        // Only the user can change these, so another try can't help.
-        let final = ["declined", "blocked_app", "bad_settings"].contains(error?["code"] as? String)
+        switch error?["code"] as? String {
+        case "blocked_app":
+            blocked?(app)
+            return Permission.tell("\(app) is on the list of apps that I don't touch. " + (blocked == nil ? "You can allow it in Settings, under Safety and Privacy." : "I opened Settings, where you can allow it."))
+        case "still_open": return Permission.tell("\(app) got the request to close, but it is still open. It may be asking about work that is not saved.")
+        case "not_open": return Permission.tell("\(app) is not open.")
+        case "declined": return Permission.tell("Okay, I left \(app) alone, because you didn't allow it.")
+        case "timeout": return Permission.tell("\(app) is starting, but its window did not appear yet.")
+        default: break
+        }
+        // Only the user can change this, so another try can't help.
+        let final = error?["code"] as? String == "bad_settings"
         return "error: \(error?["message"] ?? "it failed")" + (final ? " Do not try again." : "")
     }
 
@@ -257,15 +451,39 @@ final class SocketControl: Control {
         defer { hint.cancel() }
         do {
             var request = request
-            if let session, request["op"] as? String != "list" {
-                if takesSession == nil { takesSession = try Reports.features(requests).contains("session") }
-                if takesSession == true { request["session"] = session }
+            if request["op"] as? String != "list", session != nil || asks != nil {
+                if features == nil { features = try Reports.features(requests) }
+                if let session, features?.contains("session") == true { request["session"] = session }
+                if features?.contains("questions") == true { request["questions"] = true }
             }
-            return try requests.ask(request.merging(["id": id()]) { a, _ in a })
+            defer { setAsking(false) }
+            return try requests.ask(request.merging(["id": id()]) { a, _ in a }) { [self] state in
+                setAsking(state == "open")
+                if state == "open" { asks?() }
+            }
         } catch { return ["error": ["message": "\(error)"]] }
     }
 
-    func stop() {
+    func task(_ request: String, say: (String) -> Void) -> TaskEnd {
+        guard let runner else { return .failed("The program for longer tasks is not installed.") }
+        var told = false
+        defer { setAsking(false) }
+        let end = runner.run(request, waiting: { [self] in
+            setAsking(true)
+            // Once is enough, because the question itself is on the screen.
+            if !told { told = true; say(questionText) }
+        }, goesOn: { [self] in setAsking(false) })
+        // The background app says this about an app on its never-touch list.
+        if case .failed(let why) = end, why.contains("never touches") { blocked?("") }
+        return end
+    }
+
+    private func setAsking(_ on: Bool) { lock.withLock { questionOpen = on } }
+
+    func stop() { if runner?.isRunning != true, !isAsking { stopAll() } }
+
+    func stopAll() {
+        runner?.stop()
         lock.withLock { stopCount += 1 }
         let message: [String: Any] = ["id": id(), "op": "stop"]
         stopQueue.async { [stops] in
@@ -328,7 +546,8 @@ final class LineSocket {
 
     deinit { close(fd) }
 
-    func ask(_ message: [String: Any]) throws -> [String: Any] {
+    /// `question` hears "open" and "closed" while Blood Drive asks the user something. The reply comes after that.
+    func ask(_ message: [String: Any], question: (String) -> Void = { _ in }) throws -> [String: Any] {
         try reconnect()
         var line = try JSONSerialization.data(withJSONObject: message)
         line.append(10)
@@ -344,7 +563,9 @@ final class LineSocket {
             if let end = buffer.firstIndex(of: 10) {
                 let reply = buffer[buffer.startIndex..<end]
                 buffer = Data(buffer[(end + 1)...])
-                return try JSONSerialization.jsonObject(with: reply) as? [String: Any] ?? [:]
+                let json = try JSONSerialization.jsonObject(with: reply) as? [String: Any] ?? [:]
+                if let state = json["question"] as? String { question(state); continue }
+                return json
             }
             var chunk = [UInt8](repeating: 0, count: 4096)
             let n = read(fd, &chunk, chunk.count)

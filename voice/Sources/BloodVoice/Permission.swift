@@ -91,6 +91,9 @@ struct Permission: Equatable {
         return "\(mark)macOS doesn't let me use \(app) yet. \(how)\(end)"
     }
 
+    /// A result that is said as it is.
+    static func tell(_ text: String) -> String { mark + text + end }
+
     /// The sentence in such a result. It is said as it is, because a small model said only "I can't control that app right now".
     static func sentence(in result: String) -> String? {
         guard result.hasPrefix(mark), let last = result.range(of: end) else { return nil }

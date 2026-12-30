@@ -18,7 +18,40 @@ pub fn app_folders(home: str) -> Vec<str> needs { std.sys.Fs } {
         let real = try { std.sys.Fs.resolve(home)? } catch { std.sys.IoError { .. } => return folders }
         folders.push(std.path.join(real, "Applications"))
     }
-    folders
+    with_inner(folders)
+}
+
+/// These folders and the ones inside them, because some apps come in a folder of their own, such as DaVinci Resolve. No deeper, and no link.
+pub fn with_inner(folders: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let all = folders.clone()
+    for base in folders {
+        if base.starts_with("/System/") { continue }
+        for entry in std.sys.Fs.list(base) ?? [] {
+            let path = std.path.join(base, entry.name)
+            if entry.name.ends_with(".app") || all.contains(path) || (std.sys.Fs.resolve(path) ?? "") != path || !is_folder(path) { continue }
+            all.push(path)
+        }
+    }
+    all
+}
+
+/// The names of all installed apps and of the `added` ones, for a check that needs no path. Opening one looks it up again.
+pub fn app_names(folders: Vec<str>, added: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = ["Finder"]
+    for folder in folders {
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if !entry.name.ends_with(".app") { continue }
+            let name = entry.name[0..entry.name.len() - 4].clone()
+            if !names.contains(name) { names.push(name) }
+        }
+    }
+    for path in added {
+        let file = last_part(path)
+        let name = file[0..file.len() - 4].clone()
+        if !names.contains(name) { names.push(name) }
+    }
+    names
 }
 
 /// Why `name` can't be the plain name of an app. A name never becomes a path or an argument: it is
@@ -31,8 +64,8 @@ pub fn app_name_problem(name: str) -> Option<str> {
     .None
 }
 
-/// The real folder of the only app with this name, in any letter case.
-pub fn find_bundle(name: str, folders: Vec<str>) -> str needs { std.sys.Fs } fails { Fault } {
+/// The real folder of the only app with this name, in any letter case. `added` are the apps that the user picked, in any folder.
+pub fn find_bundle(name: str, folders: Vec<str>, added: Vec<str>) -> str needs { std.sys.Fs } fails { Fault } {
     if std.text.eq_fold(name, "Finder") { return FINDER }
     // A folder that is itself a link could lead to a disk image, so it does not count.
     let real_folders = folders.filter({ f => (std.sys.Fs.resolve(f) ?? "") == f })
@@ -47,6 +80,10 @@ pub fn find_bundle(name: str, folders: Vec<str>) -> str needs { std.sys.Fs } fai
             // Two links to one app are one app.
             if inside && !found.contains(real) { found.push(real) }
         }
+    }
+    // Not a link, because it could lead to another app later.
+    for path in added {
+        if std.text.eq_fold(last_part(path), "$name.app") && (std.sys.Fs.resolve(path) ?? "") == path && is_folder(path) && !found.contains(path) { found.push(path.clone()) }
     }
     if found.len() == 0 { fail Fault { code: "not_found", message: "No installed app has that name. Give the full name of its file, such as Google Chrome." } }
     if found.len() > 1 {

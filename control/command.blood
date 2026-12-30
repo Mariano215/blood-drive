@@ -4,7 +4,7 @@ namespace control
 @derive(Copy)
 pub enum BadArgs { Pid, Command }
 
-pub const USAGE: str = "open APP | PID [press NAME... | pick POSITION NAME | type NAME TEXT | submit NAME | set NAME on|off | choose NAME NAME... | wait NAME SECONDS | wait-window TITLE SECONDS]"
+pub const USAGE: str = "open APP | close APP | PID [press NAME... | pick POSITION NAME | type NAME TEXT | submit NAME | set NAME on|off | choose NAME NAME... | wait NAME SECONDS | wait-window TITLE SECONDS]"
 
 /// True if the program stays in the background, and false if it runs one command. macOS gives no arguments when
 /// a person opens the app or it starts at login, and that must read no app. run.sh without arguments lists
@@ -13,9 +13,9 @@ pub fn serves(args: Vec<str>, status_file: str) -> bool { (args.len() == 1 && ar
 
 pub fn parse_args(args: Vec<str>) -> Action fails { BadArgs } {
     if args.len() == 0 { return Action.List { pid: .None } }
-    if args[0] == "open" {
+    if args[0] == "open" || args[0] == "close" {
         if args.len() != 2 || app_name_problem(args[1]).is_some() { fail BadArgs.Command }
-        return Action.Open { app: args[1].clone() }
+        return if args[0] == "open" { Action.Open { app: args[1].clone() } } else { Action.Close { app: args[1].clone() } }
     }
     let n = try { std.num.parse_i64(args[0])? } catch { _ => fail BadArgs.Pid }
     let .Some(pid) = valid_pid(n) else { fail BadArgs.Pid }
@@ -72,7 +72,7 @@ pub fn new_request(op: str) -> Request {
     Request {
         id: 1, op: op.clone(), pid: .None, names: .None, position: .None, name: .None, search: .None, text: .None,
         path: .None, on: .None, window: .None, timeout_ms: .None, app: .None, call: .None,
-        session: .None, caller: .None, about: .None, last: .None,
+        session: .None, caller: .None, questions: .None, about: .None, last: .None,
     }
 }
 
@@ -90,6 +90,7 @@ pub fn request_for(action: Action) -> Request {
         }
         .Menus { pid } => Request { pid: .Some(pid.to_i64()), ..new_request("menus") },
         .Open { app } => Request { app: .Some(app.clone()), ..new_request("open") },
+        .Close { app } => Request { app: .Some(app.clone()), ..new_request("close") },
         .Wait { pid, sight, ms } => {
             let r = Request { pid: .Some(pid.to_i64()), timeout_ms: .Some(ms), ..new_request("wait") }
             match sight {
@@ -109,8 +110,9 @@ pub fn request_for(action: Action) -> Request {
                 .Choose { path } => Request { path: .Some(path.clone()), ..new_request("choose") },
                 .Submit { field, .. } => at_field("submit", field),
                 .Set { name, on } => Request { name: .Some(name.clone()), on: .Some(on), ..new_request("set") },
-                // `Open` is an action of its own, so it is never in this list.
+                // These two are actions of their own, so they are never in this list.
                 .Open { app } => Request { app: .Some(app.clone()), ..new_request("open") },
+                .Close { app } => Request { app: .Some(app.clone()), ..new_request("close") },
             }
             r.pid = .Some(pid.to_i64())
             r
@@ -135,6 +137,7 @@ pub fn describe(request: Request, reply: Reply) -> str {
     if request.path is .Some(path) { out.push("chose ${std.text.join(path, " > ")}\n") }
     if request.op == "wait" { out.push("found $name\n") }
     if request.app is .Some(app) && reply.pid is .Some(pid) { out.push("opened $app, process ID $pid\n") }
+    if request.op == "close" { out.push("closed ${request.app ?? ""}\n") }
     if reply.changed is .Some(changed) {
         let state = if request.on ?? false { "on" } else { "off" }
         out.push(if changed { "set $name $state\n" } else { "$name was already $state\n" })

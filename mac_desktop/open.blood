@@ -5,6 +5,8 @@ namespace mac_desktop
 /// PROC_UID_ONLY: the processes of one user. Another user can have the same app open.
 const OF_USER: u32 = 4
 const MAX_PROCESSES: u64 = 16384
+/// How long a new app may refuse before it counts, in nanoseconds.
+const REFUSAL_TIME: u64 = 3000000000
 
 pub shareable extern service Launch {
     fn url_new(alloc: Option<std.ffi.Ptr<u8>>, path: [u8], folder: u8) -> Option<std.ffi.Ptr<u8>> = "CFURLCreateFromFileSystemRepresentation"
@@ -83,15 +85,85 @@ pub fn open_app(bundle: str, program: str, ms: u64, going: () -> bool) -> i32
     ready(program, ms, going)?
 }
 
+/// The process of this user that runs `program`, or the same code in another folder.
+pub fn process_of(program: str) -> Option<i32> needs { Cf, AskSys, Launch, Code } {
+    let found = running(program)
+    if found.is_empty() { found = running_elsewhere(program) }
+    if found.is_empty() { .None } else { .Some(found[0]) }
+}
+
+const QUIT_KEYS: str = "AXRole,AXChildren,AXTitle,AXMenuItemCmdChar,AXMenuItemCmdModifiers,AXEnabled"
+
+/// Asks an app to quit through its own menu, and waits until it is gone. The app can still ask the user to save.
+/// It finds the item by its shortcut, Command and Q, because its title differs in every language.
+pub fn quit_app(pid: i32, ms: u64, going: () -> bool) needs { Sys, AskSys, std.tasks.Tasks } fails { Error } {
+    let before = program(pid)
+    let item = quit_item(pid, going)?
+    defer Cf.release(item)
+    let end = std.perf.now_ns() + ms * 1000000
+    // An app that quits at once has no time to answer. If it is still there, the wait below says so.
+    try { act(item, "AXPress", { _ => () }, going)? } catch {
+        Error.Problem { code, message } => if code != "no_answer" { fail problem(code, message) }
+        e => fail e
+    }
+    while program(pid) == before {
+        if std.perf.now_ns() >= end { fail problem("still_open", "The app got the request to quit but is still open. It may be asking about work that is not saved. Answer it there.") }
+        pause(going)?
+    }
+}
+
+/// The caller releases it. macOS keeps the menu with this item right after the Apple menu, in every app.
+priv fn quit_item(pid: i32, going: () -> bool) -> std.ffi.Ptr<u8> needs { Sys } fails { Error } {
+    let app = app_of(pid)?
+    defer Cf.release(app)
+    let none = problem("not_possible", "That app has no Quit in its menu, so Blood Drive can't close it.")
+    let .Some(bar) = attribute(app, "AXMenuBar")? else { fail none }
+    defer Cf.release(bar)
+    let keys = new_names(QUIT_KEYS)
+    defer Cf.release(keys)
+    let .Some(top) = attributes(bar, keys)? else { fail none }
+    defer Cf.release(top)
+    let .Some(menus) = children_in(top) else { fail none }
+    if Cf.array_count(menus) < 2 { fail none }
+    let .Some(own) = Cf.array_at(menus, 1) else { fail none }
+    let .Some(found) = quit_in(own, keys, going)? else { fail none }
+    found
+}
+
+priv fn quit_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, going: () -> bool) -> Option<std.ffi.Ptr<u8>> needs { Sys } fails { Error } {
+    if !going() { fail .Stopped }
+    let .Some(values) = attributes(el, keys)? else { return .None }
+    defer Cf.release(values)
+    let .Some(children) = children_in(values) else { return .None }
+    for i in 0..Cf.array_count(children) {
+        let .Some(child) = Cf.array_at(children, i) else { continue }
+        let .Some(own) = attributes(child, keys)? else { continue }
+        defer Cf.release(own)
+        if text_at(own, 0) == "AXMenu" { return quit_in(child, keys, going)? }
+        // No modifier means Command alone. With Option, the same key is "Quit and Keep Windows".
+        let plain = if Cf.array_at(own, 4) is .Some(m) && Cf.type_of(m) == Cf.number_type() { let n: i32 = 0; Cf.number_get(m, SINT32, mut n) != 0 && n == 0 } else { true }
+        if std.text.lower(text_at(own, 3)) != "q" || !plain { continue }
+        if !is_enabled(own) { fail problem("disabled", "The app does not let itself quit now. A window in it may wait for an answer.") }
+        return .Some(Cf.retain(child))
+    }
+    .None
+}
+
 /// Waits until a process of this user runs `program`, or the same code in another folder, and has a window.
 priv fn ready(program: str, ms: u64, going: () -> bool) -> i32 needs { Sys, AskSys, Launch, Code, std.tasks.Tasks } fails { Error } {
-    let end = std.perf.now_ns() + ms * 1000000
+    let start = std.perf.now_ns()
+    let end = start + ms * 1000000
     loop {
         let found = running(program)
         if found.is_empty() { found = running_elsewhere(program) }
         for pid in found {
             if !going() { fail .Stopped }
-            if has_window(pid)? { return pid }
+            // Some apps, such as those made with Electron, refuse while they start. A real refusal stays.
+            let there = try { has_window(pid)? } catch {
+                Error.NotTrusted => if std.perf.now_ns() < start + REFUSAL_TIME { false } else { fail .NotTrusted }
+                e => fail e
+            }
+            if there { return pid }
         }
         // 50 ms between looks, but a stop is seen sooner.
         for _i in 0..5 {

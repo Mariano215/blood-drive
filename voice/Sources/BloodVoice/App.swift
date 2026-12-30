@@ -58,7 +58,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         menu.addItem(.separator())
         fangItem.target = self
         menu.addItem(fangItem)
-        for (title, action) in [("Settings…", #selector(openSettings)), ("Reports…", #selector(openReports)), (OneApp.current == nil ? "Quit Blood Drive Voice" : "Quit Voice", #selector(quit))] {
+        for (title, action) in [("Settings…", #selector(openSettings)), ("Reports…", #selector(openReports)), ("Quit \(FrontWindow.name)", #selector(quit))] {
             menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
         }
         item.menu = menu
@@ -72,23 +72,34 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         openFront()
-        guard let app = OneApp.current else { return }
+        guard let app = OneApp.current else { return offerClaude() }
         // The watcher of an update waits for this. See Trial.swift.
         Trial.started(app)
         if let note = Trial.takeNote() { tell(note, title: "The update was not installed") }
         if let misplaced = app.misplaced { return tell(misplaced, title: "Blood Drive is not in Applications") }
         Access.listen { [weak self] allowed in
             // One question at a time: first what happens to the old one.
-            if let self, !self.offersOld { self.permission?.change { $0.heard(allowed: allowed) } }
+            if let self, !self.offersOld {
+                self.permission?.change { $0.heard(allowed: allowed) }
+                if allowed { self.offerClaude() }
+            }
         }
         Access.ask()
     }
+
+    private lazy var claude = ClaudeHint(front.window) { [weak self] in self?.open(["claude"]) }
+    private func offerClaude() { Task { await claude.offer() } }
 
     /// Only the downloaded app has it. The launcher says when the permission is there.
     private lazy var permission = OneApp.current.map { app in
         PermissionWindow(app.url) { [weak self] in
             Task {
-                do { try await Task.detached { try Background.quit([app.url], sparing: app.voice) }.value } catch { self?.tell("\(error)", title: "Blood Drive did not restart") }
+                do {
+                    let gone = try await Task.detached {
+                        try Background.quit(app) { DispatchQueue.main.sync { MainActor.assumeIsolated { Self.quitsAnyway("Restart") } } }
+                    }.value
+                    guard gone else { return }
+                } catch { self?.tell("\(error)", title: "Blood Drive did not restart") }
                 await Self.serve(app)
             }
         }
@@ -112,6 +123,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
                 self?.permission?.change { $0.refused(app) }
                 Access.ask(refused: true)
             } } }
+            real.blocked = { [weak self] _ in DispatchQueue.main.async { MainActor.assumeIsolated { self?.open(["safety"]) } } }
             real.worked = { [weak self] in DispatchQueue.main.async { MainActor.assumeIsolated { self?.permission?.change { $0.worked() } } } }
         }
         return control
@@ -316,6 +328,8 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
                     if let problem { self.tell(problem) }
                 } }
                 engine.onNotice = { [weak self] text in DispatchQueue.main.async { if self?.session == mine { self?.notice = text.isEmpty ? nil : text; self?.show() } } }
+                front.hear(nil)
+                engine.onHeard = { [weak self] text in DispatchQueue.main.async { if self?.session == mine { self?.front.hear(text) } } }
                 // Off the audio thread, because the engine asks the speaker what it does now.
                 audio.devicesChanged = { [weak engine] in DispatchQueue.global(qos: .userInitiated).async { engine?.devicesChanged() } }
                 self.audio = audio
@@ -398,7 +412,34 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
     /// With a window left open, macOS thinks that the app still runs and does not start it again.
     func applicationWillTerminate(_ notification: Notification) { windows.filter(\.isRunning).forEach { $0.terminate() } }
 
+    private var quitting = false
+
+    /// In the downloaded app, everything of it ends: also the background app and the launcher. This program is the last.
     @objc private func quit() {
+        guard inTerminal == nil, let app = OneApp.current else { return leave() }
+        guard !quitting else { return }
+        quitting = true
+        Task {
+            defer { quitting = false }
+            do {
+                let gone = try await Task.detached {
+                    try Background.quit(app) { DispatchQueue.main.sync { MainActor.assumeIsolated { Self.quitsAnyway("Quit") } } }
+                }.value
+                if gone { leave() }
+            } catch { tell("\(error)", title: "Blood Drive did not quit") }
+        }
+    }
+
+    private static func quitsAnyway(_ what: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Blood Drive is still doing a task. \(what) anyway?"
+        alert.addButton(withTitle: what)
+        alert.addButton(withTitle: "Cancel")
+        NSApplication.shared.activate()
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func leave() {
         work?.cancel()
         windows.filter(\.isRunning).forEach { $0.terminate() }
         let wasOn = state == .on
@@ -477,9 +518,10 @@ struct FrontWindow {
     private let button: NSButton
     private let closing = NSTextField(labelWithString: "")
     private let news = NSTextField(labelWithString: "")
+    private let heard = NSTextField(labelWithString: "")
     private let update: NSStackView, old: NSStackView
     /// In the downloaded app, the person knows only one name.
-    static let name = OneApp.current == nil ? "Blood Drive Voice" : "Blood Drive"
+    static let name = OneApp.current == nil ? "Blood Drive Voice" : Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Blood Drive"
     static let goesOn = "You can close this window. \(name) goes on."
     static let staysOn = "If you close this window, the microphone stays on."
 
@@ -493,6 +535,9 @@ struct FrontWindow {
             """)
         text.preferredMaxLayoutWidth = 360
         note.textColor = .secondaryLabelColor
+        heard.textColor = .secondaryLabelColor
+        heard.lineBreakMode = .byTruncatingTail
+        heard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         news.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
         update = NSStackView(views: [news, NSButton(title: Updates.button, target: target, action: getUpdate)])
         update.isHidden = true
@@ -503,7 +548,7 @@ struct FrontWindow {
         old.alignment = .leading
         old.isHidden = true
         let buttons = NSStackView(views: [NSButton(title: "Settings…", target: target, action: settings), button])
-        let all = NSStackView(views: [title, text, closing, note, buttons, old, update])
+        let all = NSStackView(views: [title, text, closing, note, heard, buttons, old, update])
         all.orientation = .vertical
         all.alignment = .leading
         all.spacing = 12
@@ -515,6 +560,12 @@ struct FrontWindow {
         // Wide enough for the longest note, so that the window keeps its size during a talk.
         window.setContentSize(NSSize(width: 440, height: all.fittingSize.height))
         window.center()
+    }
+
+    /// The last sentence, so that the person can see a word that was heard wrong. It is in no file.
+    func hear(_ text: String?) {
+        heard.stringValue = text.map { "Heard: \($0)" } ?? " "
+        heard.toolTip = text
     }
 
     func show(_ note: String, _ button: String, _ canPress: Bool, listens: Bool, update: Updates.Version?, old: Bool = false) {

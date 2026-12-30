@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Tests `blood-drive mcp`, the way in for AI assistants, against the background server with a fake Mac behind it.
 It needs no permission, no assistant and no network, and presses nothing. Run ./mcp_test.py [TEST...]"""
-import json, os, pty, select, subprocess, sys, time
+import json, os, plistlib, pty, select, shutil, subprocess, sys, time
 
 wanted = sys.argv[1:]
-from control_test import Server, lines, make_apps, save, tool
+from control_test import Server, binary, lines, make_apps, save, tool
 
 NOW = "2026-07-28"
 SCREEN = {"items": [
@@ -268,6 +268,32 @@ def test_blocked_apps(s):
     a.end()
 
 
+def test_a_call_after_quit_starts_only_the_background_app_again(s):
+    app = s.dir + "/Blood Drive.app"
+    os.makedirs(app + "/Contents/MacOS")
+    shutil.copy(binary, app + "/Contents/MacOS/fake")
+    with open(app + "/Contents/Info.plist", "wb") as f:
+        plistlib.dump({"CFBundleIdentifier": "local.blood-drive-test-mcp", "CFBundleExecutable": "fake", "CFBundlePackageType": "APPL", "LSUIElement": True}, f)
+    a, b = Assistant(s, BLOOD_DRIVE_APP=app), Assistant(s, "claude-ai", BLOOD_DRIVE_APP=app)
+    assert not a.use("read_window", pid=1)[1]
+    assert s.client().ask(1, "quit")["ok"] and s.p.wait(timeout=2) == 0
+    begin = time.time()
+    texts = []
+    try:
+        for one in (a, b):
+            text, bad = one.use("read_window", pid=1)
+            texts.append((bad, text[:150]))
+        # The one that worked before hears of the end once, and is held back for 10 seconds. Nobody waits long.
+        assert texts[0][0] and "The user stopped" in texts[0][1] and not texts[1][0] and time.time() - begin < 5, texts
+        found = subprocess.run(["pgrep", "-fl", os.path.realpath(app)], capture_output=True, text=True).stdout.splitlines()
+        # One copy, started with `serve`, which leaves the voice app and the microphone out.
+        assert len(found) == 1 and found[0].endswith(" serve"), found
+    finally:
+        s.client().ask(1, "quit")
+    a.end(), b.end()
+    s.p.wait(), until(lambda: not os.path.exists(s.path)), s.start()
+
+
 def test_stop(s):
     with_screen(s)
     a = Assistant(s)
@@ -413,6 +439,78 @@ def test_connect_says_whom_a_yes_covers(s):
         assert ("sessions elsewhere" in said) == covers, said
         os.close(ours)
     assert not os.path.exists(s.home + "/Claude extension")
+
+
+CLAUDE = """#!/bin/sh
+# Claude Code in a few lines. The file `entry` is its settings.
+cd "$(dirname "$0")/.."
+echo "$PWD: $*" >> calls
+case "$2" in
+  add) [ ! -e entry ] || exit 1; for last; do before=$now now=$last; done; printf '  Command: %s\\n  Args: mcp\\n' "$before" > entry ;;
+  get) if [ -e hangs ]; then exit 3; fi
+    if [ -e entry ]; then cat entry; elif [ -e plugin ]; then echo 'No MCP server named "blood-drive". Configured servers: plugin:blood-drive:blood-drive' >&2; exit 1
+    else echo 'No MCP server named "blood-drive". Run `claude mcp add` to add one.' >&2; exit 1; fi ;;
+  remove) rm entry ;;
+esac
+"""
+
+
+def person(s, args, answer, env):
+    """Runs the command in a terminal, as Terminal and the Settings window do."""
+    ours, theirs = pty.openpty()
+    p = subprocess.Popen([tool, *args], env=env, stdin=theirs, stdout=theirs, stderr=theirs)
+    os.close(theirs)
+    said = ""
+    while True:
+        try:
+            data = os.read(ours, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        if "Type yes to go on:" not in said and "Type yes to go on:" in said + data.decode():
+            os.write(ours, answer)
+        said += data.decode()
+    os.close(ours)
+    return p.wait(timeout=5), said
+
+
+def test_connect_and_disconnect(s):
+    # Without a PATH that has it, as in an app that Finder starts. The folder of nvm is the least usual one.
+    home = s.dir + "/home"
+    root = home + "/.nvm/versions/node/v22.1.0"
+    env = {**s.env, "HOME": home, "PATH": "/usr/bin:/bin"}
+    app = os.path.exists("/Applications/Claude.app")
+
+    def status():
+        r = subprocess.run([tool, "connect", "status"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stderr == "", r
+        return dict(line.split(" ") for line in r.stdout.splitlines())
+
+    assert status() == {"claude-code": "missing", "claude-app": "off" if app else "missing"}
+    assert person(s, ["connect", "claude-code"], b"yes\n", env)[0] == 1
+    os.makedirs(root + "/bin")
+    open(root + "/bin/claude", "w").write(CLAUDE)
+    os.chmod(root + "/bin/claude", 0o755)
+    assert status()["claude-code"] == "off"
+    open(root + "/plugin", "w").close()
+    assert status()["claude-code"] == "plugin"
+    os.remove(root + "/plugin")
+    code, said = person(s, ["connect", "claude-code"], b"no\n", env)
+    assert code == 1 and "Nothing was changed." in said and status()["claude-code"] == "off"
+    code, said = person(s, ["connect", "claude-code"], b"yes\n", env)
+    assert code == 0 and "can use Blood Drive now" in said and status()["claude-code"] == "on", said
+    assert "mcp add --transport stdio --scope user blood-drive -- " + os.path.realpath(tool) + " mcp" in open(root + "/calls").read()
+    open(root + "/hangs", "w").close()
+    assert status()["claude-code"] == "unknown"
+    os.remove(root + "/hangs")
+    open(root + "/entry", "w").write("  Command: /old/blood-drive\n")
+    assert status()["claude-code"] == "other"
+    for args, code in ((["disconnect"], 2), (["disconnect", "claude-app"], 2), (["disconnect", "claude-code"], 0), (["disconnect", "claude-code"], 1)):
+        assert subprocess.run([tool, *args], env=env, stdin=subprocess.DEVNULL, capture_output=True).returncode == code, args
+    assert status()["claude-code"] == "off"
+    os.makedirs(home + "/Library/Application Support/Claude/Claude Extensions/local.mcpb.blood-drive.blood-drive")
+    assert status()["claude-app"] == ("on" if app else "missing")
 
 
 def test_connect_needs_a_person(s):

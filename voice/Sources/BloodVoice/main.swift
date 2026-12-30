@@ -41,6 +41,8 @@ func run(_ arguments: [String]) async throws {
     case ("settings", 1): settings.list.forEach { print("\($0.0): \($0.1)") }
     case ("window", 1): await SettingsWindow.show()
     case ("window", 2) where words[1] == "reports": await SettingsWindow.show(.reports)
+    case ("window", 2) where words[1] == "safety": await SettingsWindow.show(.safety)
+    case ("window", 2) where words[1] == "claude": await SettingsWindow.show(.claude)
     case ("set", 3): try Settings.save(words[1], words[2])
     case ("models", 1): try await Chat.models().forEach { print($0) }
     case ("voices", 1): try await LocalVoice.names().forEach { print($0) }
@@ -66,7 +68,7 @@ func makeEngine(_ settings: Settings, _ speaker: Speaker, _ control: Control) th
 
 func makeControl(_ settings: Settings) -> Control {
     guard settings.actions != .practice else { return PracticeControl() }
-    do { return try SocketControl(path: Settings.socket) } catch {
+    do { return try SocketControl(path: Settings.socket, runner: TaskRunner.findClient().map(TaskRunner.init)) } catch {
         log("\(error) It can talk, but not act.")
         return NoControl()
     }
@@ -74,8 +76,8 @@ func makeControl(_ settings: Settings) -> Control {
 
 func showActions(_ settings: Settings) {
     print(settings.actions == .practice
-        ? "Practice: buttons are only printed. To press them in Calculator, use --actions calculator."
-        : "Buttons are pressed in Calculator.")
+        ? "Practice: actions are only printed. To do them, use --actions apps."
+        : "Blood Drive can act in your apps.")
 }
 
 func type(_ settings: Settings) async throws {
@@ -88,7 +90,7 @@ func type(_ settings: Settings) async throws {
         print("> ", terminator: "")
         fflush(stdout)
         guard let line = readLine(), !line.isEmpty else { return }
-        _ = try await chat.reply(to: line, say: { print($0, terminator: ""); fflush(stdout) }, act: { runTool($0, $1, said: $2, control: control) })
+        _ = try await chat.reply(to: line, say: { print($0, terminator: ""); fflush(stdout) }, act: { runTool($0, $1, said: $2, control: control, say: { print($0) }) })
         print()
     }
 }

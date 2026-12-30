@@ -9,8 +9,20 @@ pub struct Rules {
     pub blocked: Vec<str>
     /// Identifiers that the user took off the built-in list.
     pub unblocked: Vec<str>
+    /// Apps that the user picked in the Settings window. That counts as a Yes, but never for an assistant.
+    pub added: Vec<AddedApp>
     /// Why the stricter choice applies.
     pub warning: Option<str>
+}
+
+/// `path` is the folder of the app. Both must match.
+@derive(Eq)
+pub struct AddedApp { pub path: str, pub bundle_id: str }
+
+/// The apps that the user added, for a search by name. A damaged file adds none.
+pub fn added_apps(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let rules = try { read_rules(folder)? } catch { Fault { .. } => return [] }
+    rules.added.map({ a => a.path.clone() })
 }
 
 const BAD: str = "Blood Drive's settings.json is damaged, so nobody knows which apps you blocked. No app is touched until it is repaired."
@@ -19,7 +31,7 @@ const BAD: str = "Blood Drive's settings.json is damaged, so nobody knows which 
 /// If the user's own blocks can't be read, this fails, because guessing could open a blocked app.
 pub fn read_rules(folder: str) -> Rules needs { std.sys.Fs } fails { Fault } {
     let path = std.path.join(folder, "settings.json")
-    let r = Rules { every: false, blocked: [], unblocked: [], warning: .None }
+    let r = Rules { every: false, blocked: [], unblocked: [], added: [], warning: .None }
     let bad = Fault { code: "bad_settings", message: BAD }
     let all = try {
         if !std.sys.Fs.exists(path)? { return r }
@@ -36,6 +48,14 @@ pub fn read_rules(folder: str) -> Rules needs { std.sys.Fs } fails { Fault } {
             .None => { r.warning = .Some("unblocked_apps in settings.json is not valid, so the whole never-touch list applies.") }
         }
     }
+    // An entry that is not valid is no Yes, so Blood Drive asks.
+    if all.get_view("added_apps") is .Some(v) { if v.is_array() { for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        let .Some(path) = item.get_view("path") else { continue }
+        let .Some(id) = item.get_view("bundle_id") else { continue }
+        let app = AddedApp { path: path.as_str() ?? "", bundle_id: id.as_str() ?? "" }
+        if app.path.starts_with("/") && app.path.ends_with(".app") { r.added.push(move app) }
+    } } }
     if all.get_view("confirm") is .Some(v) {
         match v.as_str() ?? "" {
             "risky" => {}

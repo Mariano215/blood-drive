@@ -63,7 +63,7 @@ fn ask(args: Vec<str>) -> u8 needs {
     let found: Option<std.os.Fd> = match (try std.sys.Unix.connect(path)).ok() { .Some(fd) => .Some(move fd), .None => launch(path) }
     let .Some(fd) = found else { return explain("Blood Drive did not start.", 70) }
     defer std.sys.Net.close_quiet(move fd)
-    let end = brain.run(fd, move settings, request) { e => if events { write_line(event_line(e)) } else { std.sys.Stdio.eprintln(plain(event_text(e))); true } }
+    let end = brain.run(fd, move settings, request, control.app_names(control.app_folders(std.sys.Env.var("HOME") ?? ""), control.added_apps(control.folder()))) { e => if events { write_line(event_line(e)) } else { std.sys.Stdio.eprintln(plain(event_text(e))); true } }
     if events {
         let told = write_line(match end {
             .Done { answer } => Line { answer: .Some(answer.clone()), ..new_line("done") },
