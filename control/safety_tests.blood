@@ -33,7 +33,7 @@ fn result(program: str, after: str, yes: bool, acts: Vec<Act>, stopped: bool) ->
             allow_all([program.clone(), after.clone()])
             let ticket = Ticket { number: 1, limit: limit }
             let note = usage.Deed.new("press", .None)
-            let code = try { check(enter("/", Subject.Process { pid: 7 }, ticket, mut note)?, acts, ticket, mut note)?; "ok" } catch { Fault { code, .. } => code.clone() }
+            let code = try { check(enter("/", Subject.Process { pid: 7 }, false, ticket, mut note)?, acts, ticket, mut note)?; "ok" } catch { Fault { code, .. } => code.clone() }
             (code, asked())
         }
     }
@@ -143,7 +143,7 @@ fn open_result(program: str) -> str needs { Guard, std.sys.Fs } {
     let limit = std.sync.Atomic.new(0u64)
     allow_all([program.clone()])
     let note = usage.Deed.new("open", .None)
-    try { check(enter("/", Subject.Program { path: program.clone() }, Ticket.free(limit), mut note)?, [Act.Open { app: "Any" }], Ticket.free(limit), mut note)?; "ok" } catch { Fault { code, .. } => code.clone() }
+    try { check(enter("/", Subject.Program { path: program.clone() }, false, Ticket.free(limit), mut note)?, [Act.Open { app: "Any" }], Ticket.free(limit), mut note)?; "ok" } catch { Fault { code, .. } => code.clone() }
 }
 
 test "an app without a known program is refused, whatever the answer would be" {
@@ -196,18 +196,41 @@ test "Finder does not ask for harmless items, and other apps not for Finder's wo
         assert finder_menu(["Window", "Move & Resize", "Left"]) == "ok"
         assert finder_menu(["Window", "Merge All Windows"]) == "ok"
         assert result(FINDER_PROGRAM, FINDER_PROGRAM, false, [Act.Type { field: "Search", text: "tea" }], false).0 == "ok"
-        for name in ["Move", "Rename…", "Replace", "Merge", "Undo", "Redo", "Put Back"] { assert !asks(name) }
+        for name in ["Move", "Rename…", "Merge", "Undo", "Redo", "Put Back"] { assert !asks(name) }
         // An app that calls itself Finder is another app.
         assert result("/Applications/Finder.app/Contents/MacOS/Finder", "", false, [press("Move")], false).0 == "ok"
         assert asks("Empty Trash") && asks("Delete Immediately…")
     }
 }
 
+fn app_menu(path: Vec<str>) -> str needs { Guard, std.sys.Fs } { result("/Applications/A.app/Contents/MacOS/A", "", false, [Act.Choose { path: path.clone() }], false).0 }
+
+test "buttons and menu items that overwrite, reset or end something ask in every app" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        let app = "/Applications/A.app/Contents/MacOS/A"
+        for name in ["Replace", "Replace All", "Revert", "Revert to Saved", "Reset", "Restore…", "Restore Defaults", "Format", "Restart", "Restart…", "Shut Down…", "Log Out Ann…", "Sign Out", "logoutButton"] {
+            assert asks(name)
+            assert app_menu(["File", name.clone()]) == "declined"
+        }
+        assert app_menu(["File", "Revert To", "Last Opened"]) == "declined"
+        // The name of the app is no search.
+        assert app_menu(["Find My", "Sign Out"]) == "declined"
+        let harmless: Vec<Vec<str>> = [["Format", "Font", "Bold"], ["Format", "Make Plain Text"], ["Edit", "Find", "Find and Replace…"], ["Edit", "Find", "Replace and Find Next"], ["Format", "Format Cells…"]]
+        for path in harmless { assert app_menu(path) == "ok" }
+        for name in ["Format Painter", "Start", "Log", "Sign In", "Presets", "Replace & Find", "Find and Replace…"] { assert !asks(name) }
+        // The Services menu, in English, German and Japanese. It has the same place in every app, so another menu with this name is no risk.
+        assert app_menu(["Notes", "Services", "Make New Sticky Note"]) == "declined" && app_menu(["Notizen", "Dienste", "Neue Notiz"]) == "declined" && app_menu(["メモ", "サービス", "x"]) == "declined"
+        assert app_menu(["View", "Services"]) == "ok"
+        // The field of a Find bar has this name, and typing there changes no document.
+        assert result(app, "", false, [Act.Type { field: "Replace", text: "tea" }], false).0 == "ok"
+    }
+}
+
 test "Finder is found at its own path only" {
     provide { std.sys.MemFs } {
-        assert find_bundle("finder", [])? == "/System/Library/CoreServices/Finder.app"
+        assert find_bundle("finder", [], [])? == "/System/Library/CoreServices/Finder.app"
         for name in ["Dock", "SystemUIServer", "Finder.app"] {
-            assert (try { find_bundle(name, [])? } catch { Fault { code, .. } => code.clone() }) == "not_found"
+            assert (try { find_bundle(name, [], [])? } catch { Fault { code, .. } => code.clone() }) == "not_found"
         }
     }
 }

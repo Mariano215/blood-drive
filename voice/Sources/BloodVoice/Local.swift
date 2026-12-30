@@ -135,12 +135,13 @@ final class LocalEngine: Engine {
 
     var onEnd: (String?) -> Void = { _ in }
     var onNotice: (String) -> Void = { _ in }
+    var onHeard: (String) -> Void = { _ in }
     var isLoading: Bool { lock.withLock { loading } }
 
     func close() async {
         lock.withLock { turn += 1; held = false; answer?.cancel() }
         speaker.flush()
-        control.stop()
+        control.stopAll()
     }
 
     func hear(_ samples: [Float]) {
@@ -180,7 +181,7 @@ final class LocalEngine: Engine {
             speaker.flush()
             answer?.cancel()
         }
-        control.stop()
+        control.stopAll()
         goOn(talk)
     }
 
@@ -218,6 +219,9 @@ final class LocalEngine: Engine {
 
     private func isEcho(_ text: String) -> Bool { lock.withLock { maybeEcho && Echo.matches(text, said) } }
 
+    /// People say yes to the question on the screen. That must not end it, and it is no answer either.
+    private func saysOnlyYes(_ text: String) -> Bool { control.isAsking && isOnlyConsent(text) }
+
     private func transcribe(_ samples: [Float], new: Bool) {
         let talk = lock.withLock { self.talk }
         textQueue.async { [self] in
@@ -231,7 +235,7 @@ final class LocalEngine: Engine {
                 guard parts.contains(where: { !withoutFiller($0.text).isEmpty }) else { return }
                 // A part that is not final has all words since the last final one.
                 let all = withoutFiller((finals + [parts.last.map { $0.isFinal ? "" : $0.text } ?? ""]).joined(separator: " "))
-                if isEcho(all) { goOn(talk) } else { interrupt(talk) }
+                if isEcho(all) || saysOnlyYes(all) { goOn(talk) } else { interrupt(talk) }
             } catch { log("Speech to text failed: \(error)") }
         }
     }
@@ -258,6 +262,10 @@ final class LocalEngine: Engine {
                     lock.withLock { echoes = true }
                     return goOn(talk)
                 }
+                if saysOnlyYes(text) {
+                    log("(only a click can answer the question on the screen)")
+                    return goOn(talk)
+                }
                 lock.withLock {
                     overAnswer = maybeEcho && echoes ? overAnswer + 1 : 0
                     if maybeEcho && echoes { text = Echo.removed(from: text, said) }
@@ -272,6 +280,7 @@ final class LocalEngine: Engine {
                     unanswered = goesOn ? unanswered + " " + text : text
                     let all = unanswered
                     log("You: \(all)")
+                    onHeard(all)
                     answer = Task(priority: .userInitiated) {
                         await old?.value
                         if goesOn { self.chat.forgetLastTurn() }
@@ -325,7 +334,7 @@ final class LocalEngine: Engine {
             let meant = try await chat.reply(to: text, say: { clauses.add($0).forEach { feed.yield($0) } }, act: { [self] tool, arguments, said in
                 pause(until: holdUntil)
                 let go = whenClear(mine) { unanswered = "" }
-                return go ? runTool(tool, arguments, said: said, control: control) : "stopped before it ran"
+                return go ? runTool(tool, arguments, said: said, control: control, say: { feed.yield($0) }) : "stopped before it ran"
             })
             if let last = clauses.finish() { feed.yield(last) }
             if !meant {

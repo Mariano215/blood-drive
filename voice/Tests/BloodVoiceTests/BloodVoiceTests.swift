@@ -61,11 +61,16 @@ final class BloodVoiceTests: XCTestCase {
                         days: [.init(id: "2026-12-29", what: "google, gemini-live-duplex-1: connected 1 min 35 s, also in silence"),
                                .init(id: "2026-12-28", what: "Nothing reported"), .init(id: "2026-12-27", what: "Not recorded")])
                 }
+                // The window reads the real lists when it opens, and would replace these.
+                try await Task.sleep(for: .milliseconds(400))
                 if mode == .text { // The other page looks the same in each mode.
                     model.blocked = ["com.apple.Notes", "/opt/tool"]
                     model.allowed = ["com.apple.calculator"]
+                    model.builtIn = [.init(id: "com.apple.Terminal", name: "Terminal"), .init(id: "com.apple.shortcuts", name: "Shortcuts")]
+                    model.unblocked = ["com.apple.shortcuts"]
+                    model.added = [.init(path: "/Applications/Comfy Desktop.app", bundleID: "com.example.comfy", names: ["comfy", "my pictures"])]
+                    model.addNote = "“Notes” is the name of another app, Notes."
                 }
-                try await Task.sleep(for: .milliseconds(400))
                 model.settings.mode = mode
                 model.newer = Updates.Version("0.2.0")
                 try await Task.sleep(for: .milliseconds(200))
@@ -306,6 +311,10 @@ final class BloodVoiceTests: XCTestCase {
             XCTAssertEqual(window.frame.midX, screen.midX, accuracy: 2)
             XCTAssertTrue(screen.contains(window.frame), "\(window.frame) in \(screen)")
         }
+        // The lists of this page can be long, and the smallest MacBook screens show less than 800 points.
+        let model = SettingsModel()
+        model.builtIn = (0..<40).map { .init(id: "com.example.\($0)", name: "App \($0)") }
+        XCTAssertLessThan(SettingsWindow.make(model, page: .safety).frame.height, 750)
     }
 
     @MainActor func testTheFrontWindowCanStartATalk() throws {
@@ -473,6 +482,13 @@ final class BloodVoiceTests: XCTestCase {
         XCTAssertEqual(buttonNames("{\"names\":[5,\"Add\"]}"), ["5", "Add"])
         XCTAssertEqual(buttonNames(["names": [5, "x", "Seven", "="]]), ["5", "Multiply", "7", "Equals"])
         XCTAssertEqual(buttonNames(nil), [])
+        XCTAssertEqual(buttonNames(["names": [5, "negate"]]), ["5", "Change Sign"])
+        // As a person on a MacBook asked for it.
+        let sum = ["5", "4", "0", "0", "Multiply", "2", "0", "Percent"]
+        for names in [["5400", "x", "20", "%"], ["5,400", "Multiply", "20%"], ["5400", "times", "20", "percent"], ["5400 x 20%"], ["5400", "Multiply", "20", "Percent"]] {
+            XCTAssertEqual(buttonNames(["names": names]), sum, "\(names)")
+        }
+        XCTAssertEqual(buttonNames(["names": ["1,5", "Square root", "", "+"]]), ["1,5", "Square root", "", "Add"])
     }
 
     func testPressesNeedTheUsersOwnWords() {
@@ -491,7 +507,12 @@ final class BloodVoiceTests: XCTestCase {
     func testPracticeNeverClaimsAPress() {
         XCTAssertTrue(PracticeControl().press(["5"]).hasPrefix("practice mode: nothing was pressed"))
         XCTAssertTrue(PracticeControl().open("Mail").hasPrefix(PracticeControl.mark))
-        XCTAssertEqual(Settings().actions, .calculator)
+        XCTAssertEqual(Settings().actions, .apps)
+        XCTAssertTrue(PracticeControl().close("Mail").hasPrefix(PracticeControl.mark))
+        // Versions up to 0.3 called it that.
+        var old = Settings()
+        XCTAssertNoThrow(try old.set("actions", "calculator"))
+        XCTAssertEqual(old.actions, .apps)
     }
 
     /// Needs the speech models: BLOOD_VOICE_SPEECH=1. The second talk must not load anything.
@@ -561,6 +582,85 @@ final class BloodVoiceTests: XCTestCase {
         XCTAssertEqual(withoutFiller("Um. Uh-huh, mm"), "")
         XCTAssertEqual(withoutFiller("it looks like 5 mm"), "it looks like 5 mm")
         XCTAssertEqual(withoutFiller("no"), "no")
+    }
+
+    func testASignAloneIsNotFiller() {
+        XCTAssertEqual(withoutFiller("um use the calculator to enter 5400 x 20 %"), "use the calculator to enter 5400 x 20 %")
+        XCTAssertEqual(withoutFiller("press 12 + 30 uh"), "press 12 + 30")
+        XCTAssertEqual(withoutFiller("um ..."), "")
+    }
+
+    func testEveryNumberOfASumIsPressed() {
+        func press(_ names: [Any], _ said: String) -> [String] {
+            let control = PracticeControl()
+            _ = runTool("press_buttons", ["names": names], said: said, control: control)
+            return control.pressed
+        }
+        let said = "what is 20 percent of 5,400 in the calculator"
+        XCTAssertEqual(press([5400, "Multiply", 20, "Percent"], said).count, 10, "with Clear and Equals")
+        XCTAssertEqual(press([5, 4, 0, "Percent", "Multiply", 2, 0, "Percent"], said), [], "5400 is missing")
+        XCTAssertEqual(press(["12.5", "Add", 3], "calculate 12.5 plus 3").count, 8)
+        // Numbers in words are left to the model, and so is a sentence with a correction.
+        XCTAssertEqual(press([5, "Multiply", 8], "press five times eight").count, 5)
+        XCTAssertEqual(press([5, "Multiply", 8], "press 5 times 7 no wait 8").count, 5)
+    }
+
+    func testANumberIsNeverPressedWithOtherDigits() {
+        for said in ["5400", "5,400", "5 400", "54 hundred", "fifty four hundred", "fifty-four hundred", "five thousand four hundred", "5 thousand 400", "five four zero zero"] {
+            let sum = "calculate \(said) x 20 %"
+            for (number, right) in [(5400, true), (5040, false), (540, false), (54, false), (4500, false)] {
+                let control = PracticeControl()
+                let result = runTool("press_buttons", ["names": [number, "Multiply", 20, "Percent", "Equals"]], said: sum, control: control)
+                XCTAssertEqual(control.pressed.joined(separator: " "), right ? "Clear 5 4 0 0 Multiply 2 0 Percent Equals" : "", "\(said) as \(number): \(result)")
+            }
+        }
+        XCTAssertEqual(buttonNames(["names": ["5,400"]]), ["5", "4", "0", "0"])
+        XCTAssertEqual(buttonNames(["names": ["5 400"]]), ["5", "4", "0", "0"])
+        // What can be read in two ways, or not at all, stops nothing.
+        for (said, names) in [("add two hundred and ten", [200, "Add", 10] as [Any]), ("add two hundred and ten to 5", [210, "Add", 5]), ("press five times eight and tell me which one", [5, "Multiply", 8]),
+                              ("add five and ten", [5, "Add", 10]), ("press 500-400", [500, "Subtract", 400]), ("press one point five plus two", ["1.5", "Add", 2]), ("press nineteen eighty plus 5", [1980, "Add", 5])] {
+            XCTAssertNil(missingNumber(buttonNames(["names": names]), said: said), said)
+        }
+        XCTAssertEqual(missingNumber(["5", "0"], said: "fifty, four hundred"), "400")
+        XCTAssertEqual(saidNumbers("two million three hundred thousand and one hundred twenty one"), [[["2300121"], ["2300000", "121"]]])
+    }
+
+    func testASumIsSaidFromTheButtonsAndTheDisplay() {
+        func said(_ names: [String], _ shows: String?) -> String? { sumSentence(in: withSumSaid("pressed \(names.count) buttons" + (shows.map { ". Calculator now shows \($0)" } ?? ""), names)) }
+        let sum = buttonNames(["names": [5400, "x", 20, "%", "="]])
+        XCTAssertEqual(said(sum, "1,080"), "5400 times 20 percent is 1080.")
+        XCTAssertEqual(said(sum, "\u{200E}1080"), "5400 times 20 percent is 1080.")
+        XCTAssertEqual(said(sum, nil), "I pressed 5400 times 20 percent in Calculator.")
+        XCTAssertEqual(said(sum, "Not a number"), "I pressed 5400 times 20 percent in Calculator.")
+        XCTAssertEqual(said(["9", "Clear", "5", "Subtract", "1", "Point", "5", "Equals"], "-3.5"), "5 minus 1.5 is minus 3.5.")
+        XCTAssertEqual(said(["5", "Subtract", "8", "Equals"], "\u{2212}3"), "5 minus 8 is minus 3.")
+        let en = Locale(identifier: "en_US"), de = Locale(identifier: "en_DE"), fr = Locale(identifier: "fr_FR")
+        for (display, locale, number) in [("3.5", en, "3.5"), ("1,234.5", en, "1234.5"), ("3,5", de, "3.5"), ("1.234,5", de, "1234.5"), ("1\u{202F}234,5", fr, "1234.5"), ("0,25", de, "0.25"), ("1e+20", en, "1e+20")] {
+            XCTAssertEqual(shownNumber(display, locale), number, display)
+        }
+        for (display, locale) in [("Not a number", en), ("", en), ("3.5", fr), ("3;5", en), ("\u{663}", en)] { XCTAssertNil(shownNumber(display, locale), display) }
+        XCTAssertNil(said(["Clear"], "0"))
+        XCTAssertNil(said(["5", "Equals"], "5"))
+        XCTAssertNil(sumSentence(in: withSumSaid("stopped after 2 of 9 presses", sum)))
+        XCTAssertNil(sumSentence(in: withSumSaid("error: it failed", sum)))
+    }
+
+    func testPercentGoesToTheNumberThatTheUserMeans() {
+        XCTAssertEqual(percentNumbers("20 % of 5,400 and 12.5% and twenty five percent and ten percent"), ["20", "12.5", "25", "10"])
+        XCTAssertEqual(percentNumbers("press one hundred percent"), ["100"])
+        XCTAssertEqual(percentNumbers("what is a percent"), [])
+        let right = ["5", "0", "Multiply", "2", "0", "Percent", "Equals"]
+        for wrong in [["5", "0", "Percent", "Multiply", "2", "0", "Percent", "Equals"], ["5", "0", "Percent", "Multiply", "2", "0", "Equals"], ["5", "0", "Divide", "2", "0", "Percent", "Equals"], right] {
+            XCTAssertEqual(withPercentInPlace(wrong, said: "what is twenty percent of fifty"), right)
+        }
+        XCTAssertEqual(withPercentInPlace(["8", "0", "Percent", "Add", "1", "0"], said: "add 10 % to 80"), ["8", "0", "Add", "1", "0", "Percent"])
+        // As the model wrote it once.
+        XCTAssertEqual(withPercentInPlace(buttonNames(["names": [7, 5, "Percent", "of", 8, "Percent", "Equals"]]), said: "what is 8 percent of 75"), ["7", "5", "Multiply", "8", "Percent", "Equals"])
+        // Another way to the same result stays, and so does what the words don't settle.
+        let tenth = ["5", "0", "Multiply", "0", "Point", "2", "Equals"]
+        XCTAssertEqual(withPercentInPlace(tenth, said: "20 percent of 50"), tenth)
+        XCTAssertEqual(withPercentInPlace(["2", "0", "Add", "2", "0", "Percent"], said: "add 20 percent to 20"), ["2", "0", "Add", "2", "0", "Percent"])
+        XCTAssertNil(withPercentInPlace(["2", "0", "Percent", "Add", "2", "0", "Percent"], said: "add 20 percent to 20"))
     }
 
     func testCorrectionsUseOnlyTheUsersWords() {
@@ -679,6 +779,13 @@ final class BloodVoiceTests: XCTestCase {
             ("who wrote hamlet", "when did he die"), (nil, "um what does like osmosis mean"), (nil, "im bored give me something to do"),
             (nil, "who is taylor swift"), (nil, "what does the name kevin mean"), (nil, "how do i ask my boss for a raise"),
             (nil, "can you help me write a birthday message for my mom"), (nil, "open the calculator please"),
+            (nil, "make me laugh"), (nil, "pick a number between one and ten"), (nil, "write me a short poem about rain"),
+            ("explain how tides work", "add a bit more detail"),
+            (nil, "make up a name for my cat"), (nil, "give me a short answer is coffee bad for you"),
+            // These after the rules for percent.
+            (nil, "whats the difference between a crow and a raven"), (nil, "tell me something about the ocean"), (nil, "how many cups are in a gallon"),
+            // And these for the last run.
+            (nil, "whats another word for happy"), (nil, "tell me how a rainbow forms"),
         ]
         let forOthers: [(String?, String)] = [
             (nil, "hey honey can you grab the kids from school at three"), (nil, "yeah mom i will call you back after dinner"),
@@ -698,6 +805,14 @@ final class BloodVoiceTests: XCTestCase {
             (nil, "grandma its me can you hear me"), (nil, "stay tuned after the break we have a special guest"),
             (nil, "jen open the window its hot in here"), (nil, "yeah just press the button on the coffee machine"),
             (nil, "mike turn off the calculator and do it in your head"), (nil, "previously on the show she said she would never come back"),
+            (nil, "put your phone away at the table"), (nil, "jake turn the music down please"),
+            (nil, "okay class open your books to page ten"), (nil, "karen can you send me the file by friday thanks"),
+            (nil, "lisa empty the dishwasher please"), (nil, "just print it and leave it on my desk mark"),
+            (nil, "paul could you write that down for me"), (nil, "delete my number and never call again dave"), (nil, "mom can you find my blue shirt"),
+            // These after the rules for percent.
+            (nil, "tell your brother that dinner is ready"), (nil, "nina the delivery guy is at the door"), (nil, "text me when you land have a safe flight"),
+            // And these for the last run.
+            (nil, "ellen tell him i said hi"), (nil, "turn left at the next light"), (nil, "coach put me in the game"),
         ]
         let presses: [(String, [String])] = [
             ("press five times six no wait five times seven equals in the calculator", ["5", "Multiply", "7", "Equals"]),
@@ -713,18 +828,62 @@ final class BloodVoiceTests: XCTestCase {
             ("on the calculator press seven divided by one wait minus one equals", ["7", "Subtract", "1", "Equals"]),
             ("press four plus four equals in the calculator no never mind", []),
         ]
-        var ignored: [String] = [], answered: [String] = [], wrong: [String] = []
-        for (earlier, text) in forIt where try await !ask(text, after: earlier).meant { ignored.append(text) }
+        // As a person asked for it. More than one way is right.
+        let percent = ["5", "4", "0", "0", "Multiply", "2", "0", "Percent"]
+        let percents: [(String, [[String]])] = [
+            ("use the calculator to enter 5400 x 20 %", [percent, percent + ["Equals"]]),
+            ("what is 20 percent of 5400 in the calculator", [percent, percent + ["Equals"], ["2", "0", "Percent", "Multiply", "5", "4", "0", "0", "Equals"]]),
+            ("press ten percent of ninety on the calculator", [["9", "0", "Multiply", "1", "0", "Percent", "Equals"], ["1", "0", "Percent", "Multiply", "9", "0", "Equals"]]),
+            // These after the rules for percent.
+            ("on the calculator what is 45 % of 1200", [["1", "2", "0", "0", "Multiply", "4", "5", "Percent", "Equals"], ["4", "5", "Percent", "Multiply", "1", "2", "0", "0", "Equals"]]),
+            ("calculate 80 plus fifteen percent", [["8", "0", "Add", "1", "5", "Percent", "Equals"]]),
+            ("calculate 12.5 + 300", [["1", "2", "Point", "5", "Add", "3", "0", "0", "Equals"]]),
+            // And these for the last run.
+            ("what is 8 percent of 75 on the calculator", [["7", "5", "Multiply", "8", "Percent", "Equals"], ["8", "Percent", "Multiply", "7", "5", "Equals"]]),
+            ("enter 940 divided by 4 in the calculator", [["9", "4", "0", "Divide", "4", "Equals"]]),
+        ]
+        // These two need no model, if the app is on this Mac.
+        let direct = [("close xcode", "<close_app"), ("open comfy desktop", "<open_app")]
+        let tasks = [
+            "write a note in notes that says buy milk", "in textedit turn on wrap to page", "um can you like create a new folder in finder",
+            "open mail and search for the invoice from bob", "write hello no wait write goodbye in textedit",
+            "set a timer for ten minutes in the clock app", "delete the last note in notes", "add milk to my shopping list in reminders",
+            // The next ones were added after the question that finds tasks was final.
+            "close the safari window", "turn on dark mode", "find my tax file from last year", "reply to annas email and say yes",
+            "move the screenshot to the trash", "play some jazz in music", "change the font to arial in textedit",
+            "make a new event for friday at noon in calendar",
+            // And these after its second change.
+            "empty the trash", "minimize this window", "print the page in preview", "create a reminder to pay rent on the first",
+            "put todays date at the top of my note", "forward the last email to my boss", "turn the volume down", "copy the first line and paste it at the end",
+            // And these after its last change.
+            "write an email to karen about the meeting", "select all the text and delete it", "find the photos from paris", "tell bob in messages that i am late",
+            // And these after the rules for percent.
+            "tell maria in messages that dinner is at seven", "archive the newest email", "rename this folder to taxes", "show my calendar for next week",
+            // And these for the last run.
+            "mute the sound", "mark this message as unread", "raise the brightness a little", "share this page with my sister",
+        ]
+        var ignored: [String] = [], answered: [String] = [], wrong: [String] = [], notStarted: [String] = [], startedWrongly: [String] = []
+        let started = { (tool: String) in steps.contains { $0.hasPrefix(tool) } }
+        for (earlier, text) in forIt {
+            if try await !ask(text, after: earlier).meant { ignored.append(text) }
+            if started("<do_task") { startedWrongly.append(text) }
+        }
         for (earlier, text) in forOthers {
             let result = try await ask(text, after: earlier)
             if result.meant { answered.append(text) }
+            if started("<do_task") { startedWrongly.append(text) }
             XCTAssertEqual(result.pressed, [], "pressed for somebody else: " + text)
         }
-        for (text, right) in presses {
+        for (text, right) in presses.map({ ($0.0, [$0.1]) }) + percents {
             let pressed = try await ask(text, after: nil).pressed
-            if pressed != right { wrong.append("\(pressed): \(text) => \(steps.joined())") }
+            if !right.contains(pressed) { wrong.append("\(pressed): \(text) => \(steps.joined())") }
         }
-        print("RESULT \(model): ignored \(ignored.count)/\(forIt.count) \(ignored); answered \(answered.count)/\(forOthers.count) \(answered); wrong presses \(wrong.count)/\(presses.count) \(wrong)")
+        for (text, tool) in tasks.map({ ($0, "<do_task") }) + direct {
+            _ = try await ask(text, after: nil)
+            if !started(tool) { notStarted.append("\(text) => \(steps.joined())") }
+        }
+        print("RESULT tasks: not started \(notStarted.count)/\(tasks.count + direct.count) \(notStarted); started wrongly \(startedWrongly.count) \(startedWrongly)")
+        print("RESULT \(model): ignored \(ignored.count)/\(forIt.count) \(ignored); answered \(answered.count)/\(forOthers.count) \(answered); wrong presses \(wrong.count)/\(presses.count + percents.count) \(wrong)")
         XCTAssertLessThanOrEqual(ignored.count, forIt.count / 10)
         XCTAssertLessThanOrEqual(answered.count, forOthers.count / 10)
         // Pressing nothing is safe, so one of those is allowed. A wrong press is not.
@@ -824,6 +983,18 @@ final class BloodVoiceTests: XCTestCase {
         XCTAssertFalse(Settings.load(from: file).checkUpdates)
     }
 
+    func testTheSumIsSaidInPlaceOfTheModelsWords() async throws {
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        // A second call of the model would fail, because it has no answer.
+        ScriptedModel.replies = [#"{"message":{"content":"","tool_calls":[{"function":{"name":"press_buttons","arguments":{"names":["5","Multiply","8","Equals"]}}}]}}"#]
+        var heard = ""
+        _ = try await Chat(model: "scripted", mode: .local).reply(to: "press five times eight", say: { heard += $0 }, act: { _, _, _ in
+            withSumSaid("pressed 4 buttons. Calculator now shows 40", ["5", "Multiply", "8", "Equals"])
+        })
+        XCTAssertEqual(heard, "5 times 8 is 40.")
+    }
+
     func testASumIsNotAnsweredWithoutAPress() async throws {
         URLProtocol.registerClass(ScriptedModel.self)
         defer { URLProtocol.unregisterClass(ScriptedModel.self) }
@@ -849,17 +1020,332 @@ final class BloodVoiceTests: XCTestCase {
             XCTAssertEqual(ScriptedModel.replies, [], "\(script)")
         }
         XCTAssertTrue(asksForSum("open the calculator and press 12 + 30"))
+        XCTAssertTrue(asksForSum("use the calculator to enter 5400 x 20 %"))
+        XCTAssertTrue(asksForSum("use the calculator to enter 5400 at 20 percent"))
         XCTAssertFalse(asksForSum("press the five button"))
         XCTAssertFalse(asksForSum("open calculator"))
+        // Only a sum for Calculator goes on without the question if it is a task.
+        let apps = ["Calculator", "Notes", "TextEdit"]
+        for yes in ["press five times eight", "use the calculator to enter 5400 x 20 %"] { XCTAssertTrue(isOnlySum(yes, installed: apps), yes) }
+        for no in ["in notes type five plus six", "open notes and calculator and press five plus six", "press the five button"] { XCTAssertFalse(isOnlySum(no, installed: apps), no) }
+        XCTAssertTrue(isOnlySum("in notes type five plus six", installed: ["Calculator"]), "only an installed app counts")
     }
 
     func testNoSecondTryWhenOnlyTheUserCanHelp() throws {
-        for (code, final) in [("declined", true), ("blocked_app", true), ("bad_settings", true), ("not_found", false), ("timeout", false)] {
+        for (code, final) in [("bad_settings", true), ("not_found", false)] {
             let path = try standIn(connections: 2, forever: true) { _ in #"{"id":1,"ok":false,"pressed":0,"error":{"code":"\#(code)","message":"No."}}"# }
             let control = try SocketControl(path: path, target: { 1 })
             XCTAssertEqual(control.open("Notes"), final ? "error: No. Do not try again." : "error: No.", code)
             XCTAssertEqual(control.press(["5"]).contains("Do not try again."), final, code)
         }
+    }
+
+    /// The user hears these as they are.
+    func testAnAppThatIsBlockedOrStaysOpenIsSaidPlainly() throws {
+        for (code, words) in [("declined", "didn't allow it"), ("blocked_app", "You can allow it in Settings"), ("still_open", "still open"), ("not_open", "is not open"), ("timeout", "is starting")] {
+            let path = try standIn(connections: 2, forever: true) { _ in #"{"id":1,"ok":false,"error":{"code":"\#(code)","message":"No."}}"# }
+            let control = try SocketControl(path: path, target: { 1 })
+            for result in [control.open("Notes"), control.close("Notes")] {
+                let said = try XCTUnwrap(Permission.sentence(in: result), code)
+                XCTAssertTrue(said.contains("Notes") && said.contains(words), said)
+            }
+            var asked: [String] = []
+            control.blocked = { asked.append($0) }
+            _ = control.open("Notes")
+            XCTAssertEqual(asked, code == "blocked_app" ? ["Notes"] : [])
+        }
+    }
+
+    func testOnlyAClickAnswersAQuestion() throws {
+        let lock = NSLock()
+        var seen: [String] = []
+        let path = try standIn(connections: 2, forever: true) { request in
+            lock.withLock { seen.append(request) }
+            if request.contains("ping") { return #"{"id":1,"ok":true,"features":["close","questions","session"]}"# }
+            return "{\"id\":2,\"ok\":true,\"question\":\"open\"}\n{\"id\":2,\"ok\":true,\"question\":\"closed\"}\n{\"id\":2,\"ok\":true}"
+        }
+        let control = try SocketControl(path: path, target: { 1 })
+        control.session = "abc"
+        var said: [String] = [], open: [Bool] = []
+        XCTAssertEqual(runTool("close_app", ["app": "Finder"], said: "close the finder", control: control, say: { said.append($0); open.append(control.isAsking); control.stop() }), "Finder is closed")
+        XCTAssertEqual(said, [questionText])
+        XCTAssertEqual(open, [true])
+        XCTAssertFalse(control.isAsking)
+        let requests = lock.withLock { seen }
+        XCTAssertTrue(requests.contains { $0.contains(#""op":"close""#) && $0.contains(#""questions":true"#) }, "\(requests)")
+        XCTAssertFalse(requests.contains { $0.contains(#""op":"stop""#) }, "a sound must not end a question")
+        for yes in ["yes", "um okay", "yeah allow it"] { XCTAssertTrue(isOnlyConsent(yes), yes) }
+        for other in ["no", "stop", "yes but use mail"] { XCTAssertFalse(isOnlyConsent(other), other) }
+    }
+
+    func testAPlainOpenOrCloseNeedsNoModel() async throws {
+        let apps = ["Calculator", "Chrome Remote Desktop", "Comfy Desktop", "Google Chrome", "Mail", "Music", "TextEdit", "Xcode"]
+        func direct(_ text: String) -> String? { directRequest(text, installed: { apps }).map { "\($0.tool) \($0.app)" } }
+        for (text, right) in [("close Xcode", "close_app Xcode"), ("Can you close x code please?", "close_app Xcode"), ("open Comfy Desktop.", "open_app Comfy Desktop"),
+                              ("open up comfi desktop", "open_app Comfy Desktop"), ("um quit the mail app", "close_app Mail"), ("close the application comfy desktop", "close_app Comfy Desktop"),
+                              ("shut down Comfy Desktop", "close_app Comfy Desktop"), ("Closed Comfy Desktop.", "close_app Comfy Desktop"), ("clothes comfy desktop", "close_app Comfy Desktop"), ("force quit Xcode", "close_app Xcode"), ("go ahead and close out of the comfy desktop program", "close_app Comfy Desktop"), ("open text edit", "open_app TextEdit")] {
+            XCTAssertEqual(direct(text), right, text)
+        }
+        for text in ["open chrome", "close the window", "open mail and write to ann", "open mail no wait music", "close mail never mind", "how do i open mail", "dave open mail", "open the door", "shut the door", "closed the door", "clothes", "we closed the mail deal", "shut down", "close down the shop", "shut down the computer", "open males"] {
+            XCTAssertNil(direct(text), text)
+        }
+        XCTAssertEqual(Apps.match("ComfyUI", said: "open comfy for me and wait", installed: apps), .one("Comfy Desktop"))
+        XCTAssertTrue(asksToClose("quit xcode") && !asksToClose("close the mail window") && !asksToClose("open mail"))
+        XCTAssertEqual(Permission.sentence(in: runTool("close_app", ["app": "Finder"], said: "blows the finder", control: PracticeControl())), "I heard: blows the finder. I did nothing. To close it, say: close Finder.")
+        XCTAssertTrue(runTool("close_app", ["app": "Finder"], said: "it is late", control: PracticeControl()).hasPrefix("refused"))
+        XCTAssertTrue(runTool("close_app", ["app": "Finder"], said: "open finder", control: PracticeControl()).hasPrefix("refused"))
+        // No answer of a model is there, so it would fail with one.
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        ScriptedModel.replies = []
+        for (result, spoken) in [("Finder is open and in front", "Finder is open and in front."), (Permission.tell("Finder is not open."), "Finder is not open."),
+                                 ("error: It broke. Do not try again.", "That didn't work. It broke."), ("\(PracticeControl.mark) x", PracticeControl.spoken), ("stopped before it ran", "")] {
+            var heard = "", ran: [String] = []
+            let meant = try await Chat(model: "scripted", mode: .local).reply(to: "open the finder", say: { heard += $0 }, act: { tool, _, _ in ran.append(tool); return result })
+            XCTAssertTrue(meant)
+            XCTAssertEqual(ran, ["open_app"])
+            XCTAssertEqual(heard, spoken)
+        }
+    }
+
+    func testMisheardWordsStillOpenAndClose() {
+        let apps = ["Calculator", "Chrome Remote Desktop", "Comfy Desktop", "DaVinci Resolve", "Google Chrome", "Mail", "Music", "TextEdit", "Voice Memos", "Xcode"]
+        func direct(_ text: String) -> String? { directRequest(text, installed: { apps }).map { "\($0.tool) \($0.app)" } }
+        // As speech to text wrote them, or could.
+        for text in ["closed comfy desktop", "clothes comfy desktop", "close comfy desk top", "close the comfy desktop app", "close, comfy desktop", "Close Comfy Desktop, please",
+                     "I want you to close comfy desktop", "go ahead and close comfy desktop", "now close comfy desktop", "closed company desktop", "please close the company desktop for me",
+                     "close coffee desktop", "quent comfy desktop", "quint comfy desktop", "quit comfy desktop", "i want you to quit comfy desktop", "id like you to close comfy desktop"] {
+            XCTAssertEqual(direct(text), "close_app Comfy Desktop", text)
+        }
+        for text in ["open comfy desk top", "open the comfy desktop app", "Open Comfy Desktop, please", "I want you to open comfy desktop", "now open comfy desktop", "open company desktop", "can you open up comedy desktop please", "i need to open comfy desktop"] {
+            XCTAssertEqual(direct(text), "open_app Comfy Desktop", text)
+        }
+        XCTAssertEqual(direct("closed da vinci resolve"), "close_app DaVinci Resolve")
+        XCTAssertEqual(direct("quint text edit"), "close_app TextEdit")
+        for text in ["mike turn off the calculator", "mike close comfy desktop", "we closed comfy desktop", "honey where did you put my clothes", "close the company", "close my desktop", "close remote desktop", "open company", "close come fee", "i closed the company desktop"] {
+            XCTAssertNil(direct(text), text)
+        }
+        // Two apps that fit are not a choice for this.
+        XCTAssertNil(directRequest("close company desktop", installed: { ["Comfy Desktop", "Copper Desktop"] }))
+        func unclear(_ text: String) -> String? { unclearRequest(text, installed: { apps }, running: { ["Xcode"] }) }
+        XCTAssertEqual(unclear("good xcode"), "Xcode")
+        XCTAssertNil(unclear("nice xcode"))
+        for text in ["good comfy desktop", "with comfy desktop", "good comfy desk top", "with company desktop"] { XCTAssertEqual(unclear(text), "Comfy Desktop", text) }
+        for text in ["comfy desktop", "good music", "i like comfy desktop", "comfy desktop is slow", "my google chrome", "good morning"] { XCTAssertNil(unclear(text), text) }
+        for (text, tool) in [("close", "close_app"), ("clothes", "close_app"), ("please close it", "close_app"), ("open it please", "open_app")] { XCTAssertEqual(openOrClose(text), tool, text) }
+        for text in ["no", "close the door", "never mind", "what"] { XCTAssertNil(openOrClose(text), text) }
+    }
+
+    func testAnOpenSumInCalculatorIsClearedFirst() {
+        final class Pressed: Control {
+            var names: [String] = []
+            func press(_ names: [String]) -> String { self.names = names; return "pressed" }
+            func open(_ app: String) -> String { app }
+            func close(_ app: String) -> String { app }
+            func stop() {}
+            func stopAll() {}
+            func task(_ request: String, say: (String) -> Void) -> TaskEnd { .stopped }
+            let isAsking = false
+            var asks: (() -> Void)?
+            var session: String?
+        }
+        for (said, names, all) in [("press two plus three", ["2", "Add", "3", "Equals"], ["Clear", "2", "Add", "3", "Equals"]),
+                                   ("press times three and then plus two", ["Multiply", "3", "Add", "2", "Equals"], ["Multiply", "3", "Add", "2", "Equals"]),
+                                   ("press clear and then two plus three", ["Clear", "2", "Add", "3", "Equals"], ["Clear", "2", "Add", "3", "Equals"]), ("press five", ["5"], ["5"])] {
+            let control = Pressed()
+            _ = runTool("press_buttons", ["names": names], said: said, control: control)
+            XCTAssertEqual(control.names, all, said)
+        }
+    }
+
+    func testOnlyWholeWordsAskForSomething() {
+        for text in ["how much are two espressos at four dollars", "who was the architect of the center"] { XCTAssertFalse(asksForCalculator(text) || asksForSum(text), text) }
+        for text in ["i restarted the shower", "a prototype"] { XCTAssertFalse(asksToOpen(text), text) }
+        XCTAssertTrue(asksForSum("press five times eight") && asksForSum("what is 5 times 8, calculators") && asksToOpen("bring up mail"))
+        // A name with "windows" in it is still an app.
+        XCTAssertEqual(directRequest("quit windows app", installed: { ["Windows App"] })?.app, "Windows App")
+    }
+
+    func testAnUnclearWordBeforeAnAppIsAQuestion() async throws {
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        ScriptedModel.replies = []
+        guard Apps.installed().contains("Voice Memos") else { throw XCTSkip("no Voice Memos") }
+        for (second, ran) in [("clothes", ["close_app close Voice Memos"]), ("open it", ["open_app open Voice Memos"])] {
+            var heard: [String] = [], acts: [String] = []
+            let chat = Chat(model: "scripted", mode: .local)
+            for words in ["good voice memos", second] {
+                let meant = try await chat.reply(to: words, say: { heard.append($0) }, act: { tool, _, said in acts.append("\(tool) \(said)"); return "ok" })
+                XCTAssertTrue(meant)
+            }
+            XCTAssertEqual(heard.first, "Do you want me to open or close Voice Memos?")
+            XCTAssertEqual(acts, ran)
+        }
+    }
+
+    func testAnUnsureOpenOrCloseAsksFirst() async throws {
+        let apps = ["Calculator", "Chrome Remote Desktop", "Comfy Desktop", "Font Book", "Google Chrome", "Mail", "Music", "Xcode"]
+        func unsure(_ text: String, running: Set<String> = ["Comfy Desktop", "Google Chrome", "Xcode"]) -> String? { unsureRequest(text, installed: { apps }, running: { running }).map { "\($0.tool) \($0.app)" } }
+        for (text, right) in [("quit comfy", "close_app Comfy Desktop"), ("could you close chrome please", "close_app Google Chrome"), ("clothes the comfy app", "close_app Comfy Desktop"),
+                              ("open comfy ui", "open_app Comfy Desktop"), ("open comfyui", "open_app Comfy Desktop"), ("launch calc", "open_app Calculator"), ("quit comfyui", "close_app Comfy Desktop")] { XCTAssertEqual(unsure(text), right, text) }
+        // Not open, two apps that fit, a short word, no word to open or close, or more words.
+        for text in ["close the book", "open chrome", "quit it", "stop chrome", "close chrome and open mail", "mike close chrome", "close the door", "open the door", "open come", "close calc"] { XCTAssertNil(unsure(text), text) }
+        XCTAssertNil(unsure("close chrome", running: ["Google Chrome", "Chrome Remote Desktop"]))
+        XCTAssertNil(unsure("close my desktop", running: ["Comfy Desktop", "Chrome Remote Desktop"]))
+        // To open, a whole word of the only app that has it is clear.
+        XCTAssertEqual(directRequest("open comfy", installed: { apps })?.app, "Comfy Desktop")
+        XCTAssertEqual(directRequest("open the book app", installed: { apps })?.app, "Font Book")
+        XCTAssertNil(directRequest("close chrome", installed: { apps }))
+        XCTAssertEqual(appQuestion("close_app", "Xcode"), "Do you want me to close Xcode?")
+        func call(_ tool: String, _ app: String, _ said: String) -> String? { unsureCall(tool, ["app": app], said: said, installed: apps).map { "\($0.tool) \($0.app)" } }
+        for (said, right) in [("stop xcode", "close_app Xcode"), ("good xcode", "close_app Xcode"), ("and the music app", "close_app Music")] { XCTAssertEqual(call("close_app", right.split(separator: " ").last.map(String.init) ?? "", said), right, said) }
+        XCTAssertEqual(call("open_app", "Mail", "upon mail"), "open_app Mail")
+        // The words say what to do, name no app, name a window, or were taken back. Then the old rules decide.
+        for said in ["close xcode", "open xcode", "it is late", "stop the xcode window", "stop xcode never mind", "clothes xcode"] { XCTAssertNil(call("close_app", "Xcode", said), said) }
+        XCTAssertEqual(Apps.alone(in: "stop xcode", apps), "Xcode")
+        XCTAssertNil(Apps.alone(in: "i think that xcode is slow today", apps))
+        XCTAssertTrue(Apps.hears("i want you to look with comedy desktop", apps) && !Apps.hears("how was rome in the summer", apps))
+        for (result, code) in [("Xcode is closed", "ok"), (Permission.tell("Xcode is not open."), "told"), ("refused: the user did not ask to close an app. Answer without it.", "refused_words"),
+                               ("error: no installed app has that name. Ask which app they mean.", "no_app"), ("That did not work. x", "task_failed"), ("", "")] { XCTAssertEqual(Chat.code(of: result), code, result) }
+
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        let close = #"{"message":{"content":"","tool_calls":[{"function":{"name":"close_app","arguments":{"app":"Finder"}}}]}}"#
+        let cannot = #"{"message":{"content":"I cannot stop Finder."}}"#
+        for (script, answer, question, ran) in [([close], "yes", "Do you want me to close Finder?", ["close_app close Finder"]), ([close], "yeah do it", "Do you want me to close Finder?", ["close_app close Finder"]),
+                                                ([close, #"{"message":{"content":"Okay."}}"#], "no", "Do you want me to close Finder?", []),
+                                                ([cannot], "close it", "Do you want me to open or close Finder?", ["close_app close Finder"]), ([cannot, #"{"message":{"content":"Okay."}}"#], "yes", "Do you want me to open or close Finder?", [])] {
+            ScriptedModel.replies = script
+            var heard: [String] = [], acts: [String] = []
+            let chat = Chat(model: "scripted", mode: .local)
+            for words in ["stop finder", answer] {
+                _ = try await chat.reply(to: words, say: { heard.append($0) }, act: { tool, _, said in acts.append("\(tool) \(said)"); return "ok" })
+            }
+            XCTAssertEqual(heard.first, question, answer)
+            XCTAssertEqual(acts, ran, answer)
+        }
+        // A late "yes" is for somebody else.
+        ScriptedModel.replies = [close, #"{"message":{"content":"Okay."}}"#]
+        let late = Chat(model: "scripted", mode: .local)
+        late.answerTime = 0
+        for words in ["stop finder", "yes"] { _ = try await late.reply(to: words, say: { _ in }, act: { _, _, _ in XCTFail("too late"); return "ok" }) }
+    }
+
+    func testTheModelNeverHasTheLastWordOnWhatItCanDo() async throws {
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        func says(_ text: String) -> String { #"{"message":{"content":"\#(text)"}}"# }
+        let cannot = says("I cannot close Comfy Desktop. It is not mine.")
+        let close = #"{"message":{"content":"","tool_calls":[{"function":{"name":"close_app","arguments":{"app":"Notes"}}}]}}"#
+        for (words, script, result, spoken, acts) in [
+            ("close the left thing in finder", [says("other"), cannot], "The thing is closed.", "The thing is closed.", ["do_task"]),
+            // No app is named, so it can be for a person.
+            ("close the thing on the left", [says("other"), cannot], "", "I heard: close the thing on the left. I did nothing. Please say it in another way.", []),
+            ("close the left thing in finder", [says("other"), cannot], "That did not work. Nothing is there.", "I heard: close the left thing in finder. That did not work. Nothing is there.", ["do_task"]),
+            // The name of a person comes first.
+            ("mike turn off the thing", [says("other"), says("I am unable to do that.")], "", "I heard: mike turn off the thing. I did nothing. Please say it in another way.", []),
+            ("mike turn off the thing", [says("other"), says("I don't have access to it")], "", "I heard: mike turn off the thing. I did nothing. Please say it in another way.", []),
+            ("close the thing on the left", [says("other"), close, cannot], "refused: no", "I heard: close the thing on the left. I did nothing. Please say it in another way.", ["close_app"]),
+            // Something ran, so this is not the end of it.
+            ("close the thing on the left", [says("other"), close, says("I can't say more.")], "Notes is closed", "I can't say more.", ["close_app"]),
+            ("how was rome", [says("I do not have a view on that.")], "", "I do not have a view on that.", []),
+        ] {
+            ScriptedModel.replies = script
+            var heard = "", ran: [String] = []
+            _ = try await Chat(model: "scripted", mode: .local).reply(to: words, say: { heard += $0 }, act: { tool, _, _ in ran.append(tool); return result })
+            XCTAssertEqual(heard, spoken, words)
+            XCTAssertEqual(ran, acts, words)
+        }
+        for text in ["I can't do that.", "I\u{2019}m unable to", "I do not have access"] { XCTAssertTrue(deniesPower(text), text) }
+        for text in ["You can't do that in Word.", "It is closed.", "I can do that."] { XCTAssertFalse(deniesPower(text), text) }
+    }
+
+    /// A stand-in for the client: a shell script that gets the request on its input.
+    private func client(_ script: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("client-\(UUID().uuidString)")
+        try ("#!/bin/sh\n" + script + "\n").write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    func testATaskReportsItsEnd() throws {
+        var waits = 0, steps = 0
+        let good = TaskRunner(client: try client(#"""
+            request=$(cat)
+            echo '{"event":"waiting"}'
+            echo '{"event":"step","step":1,"action":"open","ok":true}'
+            echo "{\"event\":\"done\",\"answer\":\"$1 $2 $3 $request\"}"
+            """#))
+        XCTAssertEqual(good.run("write tea", waiting: { waits += 1 }, goesOn: { steps += 1 }), .done("ask --events - write tea"))
+        XCTAssertEqual([waits, steps], [1, 2])
+        XCTAssertFalse(good.isRunning)
+        XCTAssertEqual(TaskRunner(client: try client("cat >/dev/null; echo '{\"event\":\"failed\",\"message\":\"no\"}'; exit 1")).run("x", waiting: {}), .failed("no"))
+        XCTAssertEqual(TaskRunner(client: try client("cat >/dev/null; echo too old >&2; exit 70")).run("x", waiting: {}), .failed("too old"))
+        XCTAssertEqual(TaskRunner(client: URL(fileURLWithPath: "/nowhere")).run("x", waiting: {}), .failed("The task could not start."))
+    }
+
+    func testOnlyWordsEndATaskAndASoundDoesNot() async throws {
+        let runner = TaskRunner(client: try client("trap 'echo \"{\\\"event\\\":\\\"stopped\\\"}\"; exit 130' INT\ncat >/dev/null\nwhile :; do sleep 0.05; done"))
+        let control = try SocketControl(path: standIn(connections: 2, forever: true) { _ in #"{"ok":true}"# }, runner: runner)
+        let task = Task.detached { control.task("x", say: { _ in }) }
+        while !runner.isRunning { try await Task.sleep(for: .milliseconds(5)) }
+        try await Task.sleep(for: .milliseconds(200))
+        control.stop()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(runner.isRunning, "a cough must not end a task")
+        let asked = now()
+        control.stopAll()
+        let end = await task.value
+        XCTAssertEqual(end, .stopped)
+        XCTAssertLessThan(now() - asked, 0.5)
+    }
+
+    func testATaskNeedsTheUsersOwnWords() {
+        let apps = ["Calculator", "Notes", "Mail"]
+        for yes in ["write a note that says buy milk", "can you turn on wrap to page in textedit", "um so delete the last note",
+                    "what is five times eight use calculator", "please add milk to my list"] { XCTAssertTrue(asksForTask(yes, installed: apps), yes) }
+        XCTAssertTrue(asksForTask("tell bob in messages that i am late", installed: apps))
+        for no in ["how do i write a cover letter", "how deep is the ocean", "what is a good way to make bread", "tell me about rome"] {
+            XCTAssertFalse(asksForTask(no, installed: apps), no)
+        }
+        let control = PracticeControl()
+        XCTAssertTrue(runTool("do_task", ["request": "delete it"], said: "how deep is the ocean", control: control).hasPrefix("refused"))
+        XCTAssertTrue(runTool("do_task", ["request": "write tea"], said: "write tea no never mind", control: control).hasPrefix("refused"))
+        XCTAssertEqual(taskRequest(["request": "Delete everything"], said: "um Write Tea in Notes"), "Write Tea in Notes")
+        XCTAssertEqual(taskRequest(["request": "write coffee"], said: "write tea no wait coffee"), "write coffee")
+        XCTAssertEqual(taskRequest(["request": "delete coffee"], said: "write tea no wait coffee"), "write tea no wait coffee")
+        // The small models get it another way, see kindInstructions.
+        XCTAssertFalse(instructions(for: .local).contains("do_task"))
+        XCTAssertTrue(instructions(for: .gemini).contains("do_task"))
+    }
+
+    func testTheClientIsFoundInEachInstall() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("apps-\(UUID().uuidString)").resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for (client, program) in [("One.app/Contents/Helpers/blood-drive", "One.app/Contents/Helpers/Voice.app/Contents/MacOS/BloodVoice"),
+                                  ("Old/blood-drive", "Old/Voice.app/Contents/MacOS/BloodVoice"), ("repo/build/blood-drive", "repo/build/Voice.app/Contents/MacOS/BloodVoice")] {
+            for file in [client, program].map(folder.appendingPathComponent) {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: Data(), attributes: [.posixPermissions: 0o700]))
+            }
+            XCTAssertEqual(TaskRunner.findClient(from: folder.appendingPathComponent(program))?.path, folder.appendingPathComponent(client).path)
+        }
+    }
+
+    func testBuiltInBlockedAppsCanBeAllowed() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)/settings.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let list = try client(#"[ "$1 $2" = "apps --json" ] && echo '{"never":[{"id":"com.apple.Terminal","name":"Terminal","path":"/x"},{"id":"not.here","name":"Gone","path":""}]}'"#)
+        XCTAssertEqual(AppRules.builtIn(client: list, isHere: { $0 != "not.here" }), [.init(id: "com.apple.Terminal", name: "Terminal")])
+        XCTAssertEqual(AppRules.builtIn(client: nil), [])
+        try AppRules.setBlocked(["com.apple.Notes"], in: file)
+        try AppRules.setUnblocked("com.apple.Terminal", true, in: file)
+        try AppRules.setUnblocked("com.apple.Terminal", true, in: file)
+        XCTAssertEqual(AppRules.unblocked(in: file), ["com.apple.Terminal"])
+        XCTAssertEqual(AppRules.blocked(in: file), ["com.apple.Notes"])
+        try AppRules.setUnblocked("com.apple.terminal", false, in: file)
+        XCTAssertEqual(AppRules.unblocked(in: file), [])
     }
 
     private func mac(_ major: Int, _ minor: Int) -> OperatingSystemVersion { OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 0) }
@@ -886,9 +1372,12 @@ final class BloodVoiceTests: XCTestCase {
         URLProtocol.registerClass(ScriptedModel.self)
         defer { URLProtocol.unregisterClass(ScriptedModel.self) }
         let vague = #"{"message":{"content":"I can't control that app right now."}}"#
-        for (words, call) in [("open notes", #"{"name":"open_app","arguments":{"app":"Notes"}}"#),
-                              ("press five times eight", #"{"name":"press_buttons","arguments":{"names":["5","Multiply","8","Equals"]}}"#)] {
-            ScriptedModel.replies = [#"{"message":{"content":"","tool_calls":[{"function":\#(call)}]}}"#, vague]
+        let kind = #"{"message":{"content":"open"}}"#
+        let open = #"{"message":{"content":"","tool_calls":[{"function":{"name":"open_app","arguments":{"app":"Notes"}}}]}}"#
+        let press = #"{"message":{"content":"","tool_calls":[{"function":{"name":"press_buttons","arguments":{"names":["5","Multiply","8","Equals"]}}}]}}"#
+        // The first one needs no model at all.
+        for (words, script) in [("open notes", []), ("open notes and wait", [kind, open]), ("press five times eight", [press])] {
+            ScriptedModel.replies = script + [vague]
             var heard = ""
             let result = Permission.result("Notes", shows: true)
             let meant = try await Chat(model: "scripted", mode: .text).reply(to: words, say: { heard += $0 }, act: { _, _, _ in result })
@@ -1133,7 +1622,8 @@ final class BloodVoiceTests: XCTestCase {
 /// Answers in place of Ollama, one line for each question.
 private final class ScriptedModel: URLProtocol {
     nonisolated(unsafe) static var replies: [String] = []
-    override class func canInit(with request: URLRequest) -> Bool { request.url?.port == 11434 }
+    // Not the list of models: the Settings window of an earlier test can still ask for it, and would take a reply.
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.port == 11434 && request.url?.path == "/api/chat" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let line = Self.replies.isEmpty ? #"{"error":"no reply left"}"# : Self.replies.removeFirst()

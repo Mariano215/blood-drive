@@ -35,7 +35,7 @@ const REAL: [(str, i32, str); 4] = [
     ("Dictionary", 7, "/System/Applications/Dictionary.app/Contents/MacOS/Dictionary"),
 ]
 
-layer Fake(log: str, count: u64, apps: str, screen: str): control.Actions needs { std.sys.Fs, std.tasks.Tasks } {
+layer Fake(log: str, count: u64, apps: str, screen: str, folder: str): control.Actions needs { std.sys.Fs, std.tasks.Tasks } {
     fn pin(_pid: i32, act: control.Act, old: Option<control.Pin>, _ticket: control.Ticket) -> control.Pin fails { control.Fault } {
         let name = name_of(act)
         if name == "missing" || name.contains("later") { fail not_found() }
@@ -61,7 +61,7 @@ layer Fake(log: str, count: u64, apps: str, screen: str): control.Actions needs 
             .Choose { .. } => "choose:$name",
             .Submit { .. } => "submit:$name",
             .Set { on, .. } => "set:$name:$on",
-            .Open { .. } => "never",
+            .Open { .. } | .Close { .. } => "never",
         })?
         next_program(log)
         next_screen(screen, log)
@@ -84,7 +84,7 @@ layer Fake(log: str, count: u64, apps: str, screen: str): control.Actions needs 
         if !screen.is_empty() {
             for r in REAL { if std.text.eq_fold(name, r.0) { return control.App { bundle: r.2.split("/Contents/")[0].clone(), program: r.2.clone() } } }
         }
-        let bundle = control.find_bundle(name, ["$apps/Applications", "$apps/Applications/Utilities", "$apps/linked"])?
+        let bundle = control.find_bundle(name, control.with_inner(["$apps/Applications", "$apps/Applications/Utilities", "$apps/linked"]), control.added_apps(folder))?
         let program = if std.text.eq_fold(name, "Calculator") { CALCULATOR } else { match name {
             "Nameless" => "",
             "Asker" => "/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter",
@@ -105,6 +105,18 @@ layer Fake(log: str, count: u64, apps: str, screen: str): control.Actions needs 
             pause(10)
         }
         fail control.Fault { code: "timeout", message: "It did not appear in time." }
+    }
+    /// Only Calculator and the apps in REAL run. "Fake" is process 1 and never quits.
+    fn running(app: control.App) -> Option<i32> {
+        if app.program == CALCULATOR { return .Some(2) }
+        for r in REAL { if app.program == r.2 { return .Some(r.1) } }
+        if app.bundle.ends_with("/Fake.app") { .Some(1) } else { .None }
+    }
+    fn close(pid: i32, _ms: u64, ticket: control.Ticket) fails { control.Fault } {
+        if ticket.stopped() { fail control.stopped_fault() }
+        add(log, "close:$pid")?
+        next_screen(screen, log)
+        if pid == 1 { fail fault("fault still_open") }
     }
     fn front() -> i32 fails { control.Fault } { add("$log.looks", "front")?; 1 }
     fn list(_pid: Option<i32>, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
@@ -181,7 +193,7 @@ layer FakeQuestion(log: str, answer: str, app_answer: str): control.Guard needs 
 }
 
 fn name_of(act: control.Act) -> str {
-    match act { .Press { name, .. } | .Set { name, .. } => name.clone(), .Type { field, .. } | .Submit { field, .. } => field.clone(), .Choose { path } => std.text.join(path, ">"), .Open { app } => app.clone() }
+    match act { .Press { name, .. } | .Set { name, .. } => name.clone(), .Type { field, .. } | .Submit { field, .. } => field.clone(), .Choose { path } => std.text.join(path, ">"), .Open { app } | .Close { app } => app.clone() }
 }
 
 fn moves(log: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text(log) ?? "").split("moved").len() }
@@ -206,7 +218,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let count = std.num.parse_u64(std.sys.Env.var("FAKE_CONTROLS") ?? "100") ?? 100
         let answer = std.sys.Env.var("FAKE_ANSWER") ?? "no"
         let clean = (std.num.parse_u64(std.sys.Env.var("FAKE_CLEAN_MS") ?? "3600000") ?? 3600000) * 1000000
-        provide { Fake(log, count, std.sys.Env.var("FAKE_APPS") ?? "/dev/null", std.sys.Env.var("FAKE_SCREEN") ?? ""), FakeQuestion(log, answer, std.sys.Env.var("FAKE_APP_ANSWER") ?? "yes") } {
+        provide { Fake(log, count, std.sys.Env.var("FAKE_APPS") ?? "/dev/null", std.sys.Env.var("FAKE_SCREEN") ?? "", control.folder()), FakeQuestion(log, answer, std.sys.Env.var("FAKE_APP_ANSWER") ?? "yes") } {
             let status = std.sys.Env.var("BLOOD_DRIVE_STATUS") ?? ""
             if std.os.args() == ["allowed"] { add("$log.checks", "check") ?? (); return if std.sys.Fs.exists("$log.forbidden") ?? false { 1 } else { 0 } }
             if !control.serves(std.os.args(), status) { return run_once(std.os.args(), status) }

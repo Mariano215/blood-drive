@@ -91,6 +91,8 @@ There is no default model. Prices in dollars per million tokens, checked on Dece
 - **What leaves the Mac.** The request, the text in the window, the menus and the steps so far go to Anthropic at each
   step. Blood Drive asks once before the first task, in a terminal, and keeps the yes as `claude_notice` in the
   settings. Without it, a task from another program does not start.
+- **Your apps.** Claude, and a model in Ollama's cloud, have the limits of an AI assistant: their own Yes for each app, and no blocked app,
+  also if you allowed it. See [safety](safety.md#ai-assistants).
 - **Limit.** Each call needs a yes from `allow` first, and its real token counts are recorded. A model without a known
   price is refused. An answer may have 4,000 tokens, thinking included, and take 60 seconds. A request of more than
   90,000 bytes is refused, because Haiku 5.5 costs five times as much from 100,000 tokens on.
@@ -112,7 +114,7 @@ The request follows Anthropic's documentation of the
 
 ## What it can't do, whatever the model says
 
-- It has only these actions: open, press, type, submit, choose, set and wait. `submit` is Return
+- It has only these actions: open, close, press, type, submit, choose, set and wait. `submit` is Return
   in a text field that is in the latest list. Outside a real search field the user is asked first.
 - A button, field, checkbox or menu item must be in the latest list. Others are not sent.
   A menu path may leave out a level if only one item fits. The full path is what is checked and logged.

@@ -66,6 +66,12 @@ pub fn Settings.problem(s: Settings) -> Option<str> {
 /// True if the text leaves this Mac and the calls cost money.
 pub fn Settings.is_cloud(s: Settings) -> bool { s.provider == .Anthropic || !usage.is_local("local", s.model) }
 
+/// A model that is not on this Mac works under the rules for an assistant, with this name in the questions. The text goes to a company,
+/// and the user's own Yes for an app was not for that. The Claude app has another name, so each needs its own Yes.
+fn Settings.caller(s: Settings) -> Option<str> {
+    if !s.is_cloud() { .None } else if s.provider == .Anthropic { .Some("Claude with your API key") } else { .Some("Ollama Cloud") }
+}
+
 /// A call to this model, for `allow` and `record`. It holds names and numbers only.
 fn Settings.call(s: Settings, task: str) -> usage.Call {
     let provider = match s.provider { .Ollama => if usage.is_local("local", s.model) { "local" } else { "ollama" }, .Anthropic => "anthropic" }

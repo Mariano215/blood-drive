@@ -34,12 +34,17 @@ One match is enough to block: the identifier, a longer one that starts with it a
 The path of an app also blocks every app with the same file name or the same identifier, in any folder.
 A helper app inside a blocked app is blocked too.
 
+In the Settings window, each of these apps that is on your Mac has a button to allow it, after a warning. When you ask for one
+by voice, Blood Drive says that it is blocked and opens that page. It never asks for this in its question window, because text on the
+screen could make the AI model bring up that question.
+
 Only you can change this, in `settings.json` or the Settings window:
 
 | Key | Value |
 |---|---|
-| `blocked_apps` | More apps to block: identifiers, or full paths of an app or program. |
+| `blocked_apps` | More apps to block: identifiers, or full paths of an app or program. In the Settings window, this is **Block App…**. |
 | `unblocked_apps` | Identifiers to take off the built-in list. Blood Drive then asks, as for any app. `blocked_apps` wins. It never counts for an AI assistant. |
+| `added_apps` | Apps that you picked with **Add App…** in the Settings window: `path`, `bundle_id` and `names`, the other names that you say for it. That counts as your Yes, in any folder. The blocked lists win. It never counts for an AI assistant, and closing and risky actions still ask. |
 | `confirm` | `risky` (the default) or `every`. See below. |
 
 No request can allow an app, take one off the list or change a setting. `forget` can only take a
@@ -78,6 +83,9 @@ it also says that a Yes covers Claude sessions elsewhere that come through that 
 commands are refused. `ASSISTANT_APPS` in `control/permission.blood` has them. All apps on the built-in never-touch list are refused too,
 also those in `unblocked_apps`. See [assistants](assistants.md).
 
+The same holds for `blood-drive ask` with a model that is not on this Mac: Claude, or a model in Ollama's cloud. The questions call it
+"Claude with your API key" or "Ollama Cloud".
+
 ## Which actions ask
 
 With `"confirm": "every"`, Blood Drive asks once for each request that acts, and shows all its actions
@@ -91,6 +99,10 @@ field with a name that looks like one of these:
 - Paying: Buy, Pay, Place Order, Subscribe
 - Deleting: Delete, Move to Trash, Remove, Clear, Discard
 - Publishing: Publish, Post, Go Live
+- Overwriting or throwing changes away, only on buttons and menu items: Replace, Revert, Reset, Restore, Format. The Replace button
+  of a Find bar asks too, because it has the same name as the one that overwrites a file.
+- Services: every item in the Services menu of an app, in the languages of macOS, because it starts other apps or your own scripts
+- Ending something, only on buttons and menu items: Restart, Shut Down, Log Out, Sign Out
 - Only in Finder, moving or changing files: Move, Rename, Replace, Merge, Keep Both, Put Back, Undo,
   Redo, New Folder with Selection
 
@@ -162,6 +174,8 @@ The kinds are `Press`, `Choose` (a menu item), `Type`, `Set` (a checkbox) and `O
 
 - `enter` needs to know which app it is about: a process, or for `Open` the program file of the app
   that was found. If macOS gives no program file, `enter` refuses with `no_app`.
+- `Close` always asks, for every client and every time, because work that is not saved can be lost. It reads no window, so there is no
+  second question about the app.
 - `Open` asks about the app, but its action is never risky. With `every` it asks like the others.
   After the start, Blood Drive compares the program file of the new process with the checked one.
 

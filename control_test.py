@@ -78,7 +78,7 @@ def press(c, id, *names):
 
 def test_basics(s):
     c = s.client()
-    assert c.ask(7, "ping") == {"id": 7, "ok": True, "features": ["apps", "caller", "reports", "session", "submit", "search", "watch", "quit_idle"]}
+    assert c.ask(7, "ping") == {"id": 7, "ok": True, "features": ["apps", "caller", "close", "questions", "reports", "session", "submit", "search", "watch", "quit_idle"]}
     assert press(c, 8, "a", "b").read() == {"id": 8, "ok": True, "pressed": 2}
     assert s.presses() == ["a", "b"]
     r = c.ask(9, "list")
@@ -621,7 +621,7 @@ def test_open_takes_only_a_plain_name(s):
 
 def test_open_stays_in_the_app_folders(s):
     root = os.path.realpath(s.dir)
-    make_apps(s, "Applications/Real.app", "Applications/Suite/Inner.app", "Applications/Utilities", "Downloads/Loaded.app", "Volumes/Image/Mounted.app", "Volumes/Image/InLinked.app")
+    make_apps(s, "Applications/Real.app", "Applications/Suite/Calculator.app", "Applications/Suite/Deep/Deeper.app", "Applications/Utilities", "Downloads/Loaded.app", "Volumes/Image/Mounted.app", "Volumes/Image/InLinked.app")
     open(root + "/Applications/Letter.txt", "w").close()
     open(root + "/Applications/File.app", "w").close()
     os.symlink(root + "/Downloads/Loaded.app", root + "/Applications/Loaded.app")
@@ -631,10 +631,27 @@ def test_open_stays_in_the_app_folders(s):
     os.symlink(root + "/nowhere.app", root + "/Applications/Broken.app")
     # A whole folder that is a link, as ~/Applications could be.
     os.symlink(root + "/Volumes/Image", root + "/linked")
+    os.symlink(root + "/Volumes/Image", root + "/Applications/Linked Suite")
     c = s.client()
-    for app in ("Loaded", "Mounted", "Relative", "Letter", "Letter.txt", "File", "Broken", "InLinked", "Inner"):
+    for app in ("Loaded", "Mounted", "Relative", "Letter", "Letter.txt", "File", "Broken", "InLinked", "Deeper"):
         assert c.ask(1, "open", app=app)["error"]["code"] == "not_found", app
     assert lines(s) == []
+    # Such as "DaVinci Resolve/DaVinci Resolve.app".
+    assert c.ask(2, "open", app="Calculator")["ok"]
+
+
+def test_an_added_app_opens_from_any_folder(s):
+    root = os.path.realpath(s.dir)
+    make_apps(s, "Tools/Calculator.app", "Tools/Impostor.app", "Applications/Impostor.app", "Tools/Real.app")
+    os.symlink(root + "/Tools/Real.app", root + "/Tools/Link.app")
+    c = s.client()
+    assert c.ask(1, "open", app="Calculator")["error"]["code"] == "not_found"
+    save(s, "settings.json", {"added_apps": [{"path": f"{root}/Tools/{n}.app", "bundle_id": "x", "names": []} for n in ("Calculator", "Impostor", "Link", "Gone")]})
+    assert c.ask(2, "open", app="calculator")["ok"] and lines(s)[-1] == "open:/Tools/Calculator.app"
+    # Two apps with one name, a link and a missing app.
+    assert c.ask(3, "open", app="Impostor")["error"]["code"] == "ambiguous"
+    for name in ("Link", "Real", "Gone"):
+        assert c.ask(4, "open", app=name)["error"]["code"] == "not_found", name
 
 
 def test_open_refuses_a_shared_name(s):
@@ -781,6 +798,38 @@ def test_no_app_is_used_before_a_yes(s):
         assert lines(s) == [] and lines(s, ".pins") == [] and allowed(s) == []
         assert lines(s, ".apps")[-1] == "Allow Blood Drive to use “Calculator”?"
     with_env(no, FAKE_APP_ANSWER="no")
+
+
+def test_a_close_asks_every_time(s):
+    make_apps(s, "Applications/Calculator.app", "Applications/Fake.app", "Applications/Idle.app")
+    c = s.client()
+    r = c.ask(1, "close", app="calculator")
+    assert r["error"]["code"] == "declined" and s.presses() == ["asked"], r
+    # An app that does not run, or that is unknown, needs no question.
+    assert c.ask(2, "close", app="Idle")["error"]["code"] == "not_open" and c.ask(3, "close", app="Nothing")["error"]["code"] == "not_found"
+    assert c.ask(4, "close", app="Blood Drive")["error"]["code"] == "own_window" and c.ask(5, "close")["error"]["code"] == "bad_request"
+    assert s.presses() == ["asked"] and "Work that is not saved can be lost" in lines(s, ".questions")[0] and "close “Calculator”?" in lines(s, ".questions")[0]
+    # The log says which app was not open, and has no name that is not an installed app.
+    log = [(d["code"], d.get("app")) for d in c.ask(6, "report", about="actions")["report"]["actions"]]
+    assert ("not_open", "Idle") in log and ("not_found", None) in log, log
+
+    def yes(s):
+        make_apps(s, "Applications/Calculator.app", "Applications/Fake.app")
+        c = s.client()
+        for id in (1, 2):
+            assert c.ask(id, "close", app="Calculator") == {"id": id, "ok": True}
+        assert s.presses() == ["asked", "close:2"] * 2
+        # The Yes is only for the close. It does not let anybody use the app.
+        assert allowed(s) == [] and lines(s, ".apps") == []
+        assert c.ask(3, "close", app="Fake")["error"]["code"] == "still_open"
+        r = c.ask(4, "close", app="Calculator", caller="Claude Code")
+        assert r["ok"] and lines(s, ".questions")[-1].endswith("Claude Code asked for this."), r
+        with open(s.home + "/settings.json", "w") as f:
+            json.dump({"blocked_apps": ["test.Fake"]}, f)
+        assert c.ask(5, "close", app="Fake")["error"]["code"] == "blocked_app"
+        last = c.ask(6, "report", about="actions", last=1)["report"]["actions"][0]
+        assert (last["action"], last["app"], last["code"]) == ("close", "Fake", "blocked_app"), last
+    with_answer("yes", yes)
 
 
 def test_yes_is_remembered_and_can_be_taken_back(s):
@@ -1114,6 +1163,19 @@ def test_a_task_hears_of_its_own_question(s):
         s.client().send(1, "stop")
         assert [(r["id"], r.get("question") or r["error"]["code"]) for r in (t.read(), t.read())] == [(1, "stopped"), (2, "stopped")]
     with_answer("wait", wait)
+
+
+def test_a_request_hears_of_its_own_question(s):
+    c, other = s.client(), s.client()
+    assert "questions" in c.ask(1, "ping")["features"]
+    assert press(other, 1, "a").read()["ok"]
+    c.send(2, "press", pid=1, names=["Send"], questions=True)
+    got = [c.read() for _ in range(3)]
+    assert got[:2] == [{"id": 2, "ok": True, "question": "open"}, {"id": 2, "ok": True, "question": "closed"}] and got[2]["error"]["code"] == "declined", got
+    # Without a question, there is only the reply.
+    c.send(3, "press", pid=1, names=["b"], questions=True)
+    assert c.read() == {"id": 3, "ok": True, "pressed": 1}
+    assert c.ask(4, "stop", questions=True)["error"]["code"] == "bad_request"
 
 
 def test_a_watch_hears_the_place_of_each_action(s):

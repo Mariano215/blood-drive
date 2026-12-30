@@ -9,11 +9,14 @@ This works with any assistant that can start a local MCP server ([Model Context 
 
 ## Set it up
 
-Type one of these in Terminal. It tells you what leaves your Mac, and goes on after you type yes.
+In Blood Drive's **Settings**, choose **Claude** and click **Connect…**. This needs version 0.4.0 or later. It shows what leaves your Mac
+and connects nothing before you agree. **Disconnect** ends it. For the Claude app, that is a step in its own settings.
+
+Or type one of these in Terminal. It tells you what leaves your Mac, and goes on after you type yes.
 
 | For | Command | To undo it |
 |---|---|---|
-| Claude Code | `blood-drive connect claude-code` | `claude mcp remove --scope user blood-drive` |
+| Claude Code | `blood-drive connect claude-code` | `blood-drive disconnect claude-code` (in 0.3.0 and 0.3.1: `claude mcp remove --scope user blood-drive`) |
 | The Claude app | `blood-drive connect claude-app`, then click Install | Settings > Extensions in the Claude app |
 
 Or, for Claude Code, install the [plugin](../plugins/blood-drive/README.md). It needs the Blood Drive app too, and shows no question about what
@@ -24,6 +27,8 @@ claude plugin install blood-drive --marketplace Mariano215/blood-drive
 ```
 
 Use one of the two ways. With both, Claude Code gets each tool twice.
+
+`blood-drive connect status` says what is connected. For Claude Code, it looks only at the settings of your user, not of one project.
 
 Then start a new session and ask: "Use Blood Drive to work out 6 times 7 in Calculator."
 

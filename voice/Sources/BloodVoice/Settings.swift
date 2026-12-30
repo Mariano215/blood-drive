@@ -5,7 +5,7 @@ import Foundation
 /// Command line options change them for one run. No secret belongs here: the Gemini key stays in the Keychain.
 struct Settings: Equatable {
     enum Mode: String, Codable, CaseIterable { case local, gemini, text }
-    enum Actions: String, Codable, CaseIterable { case practice, calculator }
+    enum Actions: String, Codable, CaseIterable { case practice, apps }
     enum Interrupt: String, Codable, CaseIterable { case instant, natural }
 
     /// local: everything on this Mac. gemini: Gemini Live. text: typed, no sound.
@@ -21,8 +21,8 @@ struct Settings: Equatable {
     var geminiVoice = "Fola"
     /// Gemini only. instant: this Mac cuts the sound. natural: Gemini decides when to stop talking.
     var geminiInterrupt = Interrupt.instant
-    /// practice: buttons are only printed. calculator: they are pressed in Calculator.
-    var actions = Actions.calculator
+    /// practice: actions are only printed. apps: Blood Drive does them, in any app that the user allows.
+    var actions = Actions.apps
     /// How fast the local voice talks. 1 is normal.
     var localSpeed = 1.0
     static let speeds = 0.7...1.5
@@ -157,7 +157,8 @@ struct Settings: Equatable {
         case "gemini-model": geminiModel = value
         case "gemini-voice": geminiVoice = value
         case "gemini-interrupt": geminiInterrupt = try pick(Interrupt.self)
-        case "actions": actions = try pick(Actions.self)
+        // Versions up to 0.3 had only Calculator, and called it that.
+        case "actions": actions = value == "calculator" ? .apps : try pick(Actions.self)
         default: throw Problem("Unknown setting \(name). Settings: \(Settings.names.joined(separator: ", "))")
         }
     }

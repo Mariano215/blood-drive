@@ -20,12 +20,12 @@ pub struct Ticket { priv number: u64, priv limit: view std.sync.Atomic<u64>, pri
 
 /// How the worker tells the loop about a question while its job still runs.
 @derive(Copy)
-struct Bell { client: u64, watchers: view std.sync.Atomic<u64>, results: view std.sync.Channel<Finished>, waker: view std.sys.Waker }
+struct Bell { client: u64, asks: Option<u64>, watchers: view std.sync.Atomic<u64>, results: view std.sync.Channel<Finished>, waker: view std.sys.Waker }
 
-/// `state` is "open" or "closed". The client hears it if it holds a task.
+/// `state` is "open" or "closed". The client hears it if its request has `questions`, or if it holds a task.
 fn Ticket.question(t: Ticket, state: str) {
     let .Some(b) = t.bell else { return }
-    let _ = b.results.try_send(Finished { number: 0, client: b.client, news: .Question { state: state.clone() }, line: "" })
+    let _ = b.results.try_send(Finished { number: 0, client: b.client, news: .Question { state: state.clone(), id: b.asks }, line: "" })
     b.waker.wake()
 }
 
@@ -47,10 +47,10 @@ fn covers(limit: std.sync.Atomic<u64>, number: u64) -> bool { limit.load(.Acquir
 
 pub fn stopped_fault() -> Fault { Fault { code: "stopped", message: "The request was stopped." } }
 
-struct Job { number: u64, client: u64, id: u64, action: Action, session: Option<str>, caller: Option<str> }
+struct Job { number: u64, client: u64, id: u64, action: Action, session: Option<str>, caller: Option<str>, questions: bool }
 /// `number` is 0 if no job ended with it.
 struct Finished { number: u64, client: u64, line: str, news: News = .Reply }
-enum News { Reply, Question { state: str }, Place { place: Place } }
+enum News { Reply, Question { state: str, id: Option<u64> }, Place { place: Place } }
 struct UsageJob { client: u64, id: u64, ask: Ask }
 
 struct Client {
@@ -125,7 +125,7 @@ fn work(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Finished>, counts
     while true {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
         let note = usage.Deed { caller: job.caller.clone(), ..usage.Deed.new(job.action.op(), job.session) }
-        let reply = perform(folder, job.id, job.action, Ticket { number: job.number, limit: limit, bell: .Some(Bell { client: job.client, watchers: watchers, results: results, waker: waker }) }, mut note)
+        let reply = perform(folder, job.id, job.action, Ticket { number: job.number, limit: limit, bell: .Some(Bell { client: job.client, asks: if job.questions { .Some(job.id) } else { .None }, watchers: watchers, results: results, waker: waker }) }, mut note)
         // Before the reply, so that a report after it has this action.
         let _ = counts.send(UsageJob { client: 0, id: 0, ask: Ask.Note { deed: move note } })
         let line = std.json.encode<Reply>(reply)
@@ -187,8 +187,9 @@ fn run_loop(mut s: State, listener: std.os.Fd, jobs: std.sync.Channel<Job>, coun
         }
         while true {
             let r = match results.try_recv() { .Ok(r) => r, .Err(_) => break }
-            if r.news is .Question { state } {
-                if find(s, r.client) is .Some(i) && s.clients[i].task is .Some(id) {
+            if r.news is .Question { state, id } {
+                if id is .Some(own) { send(mut s, r.client, encode(Reply { question: .Some(state.clone()), ..Reply.done(own) }), limit) }
+                else if find(s, r.client) is .Some(i) && s.clients[i].task is .Some(id) {
                     send(mut s, r.client, encode(Reply { question: .Some(state.clone()), ..Reply.done(id) }), limit)
                 }
                 continue
@@ -309,7 +310,7 @@ fn read_client(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit
 fn encode(r: Reply) -> str { std.json.encode<Reply>(r) }
 
 fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, draining: bool) needs { std.sys.Net, std.sys.Poll } {
-    let (id, op, session, caller) = try { parse(line)? } catch {
+    let (id, op, session, caller, questions) = try { parse(line)? } catch {
         Refused { id, message } => { send(mut s, key, encode(Reply.failed(id, "bad_request", message)), limit); return }
     }
     match op {
@@ -353,7 +354,7 @@ fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>
             else if s.queue.len() >= MAX_QUEUE { send(mut s, key, encode(Reply.failed(.Some(id), "busy", "Too many requests are waiting.")), limit) }
             else {
                 s.last_number = s.last_number + 1
-                s.queue.push(Job { number: s.last_number, client: key, id: id, action: move action, session: move session, caller: move caller })
+                s.queue.push(Job { number: s.last_number, client: key, id: id, action: move action, session: move session, caller: move caller, questions: questions })
             }
         }
     }

@@ -33,7 +33,7 @@ It needs an Apple silicon Mac, Xcode, and Ollama for the local and text modes. I
 | `speed` | `0.7` to `1.5`, for the local voice. |
 | `gemini-model`, `gemini-voice` | `gemini-live-duplex-1`, `Fola` |
 | `gemini-interrupt` | `instant`: this Mac cuts the sound. `natural`: Gemini stops by itself, which Google recommends. |
-| `actions` | `calculator` (the default) opens apps and presses buttons in Calculator, through the Blood Drive background app. `practice` does nothing real, and says so. |
+| `actions` | `apps` (the default) does what you ask in any app, through the Blood Drive background app. `practice` does nothing real, and says so. |
 | `fang` | `on` or `off`: the small mascot. |
 | `mic-sounds` | `on` or `off`: a heartbeat when it starts to listen, and another when the microphone goes off. |
 | `stop-shortcut` | Stops the talk from any app. `control+option+escape` at first. |
@@ -41,6 +41,7 @@ It needs an Apple silicon Mac, Xcode, and Ollama for the local and text modes. I
 | `keep-records` | `off`, `30_days` or `forever`. `off` also deletes the records that are there. |
 
 `BloodVoice window` opens the Settings window of the whole app: AI model, voice, speed, text only, and Fang.
+`BloodVoice window claude` opens its page for Claude, which runs `blood-drive connect` and shows the notice of that command.
 
 macOS removes the echo of the answer from the microphone, so you can interrupt by voice. A Bluetooth or AirPlay speaker
 plays too late for that. With one, Blood Drive doesn't listen while it talks, and the stop shortcut interrupts it.
@@ -109,6 +110,19 @@ JSON object. `BLOOD_DRIVE_DIR` replaces the folder.
 When you start to talk, it cuts the sound and sends `stop` to Blood Drive on a
 separate connection. Your first word cancels the answer. Opening an app or pressing a button also needs your own words to ask for it,
 because a model once pressed buttons for a question about the tides.
+
+## Open and close apps
+
+"Open Comfy Desktop" or "close Xcode" needs no AI model, so it is quick. Blood Drive always asks on the screen before it closes an app,
+because work that is not saved can be lost. Only a click answers a question: a sound or a spoken "yes" leaves it open,
+and other words end it. An app on the never-touch list is not used, but Settings opens, where you can allow it.
+
+## Anything else in an app
+
+"Write a note that says buy milk" starts `blood-drive ask --events` with your own words.
+It says "On it", and tells you once if a question waits on the screen. Only you can answer that question, there.
+The result is read out as it is, and the model does not get to act on it. A cough does not end a task, but words do,
+and so does the stop shortcut. Without the client `blood-drive`, it says that longer tasks are not installed.
 
 ## What it ignores
 

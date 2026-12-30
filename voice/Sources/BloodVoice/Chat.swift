@@ -10,6 +10,10 @@ final class Chat {
     let session = UUID().uuidString
     private let base = URL(string: "http://127.0.0.1:11434")!
     private var messages: [[String: Any]]
+    /// The app of the question whether to open or close it. `tool` is set if the question named one of the two, so that Yes is an answer.
+    private var askedAbout: (tool: String?, app: String, at: Date)?
+    /// How long a "yes" still belongs to the question, in seconds. After that it can be for a person in the room.
+    var answerTime = 20.0
     private let lock = NSLock()
 
     /// The cost meter, if Blood Drive runs. A local model costs nothing, but its tokens are shown there too.
@@ -68,6 +72,15 @@ final class Chat {
         return checkedCorrection(out, of: text)
     }
 
+    /// If the sentence asks for work in an app. A step of its own, because with one more tool the small model
+    /// answered speech for others, and only talked about the task instead of starting it.
+    private func isTask(_ text: String) async throws -> Bool {
+        guard !tookItBack(text), asksForTask(text, installed: Apps.installed()) else { return false }
+        var kind = ""
+        _ = try await stream([["role": "system", "content": kindInstructions], ["role": "user", "content": text]], limit: 6, tools: false) { kind += $0 }
+        return kind.lowercased().contains("task")
+    }
+
     /// Answers `text`. Sends the answer in pieces to `say`, and runs tools through `act`.
     /// Keeps only what `say` received, so an interrupted answer is remembered as far as it got.
     /// An answer to a Calculator sum is held back until buttons were pressed, because the model can also guess it.
@@ -76,19 +89,45 @@ final class Chat {
         add(["role": "user", "content": text])
         let said = try await corrected(text)
         if said != text { lock.withLock { messages[messages.count - 1]["content"] = said } }
+        let asked = lock.withLock { let last = askedAbout; askedAbout = nil; return last.flatMap { Date().timeIntervalSince($0.at) < answerTime ? $0 : nil } }
+        let answer = asked.flatMap { asked in (openOrClose(said) ?? (isOnlyConsent(said) ? asked.tool : nil)).map { ($0, asked.app) } }
+        if let direct = directRequest(said, installed: Apps.installed) ?? answer {
+            // In clear words, because speech to text can have written "clothes" for "close".
+            let words = "\(direct.tool == "open_app" ? "open" : "close") \(direct.app)"
+            let result = Task.isCancelled ? "stopped" : act(direct.tool, ["app": direct.app], words)
+            note(answer == nil ? "direct" : "answer", direct.tool, result)
+            finish(result.hasPrefix(PracticeControl.mark) ? PracticeControl.spoken : Permission.sentence(in: result) ?? Self.plainly(result), say)
+            return true
+        }
+        if let unsure = unsureRequest(said, installed: Apps.installed, running: Apps.running) { return ask(unsure.tool, unsure.app, say) }
+        if let app = unclearRequest(said, installed: Apps.installed, running: Apps.running) { return ask(nil, app, say) }
+        // A sum in Calculator needs no other step, so its answer is not slower.
+        if !isOnlySum(said, installed: Apps.installed()), try await isTask(said) {
+            // The result is spoken as it is. The model could add steps that never ran, or follow text from an app.
+            let end = Task.isCancelled ? "stopped" : act(taskName, nil, said)
+            note("task", taskName, end)
+            finish(end, say)
+            return true
+        }
         var practiced = false, tries = 0
         var last: String?
         var mustPress = asksForSum(said), reminder: [[String: Any]] = []
+        let installed = Apps.installed(), asksForWork = asksForTask(said, installed: installed) || Apps.names(said, installed) || Apps.hears(said, installed)
         for _ in 0..<5 {
             var heard = "", held = ""
+            // After an action that worked, the model can only talk about that.
+            var denial = DenialGuard(on: asksForWork && !mustPress && last?.hasPrefix("refused") != false)
             var mark = SkipMark()
             let pass = { (text: String) in 
+                let text = denial.add(text)
                 if mustPress { held += text } else if !text.isEmpty, !practiced { heard += text; say(text) }
             }
             var calls: [[String: Any]]
             do {
                 calls = try await stream(lock.withLock { messages } + reminder, limit: 400, chance: tries == 0 ? 0 : 0.5) { pass(mark.add($0)) }
                 pass(mark.finish())
+                let rest = denial.finish()
+                if !rest.isEmpty, !practiced { heard += rest; say(rest) }
             } catch let broken as BrokenCall where heard.isEmpty && tries < 3 {
                 log("The model wrote a tool call that can't be read, so it tries again: \(broken.text)")
                 tries += 1
@@ -111,6 +150,20 @@ final class Chat {
                 heard = held.contains("?") ? held : Self.noPress
                 say(heard)
             }
+            if denial.denied, calls.isEmpty, !practiced {
+                log("(the model said that it can't, without a try)")
+                note("model", "", "denied")
+                // "Stop Xcode": the app is clear, and the model did not know what to do with it.
+                if last == nil, !isCommand(said), let app = Apps.alone(in: said, installed) { return ask(nil, app, say) }
+                // Without the name of an app it can be talk, or be for a person, as `isTask` said.
+                guard last == nil, isCommand(said), Apps.names(said, installed), asksForTask(said, installed: installed) else {
+                    finish("\(iHeard(said)) Please say it in another way.", say)
+                    return true
+                }
+                let end = Task.isCancelled ? "stopped" : act(taskName, nil, said)
+                finish(end.hasPrefix("That did not work") ? "I heard: \(said.prefix(100)). \(end)" : end, say)
+                return true
+            }
             if practiced, calls.isEmpty { heard = PracticeControl.spoken; say(heard) }
             // Small models sometimes write nothing after an action, and the user then doesn't know if it happened.
             if calls.isEmpty, heard.isEmpty, let last { heard = Self.spoken(last); say(heard) }
@@ -121,13 +174,18 @@ final class Chat {
             for call in calls {
                 let function = call["function"] as? [String: Any]
                 let name = function?["name"] as? String ?? ""
+                if let unsure = unsureCall(name, function?["arguments"], said: said, installed: installed) {
+                    add(["role": "tool", "tool_name": name, "content": "The user was asked first."])
+                    return ask(unsure.tool, unsure.app, say)
+                }
                 let result = Task.isCancelled ? "stopped before it ran"
                     : act(name, function?["arguments"], said)
                 last = result
+                note("model", name, result)
                 if name == "press_buttons" { mustPress = false; reminder = [] }
                 if result.hasPrefix(PracticeControl.mark) { practiced = true }
                 add(["role": "tool", "tool_name": name, "content": result])
-                if let text = Permission.sentence(in: result) {
+                if let text = Permission.sentence(in: result) ?? sumSentence(in: result) {
                     say(text)
                     add(["role": "assistant", "content": text])
                     return true
@@ -137,6 +195,40 @@ final class Chat {
         }
         say(practiced ? PracticeControl.spoken : "Sorry, that didn't work. Please say it again.")
         return true
+    }
+
+    /// Asks what to do with an app, and keeps the app for the answer. Nothing runs before that.
+    private func ask(_ tool: String?, _ app: String, _ say: (String) -> Void) -> Bool {
+        lock.withLock { askedAbout = (tool, app, Date()) }
+        note("asked", tool ?? "", "")
+        finish(appQuestion(tool, app), say)
+        return true
+    }
+
+    /// One line in usage.jsonl for each step of a request: which way it went, the tool, and how it ended. It has these names only,
+    /// never what was said or typed. The background app writes its own code for the same second in actions.jsonl.
+    private func note(_ route: String, _ tool: String, _ result: String) {
+        Usage.record("route", mode: mode, model: model, session: session, ["route": route, "tool": tool, "end": Self.code(of: result)])
+    }
+
+    /// How a step ended, as a name. "told" is a sentence from the background app, such as that the app is not open.
+    static func code(of result: String) -> String {
+        let starts = [("denied", "denied"), ("refused: the user took", "took_back"), ("refused", "refused_words"), ("error: several", "several_apps"), ("error: no installed", "no_app"),
+                      ("error", "error"), ("stopped", "stopped"), (PracticeControl.mark, "practice"), ("That did not work", "task_failed")]
+        if Permission.sentence(in: result) != nil { return "told" }
+        return starts.first { result.hasPrefix($0.0) }?.1 ?? (result.isEmpty ? "" : "ok")
+    }
+
+    /// Says the end of something that needed no model. After a stop, the user knows it already.
+    private func finish(_ text: String, _ say: (String) -> Void) {
+        if !text.hasPrefix("stopped"), !Task.isCancelled { say(text) }
+        add(["role": "assistant", "content": text])
+    }
+
+    /// A result as a sentence for the user.
+    static func plainly(_ result: String) -> String {
+        guard result.hasPrefix("error: ") else { return result.hasPrefix("refused") ? "Sorry, that didn't work." : result.hasPrefix("stopped") ? result : result + "." }
+        return "That didn't work. " + result.dropFirst(7).replacingOccurrences(of: " Do not try again.", with: "")
     }
 
     static let noPress = "I didn't press anything in Calculator. Please say it again."
@@ -195,14 +287,15 @@ private struct BrokenCall: Error, CustomStringConvertible {
 /// The button names in a tool call. Models sometimes send the symbol in place of the name.
 func buttonNames(_ arguments: Any?) -> [String] {
     let symbols = ["zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
-                   "plus": "Add", "minus": "Subtract", "times": "Multiply", "divided by": "Divide", "equals": "Equals", "+": "Add", "-": "Subtract", "\u{2212}": "Subtract", "x": "Multiply", "*": "Multiply", "\u{D7}": "Multiply",
+                   "plus": "Add", "minus": "Subtract", "times": "Multiply", "divided by": "Divide", "equals": "Equals", "percent": "Percent", "%": "Percent", "change sign": "Change Sign", "negate": "Change Sign", "of": "Multiply", "plus minus": "Change Sign", "\u{B1}": "Change Sign", "+/-": "Change Sign", "+": "Add", "-": "Subtract", "\u{2212}": "Subtract", "x": "Multiply", "*": "Multiply", "\u{D7}": "Multiply",
                    "/": "Divide", "\u{F7}": "Divide", "=": "Equals", ".": "Point", "c": "Clear", "ac": "Clear"]
     return (toolArguments(arguments)["names"] as? [Any] ?? []).flatMap { item -> [String] in
         let name = "\(item)"
         if let known = symbols[name.lowercased()] { return [known] }
-        // "12.5" is four buttons.
-        guard Double(name) != nil, name.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }) else { return [name] }
-        return name.map { $0 == "." ? "Point" : String($0) }
+        // "12.5" is four buttons, "5,400" too, and "20%" is three.
+        let short = name.replacingOccurrences(of: ",(?=[0-9]{3}([^0-9]|$))", with: "", options: .regularExpression)
+        let parts = short.filter { $0 != " " }.map { $0.isASCII && $0.isNumber ? String($0) : symbols[String($0).lowercased()] ?? "" }
+        return parts.contains("") || !short.contains(where: \.isNumber) ? [name] : parts
     }
 }
 

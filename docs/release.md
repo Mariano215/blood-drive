@@ -33,7 +33,7 @@ a second. A first permission for 0.2.1 on macOS 27.3 or later is not tested. If 
 4. Sparkle replaces the app and opens the new version.
 5. If the new version does not work within 90 seconds, the watcher puts the copy back and says so.
 
-With the real releases, steps 1 to 4 worked once, from 0.2.0 to 0.2.1 on macOS 27.3.1. Step 5 is tested only by `./update_test.py`.
+With the real releases, steps 1 to 4 worked from 0.2.0 to 0.2.1 and from 0.3.0 to 0.3.1, on macOS 27.3.1. Step 5 is tested only by `./update_test.py`.
 
 The private update key signs the list and the disk image. If it is lost, no installed app takes an update again,
 and each person must download the new version by hand. Keep a copy of it in a safe place that is not this Mac.
@@ -55,7 +55,7 @@ SIGN_IDENTITY=9B2CA68FFCFFB3EE83A148388635D080EEF549F9 UPDATE_KEY="PUBLIC KEY" .
 | `blood-drive-notary` | Profile with the login for Apple's check |
 
 Then put `Blood-Drive-VERSION.dmg` and `appcast.xml` from `build/download` in the release with the tag `vVERSION`.
-Versions 0.2.0 and 0.2.1 went through all three steps on December 29, 2026, and 0.3.0 on December 30. Apple accepted all of them without a warning.
+Versions 0.2.0 and 0.2.1 went through all three steps on December 29, 2026, and 0.3.0, 0.3.1 and 0.4.0 on December 30. Apple accepted all of them without a warning.
 Answer a password question of macOS within a few minutes. After that, `codesign` stops with `timestamps differ`.
 
 `./update_test.py` tests the update from the click to the new version, with a throwaway key and a web server on this Mac.

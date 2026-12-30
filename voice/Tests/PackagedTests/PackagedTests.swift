@@ -327,6 +327,81 @@ final class PackagedTests: XCTestCase {
         pass(0.3)
     }
 
+    /// An app of two small programs: the launcher keeps the background app, which answers on the socket. Both are of this app only.
+    private func living(_ name: String, _ folder: URL) throws -> (OneApp, Process) {
+        let app = place.appendingPathComponent(name)
+        for (file, source) in [("MacOS/Blood Drive", "launcher"), ("Helpers/blood_drive", "background")] {
+            let to = app.appendingPathComponent("Contents/\(file)")
+            try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let code = place.appendingPathComponent("\(source).c")
+            try (source == "launcher" ? Self.launcher : Self.background).write(to: code, atomically: true, encoding: .utf8)
+            let cc = Process()
+            cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+            cc.arguments = ["-o", to.path, code.path]
+            try cc.run()
+            cc.waitUntilExit()
+            XCTAssertEqual(cc.terminationStatus, 0)
+        }
+        let one = try XCTUnwrap(OneApp(app)), process = Process()
+        process.executableURL = one.launcher
+        process.arguments = [one.background.path, folder.appendingPathComponent("control.sock").path, place.appendingPathComponent("busy").path]
+        try process.run()
+        // Only what this test started.
+        addTeardownBlock { Background.running([app]).forEach { kill($0, SIGKILL) } }
+        return (one, process)
+    }
+
+    private static let launcher = """
+        #include <unistd.h>
+        #include <sys/wait.h>
+        int main(int n, char **a) { if (!fork()) { execv(a[1], a + 1); _exit(1); } int s; wait(&s); return 0; }
+        """
+    private static let background = """
+        #include <string.h>
+        #include <unistd.h>
+        #include <sys/socket.h>
+        #include <sys/un.h>
+        int main(int n, char **a) {
+            struct sockaddr_un at = {.sun_family = AF_UNIX};
+            strcpy(at.sun_path, a[1]);
+            int s = socket(AF_UNIX, SOCK_STREAM, 0);
+            unlink(a[1]);
+            if (bind(s, (void *)&at, sizeof at) || listen(s, 5)) return 1;
+            alarm(60);
+            for (;;) {
+                char line[4096] = "";
+                int c = accept(s, 0, 0);
+                if (read(c, line, 4095) > 0) {
+                    int idle = strstr(line, "quit_idle") != 0, no = idle && !access(a[2], F_OK), end = !no && strstr(line, "quit");
+                    const char *r = no ? "{\\"id\\":1,\\"ok\\":false}\\n" : "{\\"id\\":1,\\"ok\\":true}\\n";
+                    write(c, r, strlen(r));
+                    if (end) return 0;
+                }
+                close(c);
+            }
+        }
+        """
+
+    func testQuitEndsTheWholeAppAndNothingElse() throws {
+        let otherFolder = place.appendingPathComponent("e")
+        try FileManager.default.createDirectory(at: otherFolder, withIntermediateDirectories: true)
+        let (one, launcher) = try living("Blood Drive.app", folder), (other, otherLauncher) = try living("Other/Blood Drive.app", otherFolder)
+        XCTAssertTrue(Background.wait(10) { Background.answers(in: folder) && Background.answers(in: otherFolder) })
+        try put("busy")
+        var questions = 0
+        XCTAssertFalse(try Background.quit(one, in: folder) { questions += 1; return false })
+        XCTAssertTrue(launcher.isRunning && Background.answers(in: folder), "the person said no")
+        XCTAssertTrue(try Background.quit(one, in: folder) { questions += 1; return true })
+        XCTAssertEqual(questions, 2)
+        XCTAssertEqual(Background.running([one.url]), [])
+        XCTAssertFalse(Background.answers(in: folder))
+        XCTAssertTrue(otherLauncher.isRunning && Background.answers(in: otherFolder), "another copy goes on")
+        // Its own parts are gone, and the folder is served by the other copy now.
+        XCTAssertTrue(try Background.quit(one, in: otherFolder) { XCTFail("asked for another copy"); return false })
+        XCTAssertTrue(otherLauncher.isRunning && Background.answers(in: otherFolder))
+        XCTAssertEqual(Background.running([other.url]).count, 2)
+    }
+
     @MainActor func testAQuitIsNotARestart() throws {
         var end: Int32?
         let keeper = try keep { end = $0 }

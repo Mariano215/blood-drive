@@ -362,6 +362,37 @@ test "a menu path must lead to one enabled item" {
     }
 }
 
+fn app_menu(items: Vec<str>) -> str {
+    let own = node("AXMenuBarItem", "Rechner", kids([node("AXMenu", "", kids(items))]))
+    let apple = node("AXMenuBarItem", "Apple", kids([node("AXMenu", "", kids([node("AXMenuItem", "Log Out…", text("AXMenuItemCmdChar", "Q"))]))]))
+    "<plist version=\"1.0\">${node("AXApplication", "App", with("AXMenuBar", node("AXMenuBar", "", kids([apple, own]))))}</plist>"
+}
+
+test "an app quits by the shortcut of its menu item, in any language" {
+    provide { Cf, Plist, AskSys, std.tasks.PoolTasks } {
+        let quit = cat([text("AXMenuItemCmdChar", "Q"), with("AXMenuItemCmdModifiers", "<integer>0</integer>")])
+        let keep = node("AXMenuItem", "Beenden und Fenster behalten", cat([text("AXMenuItemCmdChar", "Q"), with("AXMenuItemCmdModifiers", "<integer>2</integer>")]))
+        let hide = node("AXMenuItem", "Ausblenden", text("AXMenuItemCmdChar", "H"))
+        let cases: [(Vec<str>, str, u64); 4] = [
+            ([hide.clone(), keep.clone(), node("AXMenuItem", "Beenden", quit.clone())], "still_open", 1),
+            // An app that is gone before it answers is no failure.
+            ([node("AXMenuItem", "Beenden", cat([quit.clone(), with("Refuse", "<integer>-25204</integer>")]))], "still_open", 0),
+            ([node("AXMenuItem", "Beenden", cat([quit, OFF]))], "disabled", 0),
+            ([hide, keep], "not_possible", 0),
+        ]
+        for c in cases {
+            let root = load(app_menu(c.0))
+            defer Cf.release(root)
+            provide { FakeAx(root) } {
+                // No process has this number, so its program never changes.
+                assert outcome(try { quit_app(PID, 30) { => true }?; true }) == c.1
+                assert count(root, "Done") == c.2
+                assert outcome(try { quit_app(PID, 30) { => false }?; true }) == "stopped"
+            }
+        }
+    }
+}
+
 test "a menu item that is disabled only at the first look is chosen" {
     provide { Cf, Plist, std.tasks.PoolTasks } {
         let root = load(fake_app(window()))
@@ -591,6 +622,24 @@ test "a menu list has every path, but not the Apple menu" {
             let all = menus_while(PID) { => true }?
             assert std.text.join(all.map({ m => "${m.depth} ${m.name}" }), ", ") == "0 File, 1 New, 1 Save, 1 Late, 1 Copy, 1 Copy, 1 Recent, 2 a.txt"
             assert outcome(try { let _ = menus_while(PID) { => false }?; true }) == "stopped"
+        }
+    }
+}
+
+test "nothing in the Apple menu can be chosen, whatever its name is" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        for name in ["Apple", "Pomme", ""] {
+            let refusal = if name == "Apple" { "bad_path" } else { "not_found" }
+            let first = node("AXMenuBarItem", name, kids([node("AXMenu", "", kids([node("AXMenuItem", "Restart…", "")]))]))
+            let second = node("AXMenuBarItem", "File", kids([node("AXMenu", "", kids([node("AXMenuItem", "New", "")]))]))
+            let root = load("<plist version=\"1.0\">${node("AXApplication", "App", with("AXMenuBar", node("AXMenuBar", "", kids([first, second]))))}</plist>")
+            defer Cf.release(root)
+            provide { FakeAx(root) } {
+                assert outcome(try { choose(PID, [name.clone(), "Restart…"], .None, { _ => () }) { => true }?; true }) == refusal
+                assert outcome(try { unpin(pin_choose(PID, [name.clone(), "Restart…"], .None) { => true }?); true }) == refusal
+                assert outcome(try { unpin(pin_choose(PID, ["File", "New"], .None) { => true }?); true }) == "ok"
+                assert menus_while(PID) { => true }?.map({ m => m.name.clone() }) == ["File", "New"]
+            }
         }
     }
 }

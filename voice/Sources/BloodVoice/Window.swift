@@ -84,8 +84,13 @@ final class SettingsModel: ObservableObject {
     @Published var settings = Settings.load()
     @Published var models: [String] = []
     @Published var note = ""
+    /// What happened to the last app or name that the user added. `refresh` leaves it alone, because it runs right after the panel closes.
+    @Published var addNote = ""
     @Published var blocked = AppRules.blocked()
     @Published var allowed = AppRules.allowed()
+    @Published var added = AppRules.added()
+    @Published var builtIn: [AppRules.BuiltIn] = []
+    @Published var unblocked = AppRules.unblocked()
     /// If the background app is there and can take an app off the list.
     @Published var canForget = false
     @Published var reports: Reports?
@@ -108,6 +113,9 @@ final class SettingsModel: ObservableObject {
         newer = Updates.available()
         blocked = AppRules.blocked()
         allowed = AppRules.allowed()
+        added = AppRules.added()
+        unblocked = AppRules.unblocked()
+        if builtIn.isEmpty { builtIn = await Task.detached { AppRules.builtIn() }.value }
         canForget = await Task.detached { (try? Reports.features(LineSocket(path: Settings.socket)).contains("apps")) ?? false }.value
         do {
             models = try await Chat.models()
@@ -142,6 +150,25 @@ final class SettingsModel: ObservableObject {
 
     func block(_ apps: [String]) {
         do { try AppRules.setBlocked(apps); blocked = apps } catch { note = "\(error)" }
+    }
+
+    static func allows(_ app: AppRules.BuiltIn) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Allow Blood Drive to use \(app.name)?"
+        alert.informativeText = "It is blocked because it can hold passwords, money, settings or commands. The AI model can make mistakes, and text on the screen can mislead it. Blood Drive still asks before risky actions, but it does not see every risk."
+        alert.addButton(withTitle: "Keep Blocked")
+        alert.addButton(withTitle: "Allow")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    /// To allow one of these is a choice with a warning. To block it again is not.
+    func setUnblocked(_ app: AppRules.BuiltIn, _ on: Bool) {
+        if on, !Self.allows(app) { return }
+        do {
+            try AppRules.setUnblocked(app.id, on)
+            unblocked = AppRules.unblocked()
+        } catch { note = "\(error)" }
     }
 
     func loadReports() async {
@@ -205,6 +232,50 @@ final class SettingsModel: ObservableObject {
         block(old + panel.urls.map(AppRules.id(of:)).filter { !old.contains($0) })
     }
 
+    /// The user picks the app, so this is their Yes for it.
+    func chooseAdded() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.prompt = "Allow"
+        panel.message = "Which app may Blood Drive use for you?"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        add(url)
+    }
+
+    /// Adds the picked app, or says why not. `allows` asks about an app that is blocked from the start.
+    func add(_ picked: URL, allows: (AppRules.BuiltIn) -> Bool = SettingsModel.allows) {
+        // The place without links, as macOS names it for a running app. Safari in /Applications is a link.
+        let url = AppRules.real(picked), app = AppRules.Added(path: url.path, bundleID: Bundle(url: url)?.bundleIdentifier ?? "")
+        // Read again after the panel closes, because another part of the app may have changed the file.
+        let others = AppRules.added()
+        added = others
+        if others.contains(where: { $0.path == app.path }) { addNote = "\(app.name) is in the list already."; return }
+        if let problem = AppRules.problem(adding: app, to: others, blocked: AppRules.blocked() ?? [], installed: Apps.paths()) { addNote = problem; return }
+        if builtIn.isEmpty { builtIn = AppRules.builtIn() }
+        if let closed = builtIn.first(where: { $0.id.lowercased() == app.bundleID.lowercased() }), !unblocked.contains(where: { $0.lowercased() == closed.id.lowercased() }) {
+            guard allows(closed) else { addNote = "\(app.name) was not added, because it is still blocked."; return }
+            do { try AppRules.setUnblocked(closed.id, true); unblocked = AppRules.unblocked() } catch { addNote = "\(error)"; return }
+        }
+        saveAdded(others + [app])
+    }
+
+    func rename(_ app: AppRules.Added, _ names: [String]) {
+        let all = AppRules.added()
+        for name in names { if let problem = AppRules.problem(name: name, for: app, added: all, installed: Apps.installed()) { addNote = problem; return } }
+        saveAdded(all.map { $0.path == app.path ? AppRules.Added(path: $0.path, bundleID: $0.bundleID, names: names) : $0 })
+    }
+
+    /// Also takes back an earlier Yes for it, so that Blood Drive asks again.
+    func removeAdded(_ app: AppRules.Added) {
+        saveAdded(AppRules.added().filter { $0.path != app.path })
+        if canForget { forget(app.bundleID) }
+    }
+
+    private func saveAdded(_ apps: [AppRules.Added]) {
+        do { try AppRules.setAdded(apps); added = apps; addNote = "" } catch { addNote = "\(error)" }
+    }
+
     func playSample() {
         if let playing { return playing.cancel() }
         let settings = settings
@@ -233,9 +304,10 @@ final class SettingsModel: ObservableObject {
 }
 
 struct SettingsPages: View {
-    enum Page: String, CaseIterable { case talk = "Talk", safety = "Safety and Privacy", reports = "Reports", updates = "Updates" }
+    enum Page: String, CaseIterable { case talk = "Talk", safety = "Safety and Privacy", reports = "Reports", claude = "Claude", updates = "Updates" }
     let model: SettingsModel
     @State var page: Page
+    @StateObject var claude = ClaudeModel()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -245,6 +317,7 @@ struct SettingsPages: View {
             case .talk: SettingsView(model: model)
             case .safety: SafetyPage(model: model)
             case .reports: ReportsPage(model: model)
+            case .claude: ClaudePage(model: claude)
             case .updates: UpdatesPage(model: model)
             }
         }

@@ -206,6 +206,38 @@ def test_a_good_update(m):
     m.is_good("2.1.0")
 
 
+def quit_and_open(m):
+    """Quit Blood Drive ends all of it, nothing starts by itself, and the command starts only the background part."""
+    m.click("quit")
+    until(20, "end", lambda: not m.pids())
+    time.sleep(3)
+    assert not m.pids() and "not quit" not in m.log(), (m.pids(), m.log())
+    run(m.app + "/Contents/Helpers/blood-drive", "1", "press", "a", env=m.env)
+    time.sleep(2)
+    assert m.log().count("1.0.0 start") == 1 and not any(VOICE in p for p in m.pids().values()), (m.pids(), m.log())
+    m.open()
+    until(30, "start", lambda: m.log().count("1.0.0 start") == 2 and m.answers())
+
+
+def test_a_good_update_after_quit(m):
+    m.release("2.0.0")
+    m.start()
+    quit_and_open(m)
+    m.click()
+    until(60, "new version", lambda: "2.0.0 start" in m.log())
+    m.is_good("2.0.0")
+
+
+def test_a_bad_update_after_quit(m):
+    m.release("2.0.0", voice="fails")
+    m.start()
+    quit_and_open(m)
+    m.click()
+    until(60, "replacement", lambda: m.version() == "2.0.0")
+    until(130, "old version again", lambda: m.log().count("1.0.0 start") == 3)
+    m.is_good("1.0.0")
+
+
 def test_a_wrong_key(m):
     m.key, m.public = KEYS[1]
     m.release("2.0.0")

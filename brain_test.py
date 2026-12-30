@@ -178,6 +178,41 @@ def test_an_answer_without_a_sum_needs_no_press(s):
         assert code == 0 and len(m.calls) == 3 + len(more), err
 
 
+def test_a_close_needs_no_window(s):
+    s.env["FAKE_ANSWER"] = "yes"
+    s.p.kill(); s.p.wait(); s.start()
+    m = Model({"op": "close", "app": "Calculator"}, {"op": "done", "answer": "Calculator is closed."})
+    code, out, err = ask(s, m, "Close Calculator")
+    assert (code, out) == (0, "Calculator is closed.\n") and acts(s) == ["asked", "close:2"], (code, out, err)
+    assert 'close \\"Calculator\\"' in m.prompt(1) or 'close "Calculator": ok' in m.prompt(1), m.prompt(1)
+
+
+def test_an_installed_app_is_tried_before_the_task_fails(s):
+    s.env["FAKE_ANSWER"] = "yes"
+    s.p.kill(); s.p.wait(); s.start()
+    no = {"op": "fail", "answer": "Calculator is not a standard application on this system."}
+    m = Model(no, {"op": "close", "app": "Calculator"}, {"op": "done", "answer": "Calculator is closed."})
+    code, out, err = ask(s, m, "Get rid of calculator")
+    assert (code, out) == (0, "Calculator is closed.\n") and acts(s) == ["asked", "close:2"], (code, out, err)
+    assert 'REQUEST can mean them: \\"Calculator\\"' in m.prompt(1) or 'REQUEST can mean them: "Calculator"' in m.prompt(1), m.prompt(1)
+    # A model that insists is not believed.
+    m = Model(no)
+    code, out, err = ask(s, m, "Get rid of calculator")
+    assert code == 1 and len(m.calls) == 3 and "gave up before it tried Calculator" in err and "standard" not in err.splitlines()[-1], err
+
+
+def test_a_failed_close_may_end_the_task_at_once(s):
+    m = Model({"op": "close", "app": "Zorblax"}, {"op": "fail", "answer": "No such app."})
+    code, out, err = ask(s, m, "Get rid of calculator")
+    assert code == 1 and len(m.calls) == 2 and "No such app." in err, err
+
+
+def test_a_no_to_a_close_ends_the_task(s):
+    m = Model({"op": "close", "app": "Calculator"})
+    code, out, err = ask(s, m, "Close Calculator")
+    assert code == 1 and acts(s) == ["asked"] and len(m.calls) == 1 and 'You did not allow this: close "Calculator"' in err, err
+
+
 def test_bad_json_then_good(s):
     screen(s, *KEYS)
     m = Model("I will open Calculator now.", OPEN, '{"op":"press","names":', {"op": "press", "names": ["5"]}, DONE)
@@ -486,7 +521,8 @@ def test_a_new_app_asks_first(s):
     # An app without an identifier asks each time, also before its window is read.
     open(s.log + ".id", "w").close()
     code, events, _ = talk(s, Model(OPEN, DONE), "What does Calculator show?")
-    assert code == 0 and [e["event"] for e in events] == ["waiting"] * 3 + ["step", "done"], events
+    # The simulated person answers at once, so an answer can come before its "waiting" is written.
+    assert code == 0 and [e["event"] for e in events] in (["waiting"] * 3 + ["step", "done"], ["waiting"] * 2 + ["step", "done"]), events
 
 
 def test_a_no_to_an_app_ends_the_task(s):
@@ -589,7 +625,7 @@ def test_a_step_that_changes_nothing(s):
     code, out, err = ask(s, m, "Press 5")
     assert code == 0 and out == "It says tea.\n" and len(acts(s)) == 2, (out, err)
     ops = [c["format"]["properties"]["op"]["enum"] for c in m.calls]
-    assert ops[-1] == ["done", "fail"] and len(ops[0]) == 9
+    assert ops[-1] == ["done", "fail"] and len(ops[0]) == 10 and "close" in ops[0]
     # A model that does not listen is stopped, and that is no success.
     m = Model(OPEN, write)
     code, out, err = ask(s, m, "Press 5")
@@ -742,9 +778,12 @@ def test_replace_does_not_find_its_own_new_word(s):
         assert "use Replace All" in m.prompt(2), m.prompt(2)
     # A capital does not matter to Find.
     assert edit(s, ONE, find="North")[2] == "the north door" and acts(s) == []
-    # Other words are replaced one by one, as before.
+    # Other words are replaced one by one. Replace asks first, because it has the name of the button that overwrites a file.
+    s.end()
+    s.__init__(FAKE_ANSWER="yes", FAKE_SCREEN=s.dir + ".screen")
+    make_apps(s, "Applications/Calculator.app")
     code, m, text = edit(s, ONE, NEXT, text="north, north", put="south")
-    assert text == "south, south" and acts(s) == ["Replace", "Replace & Find"], (text, acts(s))
+    assert text == "south, south" and [a for a in acts(s) if a != "asked"] == ["Replace", "Replace & Find"], (text, acts(s))
 
 
 def test_replace_all_stays_open_for_other_words_and_documents(s):
@@ -904,9 +943,10 @@ def test_it_looks_before_it_ends(s):
     no = {"op": "fail", "answer": "No app is open."}
     m = Model(no, OPEN, DONE)
     assert ask(s, m, "What does Calculator show?")[0] == 0 and "You did not look yet" in m.prompt(1)
+    # Calculator is installed, so the reason of the model is not told as a fact.
     m = Model(no)
     code, _, err = ask(s, m)
-    assert code == 1 and "No app is open." in err and len(m.calls) == 3, err
+    assert code == 1 and "gave up before it tried Calculator" in err and "No app is open." not in err and len(m.calls) == 3, err
     m = Model(DONE)
     code, out, err = ask(s, m)
     assert code == 1 and out == "" and len(m.calls) == 3, "an answer without a look is a guess"
@@ -1066,6 +1106,28 @@ def test_claude_without_a_key(s):
     m.s.close()
     code, _, err = ask(s, m, "Go", **CLAUDE)
     assert code == 1 and "can't be reached" in err and "estimated" not in records(s)[-1], (err, records(s)[-1])
+
+
+def test_a_cloud_model_has_the_limits_of_an_assistant(s):
+    read = lambda path: open(path).read() if os.path.exists(path) else ""
+    allowed = lambda: read(s.home + "/allowed-for-assistants.json")
+    FIVE = {"op": "press", "names": ["5"]}
+    screen(s, *KEYS)
+    # The user's own Yes for this app does not count for Claude, and the question says who wants it.
+    assert ask(s, Model(OPEN, FIVE, DONE))[0] == 0 and allowed() == ""
+    asked = lambda: read(s.log + ".apps")
+    before = asked().count("\n")
+    assert ask(s, Claude(OPEN, FIVE, DONE), **CLAUDE)[0] == 0
+    assert asked().count("\n") == before + 1 and "for Claude with your API key?" in asked(), asked()
+    assert "Claude with your API key" in allowed()
+    # A model on this Mac can use a blocked app that the user allowed. Claude can't, and it sees nothing of the window.
+    with open(s.log + ".id", "w") as f:
+        f.write("com.apple.Terminal")
+    open_it = {"unblocked_apps": ["com.apple.Terminal"]}
+    assert ask(s, Model(OPEN, FIVE, DONE), **open_it)[0] == 0
+    m = Claude(OPEN, FIVE, DONE)
+    code, out, err = ask(s, m, **CLAUDE, **open_it)
+    assert code == 1 and "may never use" in err and len(m.calls) == 1, (code, out, err)
 
 
 def test_claude_without_its_program(s):

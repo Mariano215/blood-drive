@@ -12,7 +12,7 @@ fn outcome(args: Vec<str>) -> str {
 fn returns(args: Vec<str>) -> bool {
     try {
         let sent = request_for(parse_args(args)?)
-        let (_, op, _, _) = parse(std.bytes.of_str(std.json.encode<Request>(sent)))?
+        let (_, op, _, _, _) = parse(std.bytes.of_str(std.json.encode<Request>(sent)))?
         let .Run { action } = op else { return false }
         std.json.encode<Request>(request_for(action)) == std.json.encode<Request>(sent)
     } catch { BadArgs.Pid | BadArgs.Command | Refused { .. } => false }
@@ -29,6 +29,7 @@ test "every command survives the trip to the server" {
     assert returns(["42", "wait", "Done", "5"])
     assert returns(["42", "wait-window", "Export", "60"])
     assert returns(["open", "Visual Studio Code"])
+    assert returns(["close", "Visual Studio Code"])
     assert returns([])
 }
 
@@ -59,6 +60,8 @@ test "an unknown or incomplete command is refused" {
     assert outcome(["42", "wait", "a", "61"]) == "bad command"
     assert outcome(["42", "wait", "a", "0"]) == "bad command"
     assert outcome(["open"]) == "bad command"
+    assert outcome(["close"]) == "bad command"
+    assert outcome(["close", "/bin/sh"]) == "bad command"
     assert outcome(["open", "Calculator", "x"]) == "bad command"
     assert outcome(["open", "/bin/sh"]) == "bad command"
 }

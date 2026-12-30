@@ -15,6 +15,8 @@ protocol Engine: AnyObject {
     var onEnd: (String?) -> Void { get set }
     /// Called with a sentence for the user when the talk goes on in another way.
     var onNotice: (String) -> Void { get set }
+    /// Called with each sentence of the user, as it was understood. It is only shown, and never saved.
+    var onHeard: (String) -> Void { get set }
     /// It listens, but the first answer still waits for the AI model.
     var isLoading: Bool { get }
 }

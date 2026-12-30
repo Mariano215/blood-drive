@@ -155,7 +155,8 @@ public struct Trial: Codable, Equatable {
         let app = URL(fileURLWithPath: app), files = FileManager.default
         try? files.removeItem(at: staged)
         try files.copyItem(at: copy, to: staged)
-        let left = { Background.running([app]) }
+        let kept = OneApp(app).map { [$0.command] } ?? []
+        let left = { let spared = Background.running(kept); return Background.running([app]).filter { !spared.contains($0) } }
         left().forEach { kill($0, SIGTERM) }
         if !Background.wait(5, until: { left().isEmpty }) { left().forEach { kill($0, SIGKILL) } }
         // One step: at any moment, a whole app is there.

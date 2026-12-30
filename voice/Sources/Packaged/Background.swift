@@ -9,10 +9,11 @@ public enum Background {
     public static func answers(in folder: URL = folder) -> Bool { send("ping", in: folder) }
 
     /// Ends the background app, and what else runs from `places`, except from `spared`. Waits until all of it is gone.
-    public static func quit(_ places: [URL], sparing spared: URL? = nil, in folder: URL = folder, patience: Double = 10) throws {
+    /// An app spares its command, because an assistant such as Claude keeps it running and would lose its tools.
+    public static func quit(_ places: [URL], sparing spared: [URL] = [], in folder: URL = folder, patience: Double = 10) throws {
         _ = send("quit", in: folder)
         func left() -> [pid_t] {
-            let kept = spared.map { running([$0]) } ?? []
+            let kept = running(spared)
             return running(places).filter { !kept.contains($0) && $0 != getpid() }
         }
         // It ends by itself after "quit". What is left then never heard it.
@@ -23,16 +24,34 @@ public enum Background {
         guard !answers(in: folder) else { throw Trouble("Another copy of Blood Drive runs from a different folder. Quit that one first.") }
     }
 
-    /// The processes that run from these folders.
+    /// Ends the background app and the launcher of this app, and waits until both are gone. Its command line client stays, because
+    /// an assistant such as Claude uses it and starts the background app again when it needs it. Nothing of another copy ends.
+    /// `anyway` is asked if a task runs or waits there. False if the person said no.
+    public static func quit(_ app: OneApp, in folder: URL = folder, patience: Double = 10, anyway: () -> Bool) throws -> Bool {
+        let parts = [app.launcher, app.background]
+        if let pid = server(in: folder), running([app.background]).contains(pid), !quitIdle(in: folder) {
+            guard anyway() else { return false }
+            _ = send("quit", in: folder)
+        }
+        if !wait(patience / 2, until: { running(parts).isEmpty }) {
+            running(parts).forEach { kill($0, SIGTERM) }
+            guard wait(patience / 2, until: { running(parts).isEmpty }) else { throw Trouble("A part of Blood Drive did not end. Try again, or restart the Mac.") }
+        }
+        return true
+    }
+
+    /// The processes that run from these folders or files.
     static func running(_ places: [URL]) -> [pid_t] {
         var all = [pid_t](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 100)
-        all = Array(all.prefix(Int(max(0, proc_listallpids(&all, Int32(all.count * MemoryLayout<pid_t>.size))))))
-        let starts = places.map { real($0) + "/" }
+        // In a line of its own: `all.prefix` with this call inside it would read the list from before the call.
+        let count = proc_listallpids(&all, Int32(all.count * MemoryLayout<pid_t>.size))
+        all = Array(all.prefix(Int(max(0, count))))
+        let starts = places.map(real)
         return all.filter { pid in
             var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
             guard pid > 0, proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
             let program = String(cString: path)
-            return starts.contains { program.hasPrefix($0) }
+            return starts.contains { program == $0 || program.hasPrefix($0 + "/") }
         }
     }
 
