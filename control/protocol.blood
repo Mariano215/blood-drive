@@ -238,6 +238,8 @@ fn read_acts(r: Request) -> Vec<Act> fails { Wrong } {
         if path.len() < 2 || path.len() > 10 || path.any({ t => t.is_empty() }) {
             fail Wrong { message: "path needs 2 to 10 names that are not empty." }
         }
+        // It can restart the Mac, and it is the same in every app.
+        if path[0] == "Apple" { fail Wrong { message: "Blood Drive never uses the Apple menu." } }
         return [Act.Choose { path: move path }]
     }
     let name = (r.name ?? "").clone()

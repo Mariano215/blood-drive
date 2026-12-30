@@ -43,7 +43,7 @@ request stops.
 | `{"id":1,"op":"wait","pid":123,"window":"Export","timeout_ms":5000}` | Waits for a window with that title. |
 | `{"id":1,"op":"open","app":"Calculator"}` | Opens an installed app, or brings it forward, and gives its process ID. |
 | `{"id":2,"op":"list","pid":123}` | Lists the controls in the app's focused window. Without `pid`, it uses the app in front. |
-| `{"id":2,"op":"menus","pid":123}` | Lists the items of the menu bar, without the Apple menu. The path for `choose` follows the depths. |
+| `{"id":2,"op":"menus","pid":123}` | Lists the items of the menu bar, without the Apple menu, which `choose` refuses too. The path for `choose` follows the depths. |
 | `{"id":2,"op":"task"}` | Stays open until a stop. For programs that send one action after another. |
 | `{"id":5,"op":"watch"}` | Stays open and tells where each change happens. |
 | `{"id":3,"op":"stop"}` | Stops everything that arrived before it, from every connection. |

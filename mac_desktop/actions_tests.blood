@@ -328,12 +328,27 @@ test "the content of a password field is never read" {
     }
 }
 
+test "the Apple menu is out of reach under any title" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(window()).replace(">Apple<", ">Pomme<"))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            assert pick_item(["Pomme", "Restart…"]) == "not_found"
+            assert count(root, "Done") == 0
+            let all = menus_while(PID) { => true }?.map({ m => m.name.clone() })
+            assert all.contains("New") && !all.contains("Pomme") && !all.contains("Restart…")
+            assert pick_item(["File", "New"]) == "ok"
+        }
+    }
+}
+
 test "a menu path must lead to one enabled item" {
     provide { Cf, Plist, std.tasks.PoolTasks } {
         let root = load(fake_app(window()))
         defer Cf.release(root)
         provide { FakeAx(root) } {
             assert pick_item(["File"]) == "bad_path"
+            assert pick_item(["Apple", "Restart…"]) == "bad_path"
             assert pick_item(["File", "Recent"]) == "bad_path"
             assert pick_item(["File", "Save"]) == "disabled"
             assert pick_item(["File", "Copy"]) == "ambiguous"
@@ -613,7 +628,7 @@ test "each change shows its place first" {
     provide { Cf, Plist, std.tasks.PoolTasks } {
         let bar_item = node("AXMenuBarItem", "File", at(50, 0, 40, 24))
         let in_menu = node("AXMenuItem", "New", with("AXParent", node("AXMenu", "", with("AXParent", bar_item))))
-        let menu = node("AXMenuBar", "", kids([node("AXMenuBarItem", "File", kids([node("AXMenu", "", kids([in_menu]))]))]))
+        let menu = node("AXMenuBar", "", kids([node("AXMenuBarItem", "Apple", ""), node("AXMenuBarItem", "File", kids([node("AXMenu", "", kids([in_menu]))]))]))
         let front = node("AXWindow", "Main", cat([at(-5, 10, 300, 200), kids([
             node("AXButton", "One", at(10, 20, 30, 40)), node("AXButton", "Bare", ""), node("AXButton", "Empty", at(1, 1, 0, 9)),
             node("AXTextField", "Name", cat([at(1, 2, 3, 4), RETURN])),

@@ -488,7 +488,7 @@ def test_bad_new_requests(s):
     for op, more in (("press", {"names": ["a"], "position": 0}), ("press", {"names": ["a", "b"], "position": 1}), ("press", {"name": "a"}),
                      ("type", {"name": "a"}), ("type", {"text": "a"}), ("type", {"name": "", "text": "a"}), ("type", {"name": "a", "text": 5}),
                      ("type", {"name": "a", "text": "a", "position": 1}), ("choose", {}), ("choose", {"path": ["File"]}), ("choose", {"path": ["File", ""]}),
-                     ("choose", {"path": ["a"] * 11}), ("menu", {"path": ["File", "New"]}), ("set", {"name": "a"}), ("set", {"name": "a", "on": 1}),
+                     ("choose", {"path": ["a"] * 11}), ("choose", {"path": ["Apple", "Restart…"]}), ("choose", {"path": ["Apple", "Shut Down"]}), ("menu", {"path": ["File", "New"]}), ("set", {"name": "a"}), ("set", {"name": "a", "on": 1}),
                      ("wait", {"name": "a"}), ("wait", {"timeout_ms": 5}), ("wait", {"name": "a", "window": "b", "timeout_ms": 5}),
                      ("wait", {"name": "a", "timeout_ms": 60001}), ("wait", {"name": "a", "timeout_ms": 0}), ("list", {"name": "a"}), ("type", {"name": "a", "text": "a", "confirm": True})):
         r = c.ask(1, op, pid=1, **more)

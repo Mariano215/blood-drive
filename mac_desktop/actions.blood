@@ -174,6 +174,7 @@ priv fn ready_item(pid: i32, path: Vec<str>, pin: Option<Pin>, going: () -> bool
 /// The menu item, which the caller releases.
 priv fn resolve_item(pid: i32, path: Vec<str>, pin: Option<Pin>, going: () -> bool) -> Match needs { Sys } fails { Error } {
     if path.len() < 2 { fail problem("bad_path", "A menu path needs at least two names.") }
+    if path[0] == "Apple" { fail problem("bad_path", "Blood Drive never uses the Apple menu.") }
     let app = app_of(pid)?
     defer Cf.release(app)
     // The menu bar can be read while the screen is locked, so look for the lock here.
@@ -186,13 +187,16 @@ priv fn resolve_item(pid: i32, path: Vec<str>, pin: Option<Pin>, going: () -> bo
     defer Cf.release(keys)
     let at = bar
     let count: u64 = 0
+    // The Apple menu is the first one in every app, whatever its title is.
+    let from: i64 = 1
     for name in path {
         let menu = at
         defer Cf.release(menu)
         if !going() { fail .Stopped }
         let found: Vec<Match> = []
         defer release_all(found)
-        items_in(menu, keys, name, mut found)?
+        items_in(menu, keys, name, from, mut found)?
+        from = 0
         let i = pick(found.map { m => m.enabled }, .None, "menu item \"$name\"")?
         at = Cf.retain(found[i].el)
         count = found.len()
@@ -204,16 +208,16 @@ priv fn resolve_item(pid: i32, path: Vec<str>, pin: Option<Pin>, going: () -> bo
 }
 
 /// Finds the items with this title in the menu bar, or in the menu that an item opens.
-priv fn items_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, name: str, mut out: Vec<Match>) needs { Sys } fails { Error } {
+priv fn items_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, name: str, from: i64, mut out: Vec<Match>) needs { Sys } fails { Error } {
     let .Some(values) = attributes(el, keys)? else { return }
     defer Cf.release(values)
     let .Some(children) = children_in(values) else { return }
-    for i in 0..Cf.array_count(children) {
+    for i in from..Cf.array_count(children) {
         let .Some(child) = Cf.array_at(children, i) else { continue }
         let .Some(own) = attributes(child, keys)? else { continue }
         defer Cf.release(own)
         // An item holds its menu, and the menu holds the items.
-        if text_at(own, 0) == "AXMenu" { items_in(child, keys, name, mut out)? }
+        if text_at(own, 0) == "AXMenu" { items_in(child, keys, name, 0, mut out)? }
         else if text_at(own, 2) == name {
             out.push(Match { el: Cf.retain(child), role: text_at(own, 0), enabled: is_enabled(own), secret: false, search: false, named: true, count: 0 })
         }
@@ -533,7 +537,8 @@ priv fn collect_menu(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, mut
     let .Some(values) = attributes(el, keys)? else { return }
     defer Cf.release(values)
     let .Some(children) = children_in(values) else { return }
-    for i in 0..Cf.array_count(children) {
+    let from: i64 = if depth == 0 && text_at(values, 0) == "AXMenuBar" { 1 } else { 0 }
+    for i in from..Cf.array_count(children) {
         let .Some(child) = Cf.array_at(children, i) else { continue }
         let .Some(own) = attributes(child, keys)? else { continue }
         defer Cf.release(own)
