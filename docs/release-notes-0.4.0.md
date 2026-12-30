@@ -34,5 +34,6 @@ It needs an Apple silicon Mac with macOS 15 or later.
 - **By hand, by voice, with test copies on one Mac with macOS 27.3.1:** opening and closing Comfy Desktop, closing Xcode and Calculator, and 5400 times 20 percent in Calculator. Also **Add App…** with DaVinci Resolve, which then opened and closed by voice, and **Quit Blood Drive**.
 - **Only in automatic tests:** longer tasks by voice in other apps, **Allow…** for a blocked app, your own other names for an app, the new questions, the limits for cloud models, and the fix for the update.
 - **By hand, with the signed 0.4.0 on the same Mac:** the install over 0.3.0, and **Connect…** for the Claude app. Claude then worked out 6 times 7 in Calculator through Blood Drive.
-- **Not tried by hand yet:** **Connect…** for Claude Code, and the update to 0.4.0 with **Update Now**.
+- **By hand, once, on a MacBook Pro with macOS 27.3.1:** the update from 0.3.1 to 0.4.0 with **Update Now**. After it, Calculator closed by voice.
+- **Not tried by hand yet:** **Connect…** for Claude Code.
 - **It can mishear you.** In our tests with computer voices, it got most sentences right, but not all. One voice said "Xcode" and "DaVinci Resolve" in a way that it did not understand.
