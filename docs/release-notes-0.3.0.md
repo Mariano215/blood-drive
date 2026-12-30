@@ -37,14 +37,15 @@ All limits are in [Let Claude use Blood Drive](https://github.com/Mariano215/blo
 
 ## What was tested
 
-- On one Mac with macOS 27.3.1, with a test copy built from source: both `connect` commands, with one sum in Calculator each, and one sum from a Claude thread in the cloud.
+- On one Mac with macOS 27.3.1, with this download: one sum in Calculator with Claude Code.
+- On the same Mac, with a test copy built from source: both `connect` commands, with one sum in Calculator each, and one sum from a Claude thread in the cloud.
 - On the same Mac with macOS 27.2: two more sums in Calculator with Claude Code.
 - With real Claude Code and a simulated Mac: filling in a field, a window that tells Claude to press Delete, a No to a risky action, a blocked app, and the plugin with and without Blood Drive.
 - On another Mac with macOS 27.3.1: **Update Now** from 0.2.0 to 0.2.1 kept the permissions.
 
 ## Not tested yet
 
-- This download, and the update from 0.2.1 to it.
+- **Update Now** from 0.2.1 to this version.
 - Claude in real apps other than Calculator.
 - The plugin installed from GitHub.
 - A Mac that never had Blood Drive, and macOS 15 to 27.1.

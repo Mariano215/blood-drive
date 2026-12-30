@@ -56,7 +56,7 @@ A small window opens with **Start Talking** and **Settings**, and an icon appear
 - On one Mac with macOS 27.2, version 0.2.1 of the download noticed its new permission by itself, and then pressed buttons in Calculator by voice.
 - On another Mac with macOS 27.3.1, the unpublished version 0.2.0 pressed buttons in Calculator by voice, but only after a restart of Blood Drive by hand. An update to 0.2.1 with **Update Now** then kept the permissions, and Calculator worked by voice right after.
 
-**Not tested yet:** the download of 0.3.0, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
+**Not tested yet:** **Update Now** from 0.2.1 to 0.3.0, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
 
 ### If you have version 0.1
 
