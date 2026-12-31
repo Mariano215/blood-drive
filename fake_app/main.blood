@@ -163,7 +163,7 @@ fn next_screen(file: str, log: str) needs { std.sys.Fs, std.tasks.Tasks } {
 
 fn fault(name: str) -> control.Fault { control.Fault { code: name[6..name.len()].clone(), message: "This is the $name." } }
 
-layer FakeQuestion(log: str, answer: str, app_answer: str): control.Guard needs { std.sys.Fs, std.tasks.Tasks } {
+layer FakeQuestion(log: str, answer: str, app_answer: str, helper: str): control.Guard needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     fn program(pid: i32) -> str {
         if pid == 2 { return CALCULATOR }
         if pid == 3 { return "" }
@@ -179,6 +179,7 @@ layer FakeQuestion(log: str, answer: str, app_answer: str): control.Guard needs 
     fn copies(_id: str) -> Vec<str> { let all = std.sys.Fs.read_text("$log.copies") ?? ""; if all.is_empty() { [] } else { all.split("|") } }
     fn ask(question: str, detail: str, ticket: control.Ticket) -> bool {
         add("$log.questions", "$question $detail") ?? ()
+        if !helper.is_empty() { return control.ask_in(helper, question, detail, ticket) == .Yes }
         if question.starts_with("Allow Blood Drive to use ") {
             add("$log.apps", question) ?? ()
             while app_answer == "wait" && !ticket.stopped() { pause(5) }
@@ -212,13 +213,13 @@ fn add(file: str, line: str) needs { std.sys.Fs } fails { control.Fault } {
 
 fn pause(ms: u64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms.to_i64())) ?? () }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
     provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let log = std.sys.Env.var("FAKE_LOG") ?? "/dev/null"
         let count = std.num.parse_u64(std.sys.Env.var("FAKE_CONTROLS") ?? "100") ?? 100
         let answer = std.sys.Env.var("FAKE_ANSWER") ?? "no"
         let clean = (std.num.parse_u64(std.sys.Env.var("FAKE_CLEAN_MS") ?? "3600000") ?? 3600000) * 1000000
-        provide { Fake(log, count, std.sys.Env.var("FAKE_APPS") ?? "/dev/null", std.sys.Env.var("FAKE_SCREEN") ?? "", control.folder()), FakeQuestion(log, answer, std.sys.Env.var("FAKE_APP_ANSWER") ?? "yes") } {
+        provide { Fake(log, count, std.sys.Env.var("FAKE_APPS") ?? "/dev/null", std.sys.Env.var("FAKE_SCREEN") ?? "", control.folder()), FakeQuestion(log, answer, std.sys.Env.var("FAKE_APP_ANSWER") ?? "yes", std.sys.Env.var("FAKE_HELPER") ?? "") } {
             let status = std.sys.Env.var("BLOOD_DRIVE_STATUS") ?? ""
             if std.os.args() == ["allowed"] { add("$log.checks", "check") ?? (); return if std.sys.Fs.exists("$log.forbidden") ?? false { 1 } else { 0 } }
             if !control.serves(std.os.args(), status) { return run_once(std.os.args(), status) }

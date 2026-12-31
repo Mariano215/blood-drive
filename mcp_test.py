@@ -245,7 +245,7 @@ def test_a_risky_action_asks_and_nothing_can_answer(s):
 def test_blocked_apps(s):
     a = Assistant(s)
     for id in ("com.apple.Terminal", "com.googlecode.iterm2", "com.apple.systempreferences", "com.apple.Automator", "com.apple.shortcuts", "com.apple.ScriptEditor2", "com.apple.Passwords", "com.1password.1password",
-               "com.chase", "com.anthropic.claudefordesktop", "com.microsoft.VSCode", "com.jetbrains.intellij", "com.openai.codex", "com.todesktop.230313mzl4w4u92", "com.exafunction.windsurf", "com.google.android.studio"):
+               "com.chase", "com.anthropic.claudefordesktop", "com.microsoft.VSCode", "com.jetbrains.intellij", "com.openai.codex", "com.openai.atlas", "com.openai.sky.CUAService", "com.anysphere.sand", "com.todesktop.230313mzl4w4u92", "com.exafunction.windsurf", "com.google.android.studio"):
         save(s, "../log.id", id)
         # The user can take an app off the never-touch list for Blood Drive itself, but never for an assistant.
         for settings in ({}, {"unblocked_apps": [id]}):
@@ -420,6 +420,16 @@ def test_a_yes_for_the_claude_app_says_whom_it_covers(s):
         assert not a.use("read_window", pid=1)[1]
         assert (more in lines(s, ".questions")[-1]) == covers, lines(s, ".questions")
         a.end()
+    # Each needs a Yes of its own, and the question says who gets the text.
+    for name, shown, company in (("codex-mcp-client", "Codex", "OpenAI. This also covers the ChatGPT app, and ChatGPT or Codex sessions elsewhere that work on this Mac. "),
+                                 ("cursor-vscode", "Grok Build", "SpaceXSI and the maker of the AI model that you chose there. This also covers Grok Build sessions elsewhere that work on this Mac. ")):
+        a = Assistant(s, name=name)
+        before = len(lines(s, ".questions"))
+        assert not a.use("read_window", pid=1)[1] and not a.use("read_window", pid=1)[1]
+        asked = lines(s, ".questions")
+        assert len(asked) == before + 1 and f" for {shown}? The text in its windows and the names in its menus go to {shown}, and so to {company}" in asked[-1], asked
+        assert allowed_for(s)[-1]["caller"] == shown
+        a.end()
 
 
 def test_connect_says_whom_a_yes_covers(s):
@@ -451,6 +461,19 @@ case "$2" in
     if [ -e entry ]; then cat entry; elif [ -e plugin ]; then echo 'No MCP server named "blood-drive". Configured servers: plugin:blood-drive:blood-drive' >&2; exit 1
     else echo 'No MCP server named "blood-drive". Run `claude mcp add` to add one.' >&2; exit 1; fi ;;
   remove) rm entry ;;
+esac
+"""
+
+
+# Codex, with the answers of codex-cli 0.180.0.
+CODEX = """#!/bin/sh
+cd "$(dirname "$0")/.."
+echo "$*" >> codex-calls
+[ ! -e codex-broken ] || exit 1
+case "$2" in
+  add) printf '{"name":"blood-drive","enabled":true,"transport":{"type":"stdio","command":"%s","args":["mcp"]}}' "$5" > codex-entry; echo "Added global MCP server 'blood-drive'." ;;
+  get) if [ -e codex-entry ]; then cat codex-entry; else echo "Error: No MCP server named 'blood-drive' found." >&2; exit 1; fi ;;
+  remove) if [ -e codex-entry ]; then rm codex-entry; echo "Removed global MCP server 'blood-drive'."; else echo "No MCP server named 'blood-drive' found."; fi ;;
 esac
 """
 
@@ -487,7 +510,8 @@ def test_connect_and_disconnect(s):
         assert r.returncode == 0 and r.stderr == "", r
         return dict(line.split(" ") for line in r.stdout.splitlines())
 
-    assert status() == {"claude-code": "missing", "claude-app": "off" if app else "missing"}
+    first = status()
+    assert first["claude-code"] == "missing" and first["claude-app"] == ("off" if app else "missing") and list(first)[2:] == ["codex", "grok-build"], first
     assert person(s, ["connect", "claude-code"], b"yes\n", env)[0] == 1
     os.makedirs(root + "/bin")
     open(root + "/bin/claude", "w").write(CLAUDE)
@@ -513,8 +537,78 @@ def test_connect_and_disconnect(s):
     assert status()["claude-app"] == ("on" if app else "missing")
 
 
+def check_codex(s, env, calls=None):
+    def status():
+        return dict(line.split(" ") for line in subprocess.run([tool, "connect", "status"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout.splitlines())["codex"]
+
+    def end():
+        return subprocess.run([tool, "disconnect", "codex"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True).returncode
+
+    assert status() == "off" and end() == 1
+    code, said = person(s, ["connect", "codex"], b"no\n", env)
+    assert code == 1 and "Nothing was changed." in said and status() == "off", said
+    assert "what Codex types go to OpenAI." in said and "Codex shares this setting with the ChatGPT app" in said and "Claude" not in said and "Anthropic" not in said, said
+    code, said = person(s, ["connect", "codex"], b"yes\n", env)
+    assert code == 0 and "Codex can use Blood Drive now." in said and "codex -a on-request" in said and status() == "on", said
+    code, said = person(s, ["connect", "codex"], b"yes\n", env)
+    assert code == 1 and "has a Blood Drive already" in said and status() == "on", said
+    assert end() == 0 and status() == "off"
+
+
+def test_connect_codex(s):
+    home = s.dir + "/home"
+    root = home + "/.nvm/versions/node/v22.1.0"
+    os.makedirs(root + "/bin")
+    open(root + "/bin/codex", "w").write(CODEX)
+    os.chmod(root + "/bin/codex", 0o755)
+    env = {**s.env, "HOME": home, "CODEX_HOME": home, "PATH": "/usr/bin:/bin"}
+    status = lambda: subprocess.run([tool, "connect", "status"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+    if os.path.exists("/opt/homebrew/bin/codex") or os.path.exists("/usr/local/bin/codex"):
+        env["PATH"] = root + "/bin:/usr/bin:/bin"  # These places come before the folder of nvm.
+    check_codex(s, env)
+    calls = open(root + "/codex-calls").read().splitlines()
+    assert "mcp add blood-drive -- " + os.path.realpath(tool) + " mcp" in calls
+    assert all("blood-drive" in c for c in calls), calls  # It never asks for the other servers.
+    open(root + "/codex-entry", "w").write('{"enabled":true,"transport":{"command":"/old/blood-drive"}}')
+    assert "\ncodex other\n" in status()
+    open(root + "/codex-entry", "w").write('{"enabled":false,"transport":{"command":"/old/blood-drive"}}')
+    assert "\ncodex off\n" in status()
+    open(root + "/codex-broken", "w").close()
+    assert "\ncodex unknown\n" in status()
+    assert person(s, ["connect", "codex"], b"yes\n", env)[0] == 1
+
+
+def test_connect_the_real_codex(s):
+    # With empty settings in a temporary folder. It starts no session and needs no account.
+    codex = next((p for p in ("/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex") if os.path.exists(p)), None)
+    if not codex:
+        print("     skipped, because Codex is not here")
+        return
+    home = s.dir + "/home"
+    os.makedirs(home)
+    check_codex(s, {**s.env, "HOME": home, "CODEX_HOME": home, "PATH": "/usr/bin:/bin"})
+
+
+def test_connect_grok_build(s):
+    # Only the notice and a No, because a Yes would open the app of the person who runs this test.
+    home = s.dir + "/home"
+    env = {**s.env, "HOME": home, "PATH": "/usr/bin:/bin"}
+    status = lambda: subprocess.run([tool, "connect", "status"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+    if not os.path.exists("/Applications/Grok Build.app") and not os.path.exists("/Applications/Cursor.app"):
+        assert "\ngrok-build missing\n" in status()
+        code, said = person(s, ["connect", "grok-build"], b"yes\n", env)
+        assert code == 1 and "was not found" in said and "Type yes" not in said, said
+    os.makedirs(home + "/Applications/Cursor.app")
+    assert "\ngrok-build found\n" in status()
+    code, said = person(s, ["connect", "grok-build"], b"no\n", env)
+    assert code == 1 and "Nothing was changed." in said and "SpaceXSI" in said and "asks you itself" in said, said
+    assert not os.path.exists(home + "/.cursor")
+
+
 def test_connect_needs_a_person(s):
-    for args in (["connect"], ["connect", "other"], ["connect", "claude-app"]):
+    os.makedirs(s.dir + "/home/Applications/Grok Build.app")
+    s.env["HOME"] = s.dir + "/home"
+    for args in (["connect"], ["connect", "other"], ["connect", "claude-app"], ["connect", "grok-build"], ["disconnect", "grok-build"]):
         r = subprocess.run([tool, *args], env=s.env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         assert r.returncode == 2 and r.stdout == "" and r.stderr, r
 

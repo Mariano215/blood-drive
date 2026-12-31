@@ -128,7 +128,7 @@ struct SafetyPage: View {
                     Text("Risky actions").tag("risky")
                     Text("Every action").tag("every")
                 }
-                LabeledContent("Stop listening") { ShortcutButton(model: model) }
+                LabeledContent("Stop listening") { ShortcutButton(model: model, name: "stop-shortcut") }
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     caption("Blood Drive asks before it uses an app for the first time, before risky actions, and each time it closes an app.")
@@ -156,6 +156,11 @@ struct SafetyPage: View {
                 } header: { Text("Blocked from the start") } footer: {
                     caption("These hold passwords, money, settings or commands. AI assistants such as Claude and cloud models can never use them, also if you allow them here.")
                 }
+            }
+            Section {
+                LabeledContent(Everyday.summary(model.everyday)) { Button("Choose…") { model.chooseEveryday() } }
+            } header: { Text("Everyday apps") } footer: {
+                caption("Blood Drive uses these for you without the first question. AI assistants such as Claude and cloud models still ask for each app, and closing an app and risky actions ask every time.")
             }
             Section {
                 ForEach(model.added) { app in AddedRow(model: model, app: app) }
@@ -216,21 +221,30 @@ private struct AddedRow: View {
 }
 
 /// Shows the shortcut. After a click, the next keys become the new one, and Escape alone keeps the old one.
-private struct ShortcutButton: View {
+struct ShortcutButton: View {
     @ObservedObject var model: SettingsModel
+    let name: String
     @State private var watch: Any?
+    @State private var problem: String?
 
     var body: some View {
-        Button(watch == nil ? model.settings.stopShortcut.symbols : "Press the new keys…") { watch == nil ? listen() : done() }
-            .help("Click, then press the new keys")
-            .onDisappear { done() }
+        let shown = name == "stop-shortcut" ? model.settings.stopShortcut : model.settings.talkShortcut
+        VStack(alignment: .trailing) {
+            Button(watch == nil ? shown?.symbols ?? "Off" : "Press the new keys…") { watch == nil ? listen() : done() }
+                .help("Click, then press the new keys")
+                .onDisappear { done() }
+            if let problem { Text(problem).font(.callout).foregroundStyle(.red) }
+        }
     }
 
     private func listen() {
+        problem = nil
+        tell(TalkKeyTaken.words[0])
         watch = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let flags = event.modifierFlags.intersection([.control, .option, .shift, .command])
             if let new = Shortcut(code: event.keyCode, flags: flags) {
-                model.set("stop-shortcut", new.text)
+                problem = new.problem(for: name, model.settings)
+                if problem == nil { model.set(name, new.text) }
                 done()
             } else if flags.isEmpty, event.keyCode == 53 { done() } else { NSSound.beep() }
             return nil
@@ -238,8 +252,15 @@ private struct ShortcutButton: View {
     }
 
     private func done() {
-        if let watch { NSEvent.removeMonitor(watch) }
-        watch = nil
+        guard let watch else { return }
+        NSEvent.removeMonitor(watch)
+        self.watch = nil
+        tell(TalkKeyTaken.words[1])
+    }
+
+    /// The app holds its shortcuts back meanwhile, or the old one would start a talk and never get here.
+    private func tell(_ words: String) {
+        if ProcessInfo.processInfo.environment[Updates.asks] != nil { print(words) }
     }
 }
 

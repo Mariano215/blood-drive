@@ -99,6 +99,13 @@ enum Apps {
         return alike.count == 1 ? alike[0] : nil
     }
 
+    /// The one app with exactly this name, or with this name and only a word such as Desktop after it: "comfy" for Comfy Desktop.
+    static func whole(_ said: String, _ installed: [String]) -> String? {
+        if let app = installed.first(where: { joined($0) == said }) { return app }
+        let same = said.count < 3 ? [] : installed.filter { base(plain($0).split(separator: " ").map(String.init)) == base([said]) }
+        return same.count == 1 ? same[0] : nil
+    }
+
     /// The only app that has all of these words in its name, such as Google Chrome for "chrome". One of the words must be a long one.
     static func partly(_ said: [String], _ installed: [String]) -> String? {
         guard said.contains(where: { $0.count >= 4 }) else { return nil }

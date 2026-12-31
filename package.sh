@@ -117,7 +117,7 @@ build() {
   rm -rf "$out"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
   cp voice/.build/release/Launcher "$app/Contents/MacOS/Blood Drive"
-  cp "build/Blood Drive.app/Contents/MacOS/blood_drive" "build/Blood Drive.app/Contents/MacOS/blood-drive-claude" build/blood-drive "$app/Contents/Helpers/"
+  cp "build/Blood Drive.app/Contents/MacOS/blood_drive" "build/Blood Drive.app/Contents/MacOS/blood-drive-claude" "build/Blood Drive.app/Contents/MacOS/blood-drive-question" build/blood-drive "$app/Contents/Helpers/"
   cp design/brand/AppIcon.icns "$app/Contents/Resources/"
   ditto "build/Blood Drive Voice.app" "$voice"
   # The words that the voices for French, Hindi and Portuguese know.
@@ -188,6 +188,7 @@ P
   seal --identifier "$id.voice.fang" "$voice/Contents/MacOS/Fang"
   seal --preserve-metadata=entitlements "$voice"
   seal --identifier "$id.claude" "$app/Contents/Helpers/blood-drive-claude"
+  seal --identifier "$id.question" "$app/Contents/Helpers/blood-drive-question"
   seal --identifier "$id.command" "$app/Contents/Helpers/blood-drive"
   seal --identifier "$id.background" "$app/Contents/Helpers/blood_drive"
   # macOS counts the voice app as a part of this one. Without the same right here, it refuses the microphone and never asks.

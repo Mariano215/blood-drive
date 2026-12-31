@@ -40,6 +40,11 @@ struct Settings: Equatable {
     var confirm = Confirm.risky
     enum KeepRecords: String, CaseIterable { case off, days30 = "30_days", forever }
     var keepRecords = KeepRecords.days30
+    /// Starts and ends a talk from any app. Nil if it is off.
+    var talkShortcut: Shortcut? = standardTalk
+    /// The shortcut that starts a talk. The one that stops everything wins if both are the same.
+    var talkKey: Shortcut? { mode == .text || talkShortcut == stopShortcut ? nil : talkShortcut }
+    static let standardTalk = Shortcut("control+option+b")!
 
     static let file = supportFolder.appendingPathComponent("settings.json")
     /// BLOOD_DRIVE_DIR replaces it for tests, as in the background app.
@@ -118,11 +123,11 @@ struct Settings: Equatable {
     var list: [(String, String)] {
         [("mode", mode.rawValue), ("llm", llm), ("llm-provider", llmProvider), ("voice", localVoice), ("speed", "\(localSpeed)"), ("gemini-model", geminiModel),
          ("gemini-voice", geminiVoice), ("gemini-interrupt", geminiInterrupt.rawValue), ("actions", actions.rawValue), ("fang", fang ? "on" : "off"), ("mic-sounds", micSounds ? "on" : "off"), ("check-updates", checkUpdates ? "on" : "off"),
-         ("stop-shortcut", stopShortcut.text), ("confirm", confirm.rawValue), ("keep-records", keepRecords.rawValue)]
+         ("stop-shortcut", stopShortcut.text), ("confirm", confirm.rawValue), ("keep-records", keepRecords.rawValue), ("talk-shortcut", talkShortcut?.text ?? "off")]
     }
 
     static let names = ["mode", "llm", "llm-provider", "voice", "speed", "gemini-model", "gemini-voice", "gemini-interrupt", "actions", "fang", "mic-sounds", "check-updates",
-                        "stop-shortcut", "confirm", "keep-records"]
+                        "stop-shortcut", "confirm", "keep-records", "talk-shortcut"]
 
     mutating func set(_ name: String, _ value: String) throws {
         func pick<T: RawRepresentable & CaseIterable>(_: T.Type) throws -> T where T.RawValue == String {
@@ -152,6 +157,9 @@ struct Settings: Equatable {
         case "stop-shortcut":
             guard let key = Shortcut(value) else { throw Problem("stop-shortcut must be like control+option+escape") }
             stopShortcut = key
+        case "talk-shortcut":
+            guard value == "off" || Shortcut(value) != nil else { throw Problem("talk-shortcut must be off, or like control+option+b") }
+            talkShortcut = Shortcut(value)
         case "confirm": confirm = try pick(Confirm.self)
         case "keep-records": keepRecords = try pick(KeepRecords.self)
         case "gemini-model": geminiModel = value

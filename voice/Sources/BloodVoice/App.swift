@@ -7,7 +7,10 @@ import Updating
 /// and the icon shows it. The same code runs `BloodVoice` in a terminal, where the talk starts at once.
 @MainActor
 final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
-    enum State { case off, starting, on }
+    /// `answering` is the rest of a talk whose microphone is off already.
+    enum State { case off, starting, on, answering
+        var key: TalkKey.Talk { switch self { case .off: .off; case .starting: .starting; case .on: .on; case .answering: .answering } }
+    }
     private(set) var state = State.off { didSet { show() } }
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let startStop = NSMenuItem(title: "", action: #selector(flip), keyEquivalent: "")
@@ -17,6 +20,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
     private var work: Task<Void, Never>?
     private var audio: LiveAudio?
     private var engine: Engine?
+    private var control: Control?
     private let fangItem = NSMenuItem(title: "Show Fang", action: #selector(flipFang), keyEquivalent: "")
     private var fang: FangHelper?
     /// Counts the sessions, so that a late message from an old one can't end the new one.
@@ -41,6 +45,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
             app.delegate = voice
             voice.prepare(model: false)
             voice.checkUpdates()
+            voice.watchSettings()
         }
         await runApp(voice)
     }
@@ -62,7 +67,14 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
             menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
         }
         item.menu = menu
-        hotKey.pressed = { [weak self] in self?.stop() }
+        hotKey.pressed = { [weak self] key in
+            guard let self else { return }
+            key == .stop ? stop() : act(talkKey.down(at: now(), state.key, asking: control?.isAsking == true || QuestionWindow.isOpen))
+        }
+        hotKey.released = { [weak self] key in
+            guard let self, key == .talk else { return }
+            act(talkKey.up(at: now(), state.key))
+        }
         show()
     }
 
@@ -88,7 +100,15 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
     }
 
     private lazy var claude = ClaudeHint(front.window) { [weak self] in self?.open(["claude"]) }
-    private func offerClaude() { Task { await claude.offer() } }
+    /// Once, when macOS already lets Blood Drive work: which everyday apps it may use. The line about Claude comes after it.
+    private func offerClaude() {
+        // From the run loop, because an open question would hold up everything else that waits in the main queue.
+        RunLoop.main.perform { MainActor.assumeIsolated {
+            guard !Everyday.asks else { return }
+            if self.state == .off { Everyday.offer() }
+            Task { await self.claude.offer() }
+        } }
+    }
 
     /// Only the downloaded app has it. The launcher says when the permission is there.
     private lazy var permission = OneApp.current.map { app in
@@ -204,42 +224,36 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         if model { Task { await Chat.load(settings.llm) } }
     }
 
-    private var prepared: (audio: LiveAudio, speed: Double)?
+    private let kept = KeptSound(microphoneRuns: { LiveAudio.microphoneRuns }) { LiveAudio(speed: $0) }
+    private var soundWatch: SoundWatch?
+    private static var mayListen: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
+
+    /// Keeps the sound set up for the talk shortcut, with the microphone off. A talk in a terminal has no such key.
+    private func keepSound() {
+        guard inTerminal == nil else { return }
+        if soundWatch == nil { soundWatch = SoundWatch(kept) }
+        let settings = Settings.load()
+        kept.keep(talkShortcut != nil && settings.mode != .text && Self.mayListen ? LocalVoice.speakerSpeed(settings) : nil)
+    }
 
     /// Sets up the sound while the menu is open, which takes macOS about a second. The microphone stays off.
     private func prepareAudio() {
         let settings = inTerminal ?? Settings.load()
-        guard state == .off, settings.mode != .text, prepared == nil,
-              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
-        let speed = LocalVoice.speakerSpeed(settings)
-        let audio = LiveAudio(speed: speed)
-        prepared = (audio, speed)
-        audio.prepare()
-        // Nobody clicked, so it lets go of the devices.
-        Task {
-            try? await Task.sleep(for: .seconds(20))
-            if prepared?.audio === audio { prepared = nil; audio.stop() }
-        }
-    }
-
-    private func takeAudio(_ speed: Double) -> LiveAudio {
-        defer { prepared = nil }
-        if let prepared {
-            if prepared.speed == speed, prepared.audio.isFresh { return prepared.audio }
-            prepared.audio.stop()
-        }
-        return LiveAudio(speed: speed)
+        guard state == .off, settings.mode != .text, Self.mayListen else { return }
+        kept.menuOpened(LocalVoice.speakerSpeed(settings))
     }
 
     /// What the menu says in each state, apart from the drawing so that a test can read it.
-    nonisolated static func words(_ state: State, _ settings: Settings, loading: Bool = false) -> (note: String, button: String, canPress: Bool) {
+    /// `key` is the talk shortcut, if it works now, and `hint` is what the user should know about the last press of it.
+    nonisolated static func words(_ state: State, _ settings: Settings, loading: Bool = false, key: Shortcut? = nil, hint: String? = nil) -> (note: String, button: String, canPress: Bool) {
         let place = settings.mode == .gemini ? "Google hears you" : "nothing leaves this Mac"
         return switch state {
         case .off where settings.mode == .text: ("Text only is chosen in Settings", "Start Talking", false)
-        case .off: ("Microphone is off", "Start Talking", true)
+        case .off: ("Microphone is off" + (hint.map { ". \($0)" } ?? ""), "Start Talking" + (key.map { "  \($0.symbols)" } ?? ""), true)
         case .starting: ("Not listening yet, please wait…", "Cancel", true)
         case .on where loading: ("Microphone is on, but the AI model is still loading…", "Stop Talking  \(settings.stopShortcut.symbols)", true)
         case .on: ("Microphone is on, \(place)", "Stop Talking  \(settings.stopShortcut.symbols)", true)
+        case .answering: ("Not listening, it answers", "Stop  \(settings.stopShortcut.symbols)", true)
         }
     }
 
@@ -254,13 +268,13 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
 
     private func show() {
         let state = self.state == .on && deafened ? State.starting : self.state
-        let words = Self.words(state, used ?? inTerminal ?? Settings.load(), loading: loading)
-        note.title = notice == nil ? words.note : "\(words.note), but off while it talks (echo)"
+        let words = Self.words(state, used ?? inTerminal ?? Settings.load(), loading: loading, key: talkShortcut, hint: hint)
+        note.title = notice == nil || state == .answering ? words.note : "\(words.note), but off while it talks (echo)"
         note.toolTip = notice
         startStop.title = words.button
         startStop.isEnabled = words.canPress
         if inTerminal == nil { front.show(note.title, words.button, words.canPress, listens: self.state == .on, update: Updates.available(), old: offersOld) }
-        let image = NSImage(systemSymbolName: state == .on ? "mic.fill" : state == .starting ? "hourglass" : "drop.fill",
+        let image = NSImage(systemSymbolName: state == .on ? "mic.fill" : state == .starting ? "hourglass" : state == .answering ? "ellipsis.bubble.fill" : "drop.fill",
                             accessibilityDescription: "Blood Drive: \(words.note)")
         image?.isTemplate = true
         item.button?.image = image
@@ -285,14 +299,108 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         show()
     }
 
+    private var talkKey = TalkKey()
+    /// The talk shortcut that works now.
+    private var talkShortcut: Shortcut?
+    private var wantedShortcut: Shortcut?
+    private var hint: String?
+    /// The Settings window waits for new keys, so this app must not take them.
+    private var choosesKeys = false
+    private var settingsWatch: DispatchSourceFileSystemObject?
+
+    /// The Settings window is another program, and people can also change the file.
+    private func watchSettings() {
+        try? makePrivateFolder(Settings.supportFolder)
+        let folder = Darwin.open(Settings.supportFolder.path, O_EVTONLY | O_CLOEXEC)
+        if folder >= 0 {
+            // The folder and not the file, because each change puts a new file in its place.
+            let watch = DispatchSource.makeFileSystemObjectSource(fileDescriptor: folder, eventMask: .write, queue: .main)
+            watch.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.takeTalkKey(); self?.keepSound() } }
+            watch.setCancelHandler { close(folder) }
+            watch.resume()
+            settingsWatch = watch
+        }
+        takeTalkKey()
+        keepSound()
+    }
+
+    private func takeTalkKey() {
+        guard inTerminal == nil else { return }
+        let wanted = choosesKeys ? nil : Settings.load().talkKey
+        guard wanted != wantedShortcut else { return }
+        wantedShortcut = wanted
+        // The old key never goes up for this app any more.
+        act(talkKey.up(at: now(), state.key))
+        hotKey.unregister(.talk)
+        talkShortcut = nil
+        hint = nil
+        if let wanted {
+            do { try hotKey.register(wanted, as: .talk); talkShortcut = wanted } catch { log("\(error)"); hint = "Another app uses \(wanted.symbols)." }
+        }
+        TalkKeyTaken.save(wanted != nil && talkShortcut == nil ? wanted : nil)
+        show()
+    }
+
+    private func act(_ action: TalkKey.Action) {
+        switch action {
+        case .nothing: break
+        case .start: start(withKey: true)
+        case .stop: stop()
+        case .tooShort:
+            stop()
+            hint = Settings.load().micSounds ? "Hold the key until the heartbeat." : "Hold the key until the icon is red."
+        case .finish: finishHearing()
+        case .again:
+            // Also after a cut, so that a "yes" over the question still belongs to it. What was stopped is forgotten, see `Chat.forgetUndone`.
+            keepTalk()
+            finish()
+            start(withKey: true)
+        case .fresh:
+            last.forget()
+            (engine as? LocalEngine)?.startFresh()
+        }
+    }
+
+    /// The key of a long press went up: the microphone goes off, and the talk ends after the answer.
+    private func finishHearing() {
+        guard state == .on, let audio, let engine else { return }
+        audio.stopHearing()
+        engine.finishHearing()
+        if Settings.load().micSounds { Chime.playOff() }
+        deafened = false
+        loading = false
+        state = .answering
+        let mine = session
+        Task {
+            await untilDone(engine, audio)
+            guard session == mine else { return }
+            keepTalk()
+            finish()
+        }
+    }
+
+    /// The last talk with a long press, so that a "yes" in the next one still belongs to its question.
+    private var last = KeptTalk<LocalEngine>()
+    private func keepTalk() {
+        guard let local = engine as? LocalEngine else { return }
+        last.keep(local, llm: used?.llm, at: now())
+        // It is in memory only, so then it is gone.
+        Task {
+            try? await Task.sleep(for: .seconds(KeptTalk<LocalEngine>.time + 0.1))
+            last.forgetOld(at: now())
+        }
+    }
+
     @objc private func flip() { state == .off ? start() : stop() }
 
-    private func start() {
+    private func start(withKey: Bool = false) {
         guard state == .off else { return }
+        if !withKey { last.forget() }
         // The installer ends this app soon.
         guard oneClick?.isBusy != true else { return tell("Blood Drive is updating. You can talk when it opens again.") }
         let settings = inTerminal ?? Settings.load()
         used = settings
+        hint = nil
         session += 1
         let mine = session
         let clicked = now()
@@ -319,9 +427,13 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
                 }
                 if fangOff { fang?.tell("off") }
                 self.fang = fang
-                let audio = takeAudio(LocalVoice.speakerSpeed(settings))
+                let speed = LocalVoice.speakerSpeed(settings), audio = await kept.take(speed) ?? LiveAudio(speed: speed)
+                if Task.isCancelled { audio.stop(); throw CancellationError() }
                 audio.talks = { fang?.talk($0) }
-                let engine = try makeEngine(settings, audio, control(settings))
+                let control = control(settings)
+                self.control = control
+                let before = last.take(llm: settings.llm, at: now())
+                let engine = try makeEngine(settings, audio, control, after: before)
                 engine.onEnd = { [weak self] problem in DispatchQueue.main.async {
                     guard let self, self.session == mine else { return }
                     self.stop()
@@ -336,7 +448,9 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
                 self.engine = engine
                 try await engine.start()
                 try Task.checkCancellation()
-                try audio.start { engine.hear($0) }
+                // Off the main thread, so that the app sees at once when the key goes up.
+                try await Task.detached { try audio.start { engine.hear($0) } }.value
+                try Task.checkCancellation()
                 engine.devicesChanged()
                 let started = now()
                 while !audio.hears {
@@ -368,7 +482,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
     private func watch(_ audio: LiveAudio, _ mine: Int) {
         Task {
             var last = now()
-            while session == mine {
+            while session == mine, state == .on {
                 if audio.hears { last = now() }
                 if deafened == audio.hears { deafened.toggle(); show() }
                 if let engine, loading != engine.isLoading { loading.toggle(); show() }
@@ -383,9 +497,15 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
     }
 
     private func stop() {
+        last.forget()
         guard state != .off else { return }
-        // A start that is under way ends in its own catch, because a model can't stop loading halfway.
-        if state == .starting { work?.cancel(); return }
+        // A start that is under way ends in its own catch, because a model can't stop loading halfway. What it heard no longer counts.
+        if state == .starting {
+            work?.cancel()
+            audio?.giveUp()
+            if let engine { Task { await engine.close() } }
+            return
+        }
         finish()
         if inTerminal != nil { quit() }
     }
@@ -402,11 +522,14 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         session += 1
         if let engine { closing = Task { await engine.close() } }
         engine = nil
+        control = nil
         used = nil
         notice = nil
         deafened = false
         loading = false
         state = .off
+        kept.talkEnded()
+        keepSound()
     }
 
     /// With a window left open, macOS thinks that the app still runs and does not start it again.
@@ -479,8 +602,18 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         words.fileHandleForReading.readabilityHandler = { [weak self] file in
             let said = file.availableData
             if said.isEmpty { file.readabilityHandler = nil }
-            if said == Data("\(Updates.request)\n".utf8) { DispatchQueue.main.async { MainActor.assumeIsolated { self?.getUpdate() } } }
-            if said == Data("\(OldOffer.request)\n".utf8) { DispatchQueue.main.async { MainActor.assumeIsolated { self?.replaceNow() } } }
+            let lines = String(decoding: said, as: UTF8.self).split(separator: "\n").map(String.init)
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                guard let self else { return }
+                if lines.contains(Updates.request) { self.getUpdate() }
+                if lines.contains(OldOffer.request) { self.replaceNow() }
+                // The window can close while it waits for the keys.
+                if let last = lines.last(where: TalkKeyTaken.words.contains) ?? (said.isEmpty ? TalkKeyTaken.words[1] : nil) {
+                    self.choosesKeys = last == TalkKeyTaken.words[0]
+                    self.takeTalkKey()
+                    self.keepSound()
+                }
+            } }
         }
         do { try window.run() } catch { return log("Could not open the settings: \(error)") }
         windows = windows.filter(\.isRunning) + [window]

@@ -53,32 +53,61 @@ struct Shortcut: Equatable {
     }
 }
 
-/// Takes the shortcut only while the microphone is on. macOS needs no permission for this.
-@MainActor
-final class HotKey {
-    var pressed: () -> Void = {}
-    private var key: EventHotKeyRef?
-    private var handler: EventHandlerRef?
-
-    func register(_ shortcut: Shortcut) throws {
-        unregister()
-        if handler == nil {
-            var kind = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetApplicationEventTarget(), { _, _, me in
-                let me = Unmanaged<HotKey>.fromOpaque(me!).takeUnretainedValue()
-                MainActor.assumeIsolated { me.pressed() }
-                return noErr
-            }, 1, &kind, Unmanaged.passUnretained(self).toOpaque(), &handler)
-        }
-        let status = RegisterEventHotKey(shortcut.code, shortcut.modifiers, EventHotKeyID(signature: 0x424C_4452, id: 1),
-                                         GetApplicationEventTarget(), 0, &key)
-        guard status == noErr else {
-            throw Problem("The stop shortcut \(shortcut.symbols) is used by another app. Choose another one in Settings.")
+extension Shortcut {
+    /// The shortcuts of macOS itself that are turned on now, such as for a picture of the screen.
+    static func ofMacOS() -> [(code: Int, modifiers: Int)] {
+        var list: Unmanaged<CFArray>?
+        guard CopySymbolicHotKeys(&list) == noErr, let keys = list?.takeRetainedValue() as? [[String: Any]] else { return [] }
+        return keys.compactMap { key in
+            guard key[kHISymbolicHotKeyEnabled] as? Bool == true, let code = key[kHISymbolicHotKeyCode] as? Int, let modifiers = key[kHISymbolicHotKeyModifiers] as? Int else { return nil }
+            return (code, modifiers)
         }
     }
 
-    func unregister() {
-        if let key { UnregisterEventHotKey(key) }
-        key = nil
+    /// Why this shortcut can't be the one for `name`, as a sentence for the user. Nil if it can.
+    func problem(for name: String, _ settings: Settings, macOS: [(code: Int, modifiers: Int)] = ofMacOS()) -> String? {
+        if self == Shortcut("control+option+a") { return "Blood Drive needs \(symbols) for its questions." }
+        if name == "stop-shortcut" { return self == settings.talkShortcut ? "\(symbols) already starts a talk." : nil }
+        if self == settings.stopShortcut { return "\(symbols) already stops everything." }
+        // macOS counts F1 to F12 as pressed together with fn. For a letter, fn makes another shortcut.
+        let fn = text.contains(#/(^|\+)f[0-9]+$/#) ? 0x20000 : 0
+        return macOS.contains { $0.code == Int(code) && $0.modifiers & ~fn == Int(modifiers) } ? "macOS uses \(symbols) for something else." : nil
+    }
+}
+
+/// Takes shortcuts from all apps. macOS needs no permission for this.
+@MainActor
+final class HotKey {
+    enum Name: UInt32 { case stop = 1, talk }
+    var pressed: (Name) -> Void = { _ in }
+    var released: (Name) -> Void = { _ in }
+    private var keys: [Name: EventHotKeyRef] = [:]
+    private var handler: EventHandlerRef?
+
+    func register(_ shortcut: Shortcut, as name: Name = .stop) throws {
+        unregister(name)
+        if handler == nil {
+            let kinds = [kEventHotKeyPressed, kEventHotKeyReleased].map { EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0)) }
+            InstallEventHandler(GetApplicationEventTarget(), { _, event, me in
+                var id = EventHotKeyID()
+                guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
+                      let name = Name(rawValue: id.id) else { return OSStatus(eventNotHandledErr) }
+                let me = Unmanaged<HotKey>.fromOpaque(me!).takeUnretainedValue(), isDown = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+                MainActor.assumeIsolated { isDown ? me.pressed(name) : me.released(name) }
+                return noErr
+            }, kinds.count, kinds, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        }
+        var key: EventHotKeyRef?
+        // Exclusive, so that two Blood Drives never both start a talk. macOS only says that another app has the key if that app took it like this too.
+        let status = RegisterEventHotKey(shortcut.code, shortcut.modifiers, EventHotKeyID(signature: 0x424C_4452, id: name.rawValue),
+                                         GetApplicationEventTarget(), name == .talk ? OptionBits(kEventHotKeyExclusive) : 0, &key)
+        guard status == noErr else {
+            throw Problem("The \(name == .stop ? "stop" : "talk") shortcut \(shortcut.symbols) is used by another app. Choose another one in Settings.")
+        }
+        keys[name] = key
+    }
+
+    func unregister(_ name: Name = .stop) {
+        if let key = keys.removeValue(forKey: name) { UnregisterEventHotKey(key) }
     }
 }

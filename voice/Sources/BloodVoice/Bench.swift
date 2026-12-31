@@ -198,7 +198,7 @@ final class FakeMic {
 }
 
 /// A recording in Recordings, without the silence at both ends. Both modes hear the same files.
-private func recording(_ name: String) throws -> [Float] {
+func recording(_ name: String) throws -> [Float] {
     guard let file = Bundle.module.url(forResource: name, withExtension: "wav", subdirectory: "Recordings") else { throw Problem("Missing recording \(name).") }
     let samples = try AudioFileLoader.load(url: file, targetSampleRate: micRate)
     guard let first = samples.firstIndex(where: { abs($0) > 0.01 }), let last = samples.lastIndex(where: { abs($0) > 0.01 })

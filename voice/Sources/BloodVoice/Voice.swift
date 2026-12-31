@@ -55,9 +55,11 @@ enum LocalVoice {
 
     // Never the GPU: on macOS 27.2 this model stops the whole program there.
     private static func kokoro(warmUp: Bool = true) async throws -> KokoroTTSModel {
-        try await Saved.load(KokoroTTSModel.defaultModelId) {
+        let model = try await Saved.load(KokoroTTSModel.defaultModelId) {
             try await KokoroTTSModel.fromPretrained(offlineMode: $1, computeUnits: .cpuAndNeuralEngine, downloadOptions: $0, warmUp: warmUp)
         }
+        model.addPronunciations(Said.names)
+        return model
     }
 
     static func names() async throws -> [String] {
@@ -75,7 +77,7 @@ enum LocalVoice {
                 }
             } catch is CancellationError {}
         case .kokoro(let model, let name, let speed):
-            _ = take(try model.synthesize(text: text, voice: name, speed: Float(speed)))
+            _ = take(try model.synthesize(text: Said.words(text), voice: name, speed: Float(speed)))
         }
     }
 }

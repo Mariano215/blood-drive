@@ -117,6 +117,28 @@ test "the never-touch list refuses without a question, also an app with a rememb
 
 fn added(path: str, id: str) -> str { "{\"added_apps\":[{\"path\":\"$path\",\"bundle_id\":\"$id\",\"names\":[\"X\"]}]}" }
 
+fn everyday(id: str) -> str { added("/System/Applications/Notes.app", id).replace("added_apps", "everyday_apps") }
+
+test "everyday apps need no question, but assistants do, and blocked apps are never among them" {
+    provide { std.sys.MemFs } {
+        save("id", "com.example.x")
+        save("settings.json", everyday("com.example.x"))
+        assert go(NOTES, false, true, ["OK"]) == "ok" && count_asked() == 0
+        // A risky action still asks.
+        assert go(NOTES, true, false, ["Send"]) == "declined" && count_asked() == 1
+        assert go_as(.Some("Claude Code"), NOTES, false, true, ["OK"]) == "declined" && count_asked() == 1
+        save("settings.json", everyday("com.example.y"))
+        assert go(NOTES, false, true, ["OK"]) == "declined"
+        // Not in the group, also after the user took it off the built-in list. Then it asks.
+        save("id", "com.apple.Terminal")
+        save("settings.json", everyday("com.apple.Terminal"))
+        assert go(NOTES, true, true, ["OK"]) == "blocked_app"
+        save("settings.json", everyday("com.apple.Terminal").replace("{\"everyday", "{\"unblocked_apps\":[\"com.apple.Terminal\"],\"everyday"))
+        let _ = count_asked()
+        assert go(NOTES, false, true, ["OK"]) == "declined" && count_asked() == 1
+    }
+}
+
 test "an app that the user added needs no question, but an assistant does" {
     provide { std.sys.MemFs } {
         save("id", "com.example.x")

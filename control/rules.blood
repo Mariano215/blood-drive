@@ -11,6 +11,8 @@ pub struct Rules {
     pub unblocked: Vec<str>
     /// Apps that the user picked in the Settings window. That counts as a Yes, but never for an assistant.
     pub added: Vec<AddedApp>
+    /// Everyday apps that the user allowed together. That counts as a Yes in the same way. An app of the built-in list is never one.
+    pub everyday: Vec<AddedApp>
     /// Why the stricter choice applies.
     pub warning: Option<str>
 }
@@ -31,7 +33,7 @@ const BAD: str = "Blood Drive's settings.json is damaged, so nobody knows which 
 /// If the user's own blocks can't be read, this fails, because guessing could open a blocked app.
 pub fn read_rules(folder: str) -> Rules needs { std.sys.Fs } fails { Fault } {
     let path = std.path.join(folder, "settings.json")
-    let r = Rules { every: false, blocked: [], unblocked: [], added: [], warning: .None }
+    let r = Rules { every: false, blocked: [], unblocked: [], added: [], everyday: [], warning: .None }
     let bad = Fault { code: "bad_settings", message: BAD }
     let all = try {
         if !std.sys.Fs.exists(path)? { return r }
@@ -49,13 +51,8 @@ pub fn read_rules(folder: str) -> Rules needs { std.sys.Fs } fails { Fault } {
         }
     }
     // An entry that is not valid is no Yes, so Blood Drive asks.
-    if all.get_view("added_apps") is .Some(v) { if v.is_array() { for i in 0..v.len() {
-        let .Some(item) = v.at_view(i) else { continue }
-        let .Some(path) = item.get_view("path") else { continue }
-        let .Some(id) = item.get_view("bundle_id") else { continue }
-        let app = AddedApp { path: path.as_str() ?? "", bundle_id: id.as_str() ?? "" }
-        if app.path.starts_with("/") && app.path.ends_with(".app") { r.added.push(move app) }
-    } } }
+    r.added = picked(all, "added_apps")
+    r.everyday = picked(all, "everyday_apps")
     if all.get_view("confirm") is .Some(v) {
         match v.as_str() ?? "" {
             "risky" => {}
@@ -67,6 +64,21 @@ pub fn read_rules(folder: str) -> Rules needs { std.sys.Fs } fails { Fault } {
         }
     }
     r
+}
+
+/// The apps that the user picked in the Settings window, under this key.
+fn picked(all: std.json.Value, key: str) -> Vec<AddedApp> {
+    let out: Vec<AddedApp> = []
+    let .Some(v) = all.get_view(key) else { return out }
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        let .Some(path) = item.get_view("path") else { continue }
+        let .Some(id) = item.get_view("bundle_id") else { continue }
+        let app = AddedApp { path: path.as_str() ?? "", bundle_id: id.as_str() ?? "" }
+        if app.path.starts_with("/") && app.path.ends_with(".app") { out.push(move app) }
+    }
+    out
 }
 
 /// A list of texts that are not empty, or `None` for anything else.

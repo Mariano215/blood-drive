@@ -2,13 +2,21 @@ import AppKit
 import Packaged
 import SwiftUI
 
-/// Connects Claude Code and the Claude app. The command `blood-drive connect` does all of it and has all the words,
+/// Connects Claude Code, the Claude app, Codex and Grok Build. The command `blood-drive connect` does all of it and has all the words,
 /// see client/connect.blood.
 struct ClaudeLink: Sendable {
-    enum Program: String, CaseIterable, Sendable { case code = "claude-code", app = "claude-app"
-        var name: String { self == .code ? "Claude Code" : "The Claude app" }
+    enum Program: String, CaseIterable, Sendable { case code = "claude-code", app = "claude-app", codex, grok = "grok-build"
+        var name: String {
+            switch self {
+            case .code: "Claude Code"
+            case .app: "The Claude app"
+            case .codex: "Codex"
+            case .grok: "Grok Build (Cursor)"
+            }
+        }
     }
-    enum State: String, Sendable { case missing, off, on, other, plugin, unknown }
+    /// `found` is an app that can't say more.
+    enum State: String, Sendable { case missing, off, on, other, plugin, found, unknown }
 
     let client: URL
 
@@ -64,11 +72,11 @@ struct ClaudeLink: Sendable {
         return (process.terminationStatus == 0, lines.filter { !["", "yes", "no", end].contains(String($0)) }.joined(separator: "\n"))
     }
 
-    /// Only Claude Code has a command for this.
-    func disconnectCode() -> (done: Bool, text: String) {
+    /// Only Claude Code and Codex have a command for this.
+    func disconnect(_ program: Program) -> (done: Bool, text: String) {
         let process = Process(), output = Pipe()
         process.executableURL = client
-        process.arguments = ["disconnect", Program.code.rawValue]
+        process.arguments = ["disconnect", program.rawValue]
         process.standardInput = FileHandle.nullDevice
         process.standardError = output
         guard (try? process.run()) != nil else { return (false, "Blood Drive's command did not start.") }
@@ -96,7 +104,7 @@ final class ClaudeModel: ObservableObject {
     }
 
     func disconnect(_ program: ClaudeLink.Program) {
-        if program == .code { return run { $0.disconnectCode() } }
+        if program != .app { return run { $0.disconnect(program) } }
         let alert = NSAlert()
         alert.messageText = "Remove Blood Drive in the Claude app"
         alert.informativeText = "Only the Claude app can remove it. Open its Settings, choose Extensions, and remove Blood Drive there."
@@ -122,7 +130,7 @@ final class ClaudeModel: ObservableObject {
 
     static func question(_ program: ClaudeLink.Program, _ notice: String) -> NSAlert {
         let alert = NSAlert()
-        alert.messageText = "Connect \(program == .code ? "Claude Code" : "the Claude app") to Blood Drive?"
+        alert.messageText = "Connect \(program == .app ? "the Claude app" : program.name) to Blood Drive?"
         alert.informativeText = notice
         alert.addButton(withTitle: "Connect")
         alert.addButton(withTitle: "Cancel")
@@ -146,11 +154,17 @@ struct ClaudePage: View {
                     LabeledContent(program.name) { row(program, model.states.map { $0[program] ?? .unknown }) }
                 }
             } header: {
-                Text("Use with Claude")
+                Text("Use with an assistant")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     if !model.note.isEmpty { Text(model.note).foregroundStyle(model.failed ? .red : .primary).textSelection(.enabled) }
-                    caption("When it is connected, Claude can use the apps on this Mac by the names of their buttons. Text from their windows goes to Anthropic. Blood Drive asks you about each app first.")
+                    caption("When it is connected, an assistant can use the apps on this Mac by the names of their buttons. Text from their windows goes to the company behind it. Blood Drive asks you about each app first.")
+                    if let states = model.states {
+                        if ![.missing, nil].contains(states[.codex]) { caption("Codex shares this with the ChatGPT app.") }
+                        // The command says the same right after Connect.
+                        if states[.codex] == .on, !model.note.contains("codex -a") { caption("If Codex is set to never ask you, it refuses what Blood Drive would do. Then start it with codex -a on-request, or choose in Codex that it asks you.") }
+                        if states[.grok] == .found { caption("Blood Drive can't see if it is in Grok Build. To check or remove it, open Customize in the sidebar there.") }
+                    }
                 }
             }
         }
@@ -167,7 +181,8 @@ struct ClaudePage: View {
             Text(Self.words(state)).foregroundStyle(.secondary)
             switch state {
             case .off: Button("Connect…") { model.connect(program) }.disabled(model.busy)
-            case .on, .other: Button(program == .code ? "Disconnect" : "Disconnect…") { model.disconnect(program) }.disabled(model.busy)
+            case .found: Button("Add…") { model.connect(program) }.disabled(model.busy)
+            case .on, .other: Button(program == .app ? "Disconnect…" : "Disconnect") { model.disconnect(program) }.disabled(model.busy)
             default: EmptyView()
             }
         }
@@ -181,6 +196,7 @@ struct ClaudePage: View {
         case .on: "Connected"
         case .other: "Connected to another copy"
         case .plugin: "Connected by its plugin"
+        case .found: "Found"
         case .unknown: "Could not find out"
         }
     }
@@ -205,7 +221,8 @@ final class ClaudeHint: NSObject {
     func offer(_ link: ClaudeLink? = TaskRunner.findClient().map(ClaudeLink.init), isSeen: @escaping @MainActor (NSWindow) -> Bool = { $0.isVisible }) async {
         guard !looked, !store.bool(forKey: Self.key), let link else { return }
         looked = true
-        let states = await Task.detached { link.states() }.value.values
+        let all = await Task.detached { link.states() }.value
+        let states = [all[.code], all[.app]].compactMap { $0 }
         // Claude can come later, so without it the line waits.
         guard states.contains(where: { $0 != .missing && $0 != .unknown }), isSeen(window) else { return }
         store.set(true, forKey: Self.key)

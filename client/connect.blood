@@ -1,42 +1,73 @@
 /// blood-drive connect claude-code      lets Claude Code use Blood Drive, in every project of this user
 /// blood-drive connect claude-app       makes an extension for the Claude app and opens it there
+/// blood-drive connect codex            lets Codex use Blood Drive: the command, the ChatGPT app and the editor extension
+/// blood-drive connect grok-build       opens an install link in Grok Build, which was Cursor before
 /// blood-drive connect status           says what is connected, one line for each, and changes nothing
-/// blood-drive disconnect claude-code   ends the first one. The Claude app removes an extension only itself.
+/// blood-drive disconnect claude-code   ends the first one, and `disconnect codex` the third. The other two apps remove it only themselves.
 ///
 /// The Settings window of the voice app runs these too, in a terminal of its own, and shows the notice in a question.
 ///
-/// It says first what then leaves this Mac, and goes on only after a person typed yes. It writes in no settings of
-/// Claude itself: Claude Code has a command for that, and the Claude app asks in its own window.
+/// It says first what then leaves this Mac, and goes on only after a person typed yes. It reads and writes no settings
+/// of an assistant itself: Claude Code and Codex have a command for that, and the two apps ask in their own window.
 namespace client
 
-const CONNECT_USAGE: str = "usage: blood-drive connect (claude-code | claude-app | status) | blood-drive disconnect claude-code"
+const CONNECT_USAGE: str = "usage: blood-drive connect (claude-code | claude-app | codex | grok-build | status) | blood-drive disconnect (claude-code | codex)"
 
-const CONNECT_NOTICE: str = "Claude can then use the apps on this Mac through Blood Drive.
+/// What a person must know first. `company` is who gets the text.
+fn notice(name: str, company: str) -> str {
+    "$name can then use the apps on this Mac through Blood Drive.
 
-What leaves this Mac: the text in the windows, the names in the menus and what Claude types go to Anthropic. That is different from Blood Drive's local mode.
-What stays the same: Blood Drive asks you about each app the first time that Claude wants it, and before risky actions. Password managers, terminals and the other blocked apps stay blocked.
+What leaves this Mac: the text in the windows, the names in the menus and what $name types go to $company. That is different from Blood Drive's local mode.
+What stays the same: Blood Drive asks you about each app the first time that $name wants it, and before risky actions. Password managers, terminals and the other blocked apps stay blocked.
 
-Your earlier Yes for an app does not count for Claude. Only you may answer Blood Drive's questions, so never let an assistant do it."
+Your earlier Yes for an app does not count for $name. Only you may answer Blood Drive's questions, so never let an assistant do it."
+}
 
 const CONNECT_APP_NOTICE: str = "
 The Claude app also lets Claude sessions elsewhere, such as threads in the cloud, use what is installed in it. A Yes for an app covers them too."
 
+/// https://learn.chatgpt.com/docs/extend/mcp and https://learn.chatgpt.com/docs/remote-connections
+const CONNECT_CODEX_NOTICE: str = "
+Codex shares this setting with the ChatGPT app and the Codex extension for code editors, so they can use Blood Drive too. If you let ChatGPT or Codex work on this Mac from elsewhere, such as from your phone, that can use it as well. A Yes for an app covers them all."
+
+/// https://docs.grok.com/build/agents-window/mcp and https://docs.grok.com/build/agents-window/cloud-agent/mobile
+const CONNECT_GROK_NOTICE: str = "
+If you let Grok Build work on this Mac from elsewhere, such as from your phone, that can use it as well. A Yes for an app covers it too.
+
+Grok Build then asks you itself before it adds Blood Drive."
+
+/// The same identifier as when the app was named Cursor.
+const GROK_BUILD: str = "com.todesktop.230313mzl4w4u92"
+
 fn connect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if args == ["status"] { return connect_status() }
-    if args.len() != 1 || (args[0] != "claude-code" && args[0] != "claude-app") { return explain(CONNECT_USAGE, 2) }
+    if args.len() != 1 || !["claude-code", "claude-app", "codex", "grok-build"].any({ a => a == args[0] }) { return explain(CONNECT_USAGE, 2) }
     let me = own_path()
     if me.is_empty() { return explain("Blood Drive's command could not find itself.", 1) }
-    let code = args[0] == "claude-code"
-    let claude = if code { find_claude() } else { "" }
-    if code && claude.is_empty() { return explain("The command claude was not found. Install Claude Code first: https://code.claude.com/docs", 1) }
+    let which = args[0].clone()
+    let program = if which == "claude-code" { find_claude() } else if which == "codex" { find_codex() } else { "" }
+    if which == "claude-code" && program.is_empty() { return explain("The command claude was not found. Install Claude Code first: https://code.claude.com/docs", 1) }
+    if which == "codex" && program.is_empty() { return explain("Codex was not found. Install Codex or the ChatGPT app first: https://learn.chatgpt.com/docs", 1) }
+    if which == "grok-build" && !has_app(["Grok Build.app", "Cursor.app"]) { return explain("Grok Build was not found in Applications. Install it first: https://docs.grok.com/build", 1) }
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { return explain("A person must run this in a terminal, because it asks a question.", 2) }
-    std.sys.Stdio.eprintln(CONNECT_NOTICE)
-    if !code { std.sys.Stdio.eprintln(CONNECT_APP_NOTICE) }
+    std.sys.Stdio.eprintln(match which {
+        "codex" => notice("Codex", "OpenAI"),
+        "grok-build" => notice("Grok Build", "SpaceXSI, the company behind it, and to the maker of the AI model that you choose there"),
+        _ => notice("Claude", "Anthropic"),
+    })
+    if which == "claude-app" { std.sys.Stdio.eprintln(CONNECT_APP_NOTICE) }
+    if which == "codex" { std.sys.Stdio.eprintln(CONNECT_CODEX_NOTICE) }
+    if which == "grok-build" { std.sys.Stdio.eprintln(CONNECT_GROK_NOTICE) }
     std.sys.Stdio.eprintln("\nType yes to go on:")
     let line = std.bytes.Bytes.new()
     let _ = std.sys.Stdio.read_in_max(mut line, 100) ?? 0
     if std.text.lower(std.text.trim(line.to_str() ?? "")) != "yes" { return explain("Nothing was changed.", 1) }
-    if code { connect_code(claude, me) } else { connect_app(me) }
+    match which {
+        "claude-code" => connect_code(program, me),
+        "codex" => connect_codex(program, me),
+        "grok-build" => connect_grok(me),
+        _ => connect_app(me),
+    }
 }
 
 /// This program. A link to it is followed, because the app must be found beside or around it.
@@ -48,24 +79,41 @@ fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
     } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
 }
 
-/// Claude Code, or "". The voice app does not get the PATH of a terminal, so the usual places count too.
-fn find_claude() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.which("claude", .AllowScripts) is .Some(found) { return found }
+/// True if one of these apps is in a folder for apps.
+fn has_app(names: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? "/"
-    let folders: Vec<str> = ["$home/.local/bin", "$home/.claude/local", "/opt/homebrew/bin", "/usr/local/bin", "$home/.npm-global/bin", "$home/.volta/bin", "$home/.bun/bin"]
+    for name in names { if (std.sys.Fs.exists("/Applications/$name") ?? false) || (std.sys.Fs.exists("$home/Applications/$name") ?? false) { return true } }
+    false
+}
+
+fn find_claude() -> str needs { std.sys.Env, std.sys.Fs } { find_program("claude", ["${std.sys.Env.var("HOME") ?? "/"}/.claude/local"]) }
+
+/// The apps bring a codex of their own.
+fn find_codex() -> str needs { std.sys.Env, std.sys.Fs } {
+    let inside = "Contents/Resources/codex-cli/bin"
+    let home = std.sys.Env.var("HOME") ?? "/"
+    find_program("codex", ["/Applications/ChatGPT.app/$inside", "$home/Applications/ChatGPT.app/$inside", "/Applications/Codex.app/$inside", "/Applications/Codex.app/Contents/Resources"])
+}
+
+/// A command, or "". The voice app does not get the PATH of a terminal, so the usual places count too, and `more` after them.
+fn find_program(name: str, more: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which(name, .AllowScripts) is .Some(found) { return found }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let folders: Vec<str> = ["$home/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "$home/.npm-global/bin", "$home/.volta/bin", "$home/.bun/bin"]
     let nvm = "$home/.nvm/versions/node"
     for version in std.sys.Fs.list(nvm) ?? [] { folders.push("$nvm/${version.name}/bin") }
+    for folder in more { folders.push(folder.clone()) }
     for folder in folders {
-        if std.sys.Fs.exists("$folder/claude") ?? false { return "$folder/claude" }
+        if std.sys.Fs.exists("$folder/$name") ?? false { return "$folder/$name" }
     }
     ""
 }
 
-/// Runs Claude Code. One from npm is a script that needs `node`, which is often in the same folder.
+/// Runs Claude Code or Codex. One from npm is a script that needs `node`, which is often in the same folder.
 /// In our own folder, which nobody told Claude Code to trust, it starts no server only to look at it.
-fn run_claude(claude: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+fn run_program(program: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let run = std.sys.command("/usr/bin/env")
-    run.args = ["PATH=${std.path.parent(claude) ?? "/"}:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", claude.clone()]
+    run.args = ["PATH=${std.path.parent(program) ?? "/"}:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", program.clone()]
     for a in args { run.args.push(a.clone()) }
     run.cwd = if std.sys.Fs.exists(control.folder()) ?? false { control.folder() } else { "/" }
     run.timeout_ns = 30000000000
@@ -77,12 +125,17 @@ fn worked(o: Option<std.sys.Output>) -> bool { if o is .Some(done) { done.status
 /// One word for each. `other` is an entry that starts another copy of Blood Drive, `plugin` is the one of our plugin.
 fn connect_status() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let claude = find_claude()
-    let code = if claude.is_empty() { "missing" } else { code_status(run_claude(claude, ["mcp", "get", "blood-drive"]), own_path()) }
+    let code = if claude.is_empty() { "missing" } else { code_status(run_program(claude, ["mcp", "get", "blood-drive"]), own_path()) }
     let home = std.sys.Env.var("HOME") ?? "/"
     // The Claude app has no command to ask. This is the folder where it puts our extension, and only its presence counts.
-    let app = if !(std.sys.Fs.exists("/Applications/Claude.app") ?? false) && !(std.sys.Fs.exists("$home/Applications/Claude.app") ?? false) { "missing" }
+    let app = if !has_app(["Claude.app"]) { "missing" }
         else if std.sys.Fs.exists("$home/Library/Application Support/Claude/Claude Extensions/local.mcpb.blood-drive.blood-drive") ?? false { "on" } else { "off" }
-    try { std.sys.Stdio.write_out("claude-code $code\nclaude-app $app\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+    let codex_at = find_codex()
+    // Only the one name, because the other servers are nobody's business here, and their settings can hold keys.
+    let codex = if codex_at.is_empty() { "missing" } else { codex_status(run_program(codex_at, ["mcp", "get", "blood-drive", "--json"]), own_path()) }
+    // Grok Build keeps its servers in a file that can hold keys, and has no command to ask for one. So this only says that it is here.
+    let grok = if has_app(["Grok Build.app", "Cursor.app"]) { "found" } else { "missing" }
+    try { std.sys.Stdio.write_out("claude-code $code\nclaude-app $app\ncodex $codex\ngrok-build $grok\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
 }
 
 fn code_status(answer: Option<std.sys.Output>, me: str) -> str {
@@ -96,18 +149,59 @@ fn code_status(answer: Option<std.sys.Output>, me: str) -> str {
     if all.contains("plugin:blood-drive:blood-drive") { "plugin" } else { "off" }
 }
 
+fn codex_status(answer: Option<std.sys.Output>, me: str) -> str {
+    let .Some(got) = answer else { return "unknown" }
+    if !worked(answer) { return if got.stderr.contains("No MCP server named") { "off" } else { "unknown" } }
+    let entry = try { std.json.Value.parse(got.stdout)? } catch { std.json.Bad { .. } => return "unknown" }
+    // One that is turned off in Codex. A click on Connect puts a new one in its place.
+    if entry.get_view("enabled") is .Some(on) { if std.json.encode<std.json.Value>(on) == "false" { return "off" } }
+    if text_in(part(entry, "transport"), "command") == me { "on" } else { "other" }
+}
+
 fn disconnect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if args == ["codex"] { return disconnect_codex() }
     if args != ["claude-code"] { return explain(CONNECT_USAGE, 2) }
     let claude = find_claude()
     if claude.is_empty() { return explain("The command claude was not found.", 1) }
-    if !worked(run_claude(claude, ["mcp", "remove", "--scope", "user", "blood-drive"])) { return explain("Claude Code did not remove it. Type this in Terminal to see why: claude mcp remove --scope user blood-drive", 1) }
+    if !worked(run_program(claude, ["mcp", "remove", "--scope", "user", "blood-drive"])) { return explain("Claude Code did not remove it. Type this in Terminal to see why: claude mcp remove --scope user blood-drive", 1) }
     explain("Claude Code no longer uses Blood Drive. A session that runs now keeps it until it ends.", 0)
 }
 
 fn connect_code(claude: str, me: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let done = worked(run_claude(claude, ["mcp", "add", "--transport", "stdio", "--scope", "user", "blood-drive", "--", me.clone(), "mcp"]))
+    let done = worked(run_program(claude, ["mcp", "add", "--transport", "stdio", "--scope", "user", "blood-drive", "--", me.clone(), "mcp"]))
     if !done { return explain("Claude Code did not add it. If it is there already, remove it first: claude mcp remove --scope user blood-drive", 1) }
     explain("Claude Code can use Blood Drive now. Start a new session and ask, for example: Use Blood Drive to work out 6 times 7 in Calculator.\nTo undo it: claude mcp remove --scope user blood-drive", 0)
+}
+
+fn connect_codex(codex: str, me: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    // Codex would replace an entry without a word, also one that a person changed.
+    if codex_status(run_program(codex, ["mcp", "get", "blood-drive", "--json"]), me) != "off" { return explain("Codex has a Blood Drive already, or could not say. To put a new one there, remove it first: blood-drive disconnect codex", 1) }
+    if !worked(run_program(codex, ["mcp", "add", "blood-drive", "--", me.clone(), "mcp"])) { return explain("Codex did not add it. Type this in Terminal to see why: codex mcp get blood-drive", 1) }
+    explain("Codex can use Blood Drive now. If Codex is set to never ask you, it refuses what Blood Drive would do. Then start it with codex -a on-request, or choose in Codex that it asks you.\nStart a new session and ask, for example: Use Blood Drive to work out 6 times 7 in Calculator.\nTo undo it: codex mcp remove blood-drive", 0)
+}
+
+fn disconnect_codex() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let codex = find_codex()
+    if codex.is_empty() { return explain("Codex was not found.", 1) }
+    let answer = run_program(codex, ["mcp", "remove", "blood-drive"])
+    // Codex also ends well if there was nothing to remove.
+    let gone = if answer is .Some(got) { worked(answer) && !"${got.stdout}${got.stderr}".contains("No MCP server named") } else { false }
+    if !gone { return explain("Codex did not remove it. Type this in Terminal to see why: codex mcp remove blood-drive", 1) }
+    explain("Codex no longer uses Blood Drive. A session that runs now keeps it until it ends.", 0)
+}
+
+fn connect_grok(me: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let open = std.sys.command("/usr/bin/open")
+    // By its identifier, so that no other program gets the link.
+    open.args = ["-b", "$GROK_BUILD", grok_link(me)]
+    if !worked((try std.sys.Process.run_status(open)).ok()) { return explain("Grok Build could not be opened.", 1) }
+    explain("Grok Build now asks if it may add Blood Drive. After you agree there, ask it, for example: Use Blood Drive to work out 6 times 7 in Calculator.\nTo undo it, open Customize in the sidebar of Grok Build and remove blood-drive.", 0)
+}
+
+/// https://docs.grok.com/build/agents-window/mcp/install-links.md
+fn grok_link(me: str) -> str {
+    let config = std.enc.base64_str(std.bytes.of_str("{\"command\":${std.json.encode<str>(me)},\"args\":[\"mcp\"]}").view_of(), .Standard)
+    "cursor://anysphere.cursor-deeplink/mcp/install?name=blood-drive&config=${config.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")}"
 }
 
 /// An extension is a zip file with a manifest. It has no program of its own: it starts this one, so an update of

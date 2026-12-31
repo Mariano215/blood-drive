@@ -54,7 +54,7 @@ def make(app, version, id, folder, key, silent=False):
          SUFeedURL=f"http://localhost:{PORT}/{id}/appcast.xml", SUPublicEDKey=key, **more)
     edit(voice + "/Contents/Info.plist", CFBundleIdentifier=id + ".voice", CFBundleName="Blood Drive Test", CFBundleDisplayName="Blood Drive Test", **more)
     programs = {f"{app}/Contents/MacOS/Blood Drive": id, voice + "/Contents/MacOS/BloodVoice": id + ".voice", voice + "/Contents/MacOS/Fang": id + ".voice.fang",
-                f"{app}/Contents/Helpers/blood_drive": id + ".background", f"{app}/Contents/Helpers/blood-drive": id + ".command", f"{app}/Contents/Helpers/blood-drive-claude": id + ".claude"}
+                f"{app}/Contents/Helpers/blood_drive": id + ".background", f"{app}/Contents/Helpers/blood-drive": id + ".command", f"{app}/Contents/Helpers/blood-drive-claude": id + ".claude", f"{app}/Contents/Helpers/blood-drive-question": id + ".question"}
     for file in programs:
         # Both versions come from the same code. This makes the programs differ, as in a real update.
         run("install_name_tool", "-add_rpath", "/version/" + version, file)

@@ -29,7 +29,8 @@ extension Speaker {
 /// The microphone and the speaker on one engine, with Apple's echo cancellation,
 /// so the assistant does not hear itself.
 final class LiveAudio: Speaker {
-    let engine = AVAudioEngine()
+    private(set) var engine: AVAudioEngine
+    private let makeEngine: () -> AVAudioEngine
     private let node = AVAudioPlayerNode()
     // Apart from the voice, so that the heartbeat does not count as talking.
     private let chime = AVAudioPlayerNode()
@@ -40,6 +41,8 @@ final class LiveAudio: Speaker {
     // Starts and stops go one after another here, never on `queue`, because the microphone's thread can wait for `queue`.
     private let control = DispatchQueue(label: "audio control", qos: .userInitiated)
     private var stopped = false
+    /// Nobody waits for this start any more. Not on `control`, because a start that is under way keeps that busy.
+    private var givenUp = false
     private var observer: NSObjectProtocol?
     private var follower: AudioObjectPropertyListenerBlock?
     /// Called when the Mac has another default speaker or microphone. macOS moves the sound there by itself.
@@ -58,7 +61,9 @@ final class LiveAudio: Speaker {
     private let talking: Talking
 
     /// `speed` changes how fast sound plays, at the same pitch. `talks` hears when sound starts and stops.
-    init(speed: Double = 1, talks: @escaping (Bool) -> Void = { _ in }) {
+    init(speed: Double = 1, talks: @escaping (Bool) -> Void = { _ in }, makeEngine: @escaping () -> AVAudioEngine = AVAudioEngine.init) {
+        self.makeEngine = makeEngine
+        engine = makeEngine()
         talking = Talking(talks)
         pace = speed == 1 ? nil : AVAudioUnitTimePitch()
         pace?.rate = Float(speed)
@@ -70,41 +75,60 @@ final class LiveAudio: Speaker {
         set { talking.changed = newValue }
     }
 
-    private var preparedFor: [AudioDeviceID]?
+    private var preparedFor: [Double]?
 
     /// The slow part of the setup, before the user clicks. It never starts the engine, so the microphone stays off.
-    func prepare() {
-        control.async { [self] in
-            guard !stopped, heard == nil else { return }
-            do {
-                let before = Self.microphoneRuns
-                try engine.inputNode.setVoiceProcessingEnabled(true)
-                engine.prepare()
-                preparedFor = Self.devices
-                // It never should. But nobody clicked yet, so this is checked and not only assumed.
-                if !before, Self.microphoneRuns {
-                    log("The setup turned the microphone on, so it is dropped.")
-                    preparedFor = nil
-                    engine.reset()
-                    try engine.inputNode.setVoiceProcessingEnabled(false)
-                } else { log("The sound is set up, and the microphone is \(before ? "used by another app" : "off").") }
-            } catch { log("The sound could not be prepared: \(error)") }
+    func prepare() async -> SetupEnd {
+        await withCheckedContinuation { done in
+            control.async { [self] in
+                guard !stopped, heard == nil else { return done.resume(returning: .failed) }
+                do {
+                    let before = Self.microphoneRuns
+                    if !engine.isInManualRenderingMode { try engine.inputNode.setVoiceProcessingEnabled(true) }
+                    engine.prepare()
+                    preparedFor = Self.state
+                    // It never should. But nobody clicked yet, so this is checked and not only assumed.
+                    guard before || !Self.microphoneRuns else {
+                        log("The setup turned the microphone on, so it is dropped.")
+                        preparedFor = nil
+                        engine.reset()
+                        try engine.inputNode.setVoiceProcessingEnabled(false)
+                        return done.resume(returning: .microphoneRan)
+                    }
+                    log("The sound is set up, and the microphone is \(before ? "used by another app" : "off").")
+                    done.resume(returning: .ready)
+                } catch {
+                    log("The sound could not be prepared: \(error)")
+                    done.resume(returning: preparedFor == nil && Self.microphoneRuns ? .microphoneRan : .failed)
+                }
+            }
         }
     }
 
     /// False if the speaker or the microphone changed after `prepare`. A new one is safer then.
-    var isFresh: Bool { control.sync { preparedFor == Self.devices } }
+    var isFresh: Bool { control.sync { preparedFor == Self.state } }
+
+    static let running = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere, mScope: kAudioObjectPropertyScopeGlobal,
+                                                    mElement: kAudioObjectPropertyElementMain)
 
     /// If any app uses the default microphone now.
-    private static var microphoneRuns: Bool {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere, mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var runs = UInt32(), size = UInt32(4)
+    static var microphoneRuns: Bool {
+        var address = running, runs = UInt32(), size = UInt32(4)
         AudioObjectGetPropertyData(devices[1], &address, 0, nil, &size, &runs)
         return runs != 0
     }
 
-    private static var devices: [AudioDeviceID] {
+    /// The default speaker and microphone, and their sample rates.
+    private static var state: [Double] {
+        devices.flatMap { device in
+            var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var rate = Float64(), size = UInt32(8)
+            AudioObjectGetPropertyData(device, &address, 0, nil, &size, &rate)
+            return [Double(device), rate]
+        }
+    }
+
+    static var devices: [AudioDeviceID] {
         defaults.map {
             var address = $0, device = AudioDeviceID(), size = UInt32(4)
             AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
@@ -137,7 +161,7 @@ final class LiveAudio: Speaker {
         }
     }
 
-    private static let defaults = [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultInputDevice].map {
+    static let defaults = [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultInputDevice].map {
         AudioObjectPropertyAddress(mSelector: $0, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     }
 
@@ -176,7 +200,8 @@ final class LiveAudio: Speaker {
         }
     }
 
-    private func connectSpeaker() throws {
+    /// `locked` is true if this already runs on `queue`.
+    private func connectSpeaker(locked: Bool = false) throws {
         engine.attach(chime)
         engine.connect(chime, to: engine.mainMixerNode, format: AVAudioFormat(standardFormatWithSampleRate: Chime.rate, channels: 1))
         engine.attach(node)
@@ -187,9 +212,44 @@ final class LiveAudio: Speaker {
         } else { engine.connect(node, to: engine.mainMixerNode, format: nil) }
         guard let converter = AVAudioConverter(from: source, to: node.outputFormat(forBus: 0)) else { throw Problem("No usable speaker.") }
         if !engine.isRunning { try engine.start() }
-        queue.sync {
-            toSpeaker = converter
-            if !holding { node.play() }
+        let ready = {
+            self.toSpeaker = converter
+            if !self.holding { self.node.play() }
+        }
+        locked ? ready() : queue.sync(execute: ready)
+    }
+
+    /// The microphone goes off, and the speaker stays for the answer. Voice processing keeps the microphone open as long as
+    /// its engine runs, so the speaker moves to a new one. That waits until nothing plays, or a word would be cut.
+    func stopHearing() {
+        control.sync {
+            guard !stopped, heard != nil else { return }
+            heard = nil
+            if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
+            engine.inputNode.isVoiceProcessingInputMuted = true
+        }
+        letGoOfMicrophone()
+    }
+
+    func letGoOfMicrophone() {
+        control.async { [self] in
+            guard !stopped else { return }
+            // Nothing is queued or played meanwhile, because the player belongs to no engine for a moment.
+            let isDone = queue.sync { () -> Bool in
+                guard waiting == 0 else { return false }
+                if let observer { NotificationCenter.default.removeObserver(observer) }
+                engine.stop()
+                ([node, chime] + (pace.map { [$0] } ?? [])).filter { $0.engine != nil }.forEach(engine.detach)
+                engine = makeEngine()
+                watch()
+                do { try connectSpeaker(locked: true) } catch {
+                    log("The speaker did not start again: \(error)")
+                    control.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.restart() }
+                }
+                return true
+            }
+            if isDone { log("The microphone is off, and the speaker goes on.") }
+            else { control.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.letGoOfMicrophone() } }
         }
     }
 
@@ -201,14 +261,34 @@ final class LiveAudio: Speaker {
 
     func start(heard: @escaping ([Float]) -> Void) throws {
         try control.sync {
+            guard !isGivenUp else { throw CancellationError() }
             self.heard = heard
-            if !engine.inputNode.isVoiceProcessingEnabled { try engine.inputNode.setVoiceProcessingEnabled(true) }
-            watch()
             follow()
-            try connectMicrophone()
+            do { try startMicrophone() } catch {
+                // A setup from before can be too old. Then this start makes its own.
+                guard preparedFor != nil, !isGivenUp else { throw error }
+                log("The kept setup did not start, so there is a new one: \(error)")
+                if let observer { NotificationCenter.default.removeObserver(observer) }
+                engine.stop()
+                engine = makeEngine()
+                (preparedFor, tapped) = (nil, false)
+                try startMicrophone()
+            }
+            if isGivenUp { engine.stop(); throw CancellationError() }
             try connectSpeaker()
         }
     }
+
+    private func startMicrophone() throws {
+        // A test renders to memory, without any device.
+        if !engine.isInManualRenderingMode, !engine.inputNode.isVoiceProcessingEnabled { try engine.inputNode.setVoiceProcessingEnabled(true) }
+        watch()
+        try connectMicrophone()
+    }
+
+    private var isGivenUp: Bool { lock.withLock { givenUp } }
+    /// Ends a start that is under way as soon as macOS allows it. `stop` still has to follow.
+    func giveUp() { lock.withLock { givenUp = true } }
 
     private func connectMicrophone() throws {
         let input = engine.inputNode
@@ -221,15 +301,17 @@ final class LiveAudio: Speaker {
         else { throw Problem("No usable microphone. Check the microphone permission for the app that runs this.") }
         tapped = true
         input.installTap(onBus: 0, bufferSize: 1024, format: hardware) { [weak self] buffer, _ in
-            guard let self else { return }
+            // macOS can't stop a start that is under way, so sound can still come. Nobody gets it.
+            guard let self, !isGivenUp else { return }
             lock.withLock { self.lastHeard = now() }
             guard let data = buffer.floatChannelData, let copy = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength) else { return }
             copy.frameLength = buffer.frameLength
             copy.floatChannelData![0].update(from: data[0], count: Int(buffer.frameLength))
-            if let out = convert(copy, with: converter), out.frameLength > 0 {
+            if let out = convert(copy, with: converter), out.frameLength > 0, !isGivenUp {
                 heard?(Array(UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength))))
             }
         }
+        guard !isGivenUp else { throw CancellationError() }
         // With voice processing, the output rate settles only after the start, so the player comes second.
         try engine.start()
     }

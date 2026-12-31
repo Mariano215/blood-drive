@@ -19,9 +19,22 @@ protocol Engine: AnyObject {
     var onHeard: (String) -> Void { get set }
     /// It listens, but the first answer still waits for the AI model.
     var isLoading: Bool { get }
+    /// The microphone is off, but what the user said until now still gets its answer.
+    func finishHearing()
+    /// Something is still to be heard, answered, done, or asked on the screen.
+    var isBusy: Bool { get }
 }
 
 extension Engine { var isLoading: Bool { false } }
+
+/// Returns when nothing is left of a talk whose microphone is off: no answer, no action and no question, for a second.
+func untilDone(_ engine: Engine, _ speaker: Speaker) async {
+    var last = now()
+    while now() - last < 1, !Task.isCancelled {
+        if engine.isBusy || speaker.playing(within: 0) { last = now() }
+        try? await Task.sleep(for: .milliseconds(50))
+    }
+}
 
 /// The last resort against an echo: hears nothing while Blood Drive talks, and for a second after it.
 final class DeafWhileTalking {
