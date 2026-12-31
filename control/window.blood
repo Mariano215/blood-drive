@@ -8,8 +8,39 @@ pub const QUESTION_HELPER: str = "blood-drive-question"
 const LOOK: u64 = 20000000
 /// So long the window may take to appear. After that, macOS shows the question.
 const APPEAR: u64 = 5000000000
+/// A spoken answer counts only after the user could read the question for so long.
+const READ_TIME: u64 = 1000000000
 /// The most that the window can say.
 const MAX_SAID: u64 = 64
+
+/// The program for `mac`, mac_things/main.swift, in the same place.
+pub const MAC_HELPER: str = "blood-drive-mac"
+/// Opening an app can take a while.
+const MAC_TIME: u64 = 10000000000
+
+/// Asks that program for one thing of the Mac and gives its answer.
+pub fn ask_mac(helper: str, name: str, ticket: Ticket) -> str needs { std.sys.Process } fails { Fault } {
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(std.sys.command(helper), options)? } catch { std.sys.IoError { .. } => fail Fault { code: "missing", message: "A part of Blood Drive is missing. Install it again." } }
+    defer child.abort()
+    let said = std.bytes.Bytes.new()
+    let start = std.perf.now_ns()
+    let ended = try { child.write_all("$name\n")?; false } catch { std.sys.IoError { .. } => true }
+    while !ended && std.perf.now_ns() - start < MAC_TIME {
+        if ticket.stopped() { fail stopped_fault() }
+        ended = try { child.read_stdout_within(mut said, LOOK)? == 0 } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => false
+            std.sys.IoError { .. } => true
+        }
+        if said.len() > MAX_ANSWER { break }
+    }
+    let line = std.text.trim(said.to_str() ?? "")
+    if line.starts_with("ok ") { return line[3..line.len()].clone() }
+    fail Fault { code: "not_possible", message: if line.starts_with("no ") { line[3..line.len()].clone() } else { "The Mac did not answer." } }
+}
+
+/// The most that it can say.
+const MAX_ANSWER: u64 = 400
 
 @derive(Eq)
 pub enum Shown {
@@ -32,6 +63,7 @@ pub fn ask_in(helper: str, question: str, detail: str, ticket: Ticket) -> Shown 
     try { child.write_all("$text\n")? } catch { std.sys.IoError { .. } => return .Missing }
     let said = std.bytes.Bytes.new()
     let start = std.perf.now_ns()
+    let opened: Option<u64> = .None
     while !ticket.stopped() {
         let ended = try { child.read_stdout_within(mut said, LOOK)? == 0 } catch {
             std.sys.IoError { kind: .TimedOut, .. } => false
@@ -41,6 +73,13 @@ pub fn ask_in(helper: str, question: str, detail: str, ticket: Ticket) -> Shown 
         let open = words.starts_with("open\n")
         if ended { return if !open { .Missing } else if words == "open\nyes\n" { .Yes } else { .No } }
         if said.len() > MAX_SAID { return .No }
+        if open {
+            let since = opened ?? std.perf.now_ns()
+            if opened.is_none() { opened = .Some(since) }
+            // One that came too early is thrown away, so it can't count later.
+            if std.perf.now_ns() - since < READ_TIME { ticket.listen() }
+            else if ticket.spoken() is .Some(yes) { return if yes { .Yes } else { .No } }
+        }
         if !open && std.perf.now_ns() - start > APPEAR { return .Missing }
     }
     .No

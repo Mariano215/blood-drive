@@ -1,0 +1,21 @@
+{
+  "mac": "Mac Studio, Apple M5 Max, 128 GB",
+  "date": "2026-12-31",
+  "right": [
+    {"what": "38 everyday phrases", "names": 29, "picture": 33, "of": 38},
+    {"what": "27 icons without a name", "names": 0, "picture": 26, "of": 27}
+  ],
+  "pick": [
+    {"what": "Typical (median)", "m5": 0.37, "m2": 0.71},
+    {"what": "One in ten is slower than", "m5": 0.68, "m2": 1.49}
+  ],
+  "try": [
+    {"what": "Scroll", "seconds": 0.033},
+    {"what": "Choose an account", "seconds": 0.092},
+    {"what": "Open a folder in Gmail", "seconds": 0.196},
+    {"what": "Open an email in Gmail", "seconds": 0.386},
+    {"what": "Open Safari", "seconds": 0.742},
+    {"what": "Open gmail.com", "seconds": 1.158},
+    {"what": "Press Continue, with Gemma", "seconds": 1.197}
+  ]
+}

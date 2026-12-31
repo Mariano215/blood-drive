@@ -14,8 +14,8 @@ pub enum Provider {
     Anthropic
 }
 
-/// `port` is Ollama's, and `helper` is the program that calls Claude.
-pub struct Settings { pub provider: Provider, pub model: str, pub steps: u64, pub port: u16, pub helper: str }
+/// `port` is Ollama's, and `helper` is the program that calls Claude. `off` says why no model may be called. Everyday commands work all the same.
+pub struct Settings { pub off: Option<str> = .None, pub provider: Provider, pub model: str, pub steps: u64, pub port: u16, pub helper: str }
 
 pub struct BadSettings { pub message: str }
 

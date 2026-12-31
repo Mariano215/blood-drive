@@ -1,0 +1,45 @@
+namespace brain
+
+fn mail(text: str) -> str { mail_address(split_words(text)) ?? "none" }
+
+fn fills(text: str) -> str { std.text.join(read_fills(text, "").map({ f => "${f.field}${if f.add { "+" } else { "" }}: ${if is_people(f.field) { mail_address(f.text) ?? f.text.text() } else { f.text.text() }}" }), "; ") }
+
+test "a spoken mail address" {
+    for text in ["robin two hundred and fifteen at gmailcom", "robin 215 at gmail dot com", "robin two one five at gmail com", "Robin215@gmail.com.", "robin215 at gmail.com"] { assert mail(text) == "robin215@gmail.com" }
+    assert mail("robin dot smith at example dot co dot uk") == "robin.smith@example.co.uk" && mail("robin underscore twenty one at example dot org") == "robin_21@example.org" && mail("robin 007 at example dot com") == "robin007@example.com"
+    for text in ["Ann", "look at that", "meet me at noon", "example dot com", "at example dot com", "robin at home dot", "robin at gmail", "a at b at c dot com"] { assert mail(text) == "none" }
+}
+
+test "what a sentence fills in" {
+    for text in ["to robin at example dot com", "in the two field enter robin at example dot com", "enter robin at example dot com in the to field", "send it to robin at example dot com please", "robin at example dot com", "no, robin at example dot com", "it's robin at example dot com", "the to field is robin at example dot com"] { assert fills(text) == "to: robin@example.com" }
+    for text in ["subject lunch", "subject of lunch", "the subject is lunch", "under the subject lunch", "subject line lunch", "make the subject lunch", "change the subject to lunch", "in the subject field write lunch", "put lunch in the subject field", "put lunch in the subject"] { assert fills(text) == "subject: lunch" }
+    for text in ["message are you free", "in the message in the email are you free", "message: are you free", "in the message of the email say are you free", "in the message are you free", "the message should say are you free"] { assert fills(text) == "message: are you free" }
+    assert fills("say are you free") == "message+: are you free" && fills("also to ann at example dot com") == "to+: ann@example.com" && fills("add ann at example dot com") == "to+: ann@example.com"
+    assert fills("to robin at example dot com subject lunch and message are you free") == "to: robin@example.com; subject: lunch; message: are you free"
+    assert fills("subject your message to me") == "subject: your message to me" && fills("first name is Ann") == "first name: ann" && fills("next field") == "next: " && fills("go ahead and send it") == "send: "
+    for text in ["don't send it", "in two minutes", "write a poem", "write me an email", "what is this", "scroll down", "open the first email", "go to example dot com", "it is late", "say hello to your mother", "in the message in the email", "send"] { assert fills(text) == "" || text == "send" }
+}
+
+test "a part of an address that was heard wrong" {
+    let old = "robin205@gmail.com"
+    assert changed_address(old, "number", "215") == .Some("robin215@gmail.com") && changed_address(old, "gmail", "outlook") == .Some("robin205@outlook.com") && changed_address(old, "5", "15") == .Some("robin2015@gmail.com")
+    assert changed_address(old, "kim", "ann").is_none() && changed_address("a1b2@x.com", "number", "3").is_none() && changed_address(old, "@", "").is_none()
+}
+
+fn part(role: str, name: str) -> control.Item { control.Item { box: .Some(true), ..control.Item.new(1, role, name) } }
+
+test "who gets a mail" {
+    let head: Vec<control.Item> = [control.Item.new(1, "AXLink", "Mail from other@example.com"), part("AXStaticText", "ann@example.com"), part("AXStaticText", "To"), part("AXStaticText", "Robin (robin@example.com)"), part("AXComboBox", "To recipients")]
+    let rest: Vec<control.Item> = [part("AXPopUpButton", "From me@example.com"), part("AXTextField", "Subject"), part("AXTextArea", "Message Body: write to bob@example.com")]
+    for r in rest { head.push(r.clone()) }
+    assert recipients_in(head) == ["robin@example.com"]
+    assert short_name("Send \u{202A}(⌘Enter)\u{202C}") == "Send" && short_name("Send (2)") == "Send (2)"
+}
+
+test "a mail that should not go" {
+    let mail = Parcel { people: ["Robin Example (example.com)"], empty: false, open: false }
+    assert mail.problem(false, "").is_none() && mail.problem(false, "robin@example.com").is_none() && mail.problem(false, "robin@example.org").is_some() && mail.problem(true, "robin@example.org").is_none()
+    assert Parcel { empty: true, ..mail }.problem(false, "").is_some() && Parcel { people: [], open: true, ..mail }.problem(true, "").is_some()
+    assert own_text("\n\n--\nRobin").is_empty() && own_text("Hi\n--\nRobin") == "Hi" && short_person("Robin Example (example.com)") && !short_person("Lunch (today)") && !short_person("(example.com)")
+    assert sends_anyway("send it anyway", "") && sends_anyway("yes", "send it") && !sends_anyway("yes", "subject lunch") && !sends_anyway("send it", "")
+}

@@ -78,7 +78,7 @@ def press(c, id, *names):
 
 def test_basics(s):
     c = s.client()
-    assert c.ask(7, "ping") == {"id": 7, "ok": True, "features": ["apps", "caller", "close", "questions", "reports", "session", "submit", "search", "watch", "quit_idle"]}
+    assert c.ask(7, "ping") == {"id": 7, "ok": True, "features": ["apps", "caller", "close", "everyday", "questions", "reports", "session", "submit", "search", "watch", "quit_idle"]}
     assert press(c, 8, "a", "b").read() == {"id": 8, "ok": True, "pressed": 2}
     assert s.presses() == ["a", "b"]
     r = c.ask(9, "list")
@@ -785,7 +785,8 @@ FAKE = {"program": "/Applications/Fake.app/Contents/MacOS/Fake", "bundle_id": "t
 EVERY_KIND = [("list", {}), ("list", {"pid": 1}), ("menus", {"pid": 1}), ("wait", {"pid": 1, "name": "here", "timeout_ms": 50}), ("press", {"pid": 1, "names": ["a"]}),
               ("type", {"pid": 1, "name": "City", "text": "a"}), ("submit", {"pid": 1, "name": "Library"}),
               ("type", {"pid": 1, "search": True, "text": "a"}), ("submit", {"pid": 1, "search": True}), ("choose", {"pid": 1, "path": ["File", "New"]}),
-              ("set", {"pid": 1, "name": "Wrap", "on": True}), ("open", {"app": "Calculator"})]
+              ("set", {"pid": 1, "name": "Wrap", "on": True}), ("marks", {"pid": 1}), ("select", {"pid": 1, "name": "Ann"}), ("hit", {"pid": 1, "number": 2, "name": "b"}),
+              ("keys", {"pid": 1, "keys": ["command", "t"]}), ("insert", {"pid": 1, "text": "tea"}), ("open", {"app": "Calculator"})]
 
 
 def test_no_app_is_used_before_a_yes(s):
@@ -988,6 +989,7 @@ def test_the_action_log(s):
     assert got[0] == ("press", ["Save"], 1, "not_found", None, None), got[0]
     assert got[1:5] == [("type", None, 1, "ok", "s1", None), ("type", None, 0, "declined", "s1", "no"), ("set", None, 1, "ok", None, None), ("choose", ["File > New"], 1, "ok", "s1", None)], got
     assert got[6][1] == ["n" * 80 + "…"] and got[7] == ("press", ["Send"], 0, "declined", None, "no") and got[8][:4] == ("wait", None, 0, "timeout"), got
+    assert all(d["ms"] < 20000 for d in r["actions"]) and r["actions"][8]["ms"] >= 10, r["actions"]
     assert r["actions"][0]["app"] == "Fake" and r["actions"][0]["app_answer"] == "yes" and "app_answer" not in r["actions"][1]
     text = open(s.home + "/actions.jsonl").read()
     for private in ("diary", "Diary", "reader", "Reply", "Private", "Secret"):
@@ -1163,6 +1165,133 @@ def test_a_task_hears_of_its_own_question(s):
         s.client().send(1, "stop")
         assert [(r["id"], r.get("question") or r["error"]["code"]) for r in (t.read(), t.read())] == [(1, "stopped"), (2, "stopped")]
     with_answer("wait", wait)
+
+
+def test_everyday_actions(s):
+    c = s.client()
+    assert c.ask(1, "front") == {"id": 1, "ok": True, "front": {"pid": 1, "app": "Fake", "allowed": True, "browser": False}} and lines(s, ".apps") == []
+    # An app that an assistant may not use yet is not allowed, and neither is a blocked one.
+    assert not c.ask(1, "front", caller="Claude")["front"]["allowed"]
+    # The Mac itself: no question, only names from the list, and nothing for assistants.
+    assert c.ask(1, "mac", name="volume 50") == {"id": 1, "ok": True, "answer": "Done: volume 50."}
+    for bad in [dict(name="volume 101"), dict(name="rm"), dict(name="volume 5; rm"), dict(name="mute", caller="Claude"), dict()]: assert c.ask(1, "mac", **bad)["error"]["code"] == "bad_request", bad
+    marks = c.ask(2, "marks", pid=1)["controls"]
+    assert marks[0]["number"] == 1 and marks[0]["place"]["height"] == 18, marks[0]
+    assert c.ask(3, "front")["front"]["allowed"]
+    for op, more in [("select", {"name": "Ann"}), ("hit", {"number": 2, "name": "b"}), ("keys", {"keys": ["command", "t"]}), ("insert", {"text": "tea"})]:
+        assert c.ask(4, op, pid=1, **more)["ok"], op
+    assert s.presses() == ["mac:volume", "50", "select:Ann", "hit:2:b", "keys:command+t", "insert:tea"]
+    for op, more in [("keys", {"keys": []}), ("keys", {"keys": ["command"]}), ("keys", {"keys": ["command", "nokey"]}), ("insert", {"text": ""}), ("hit", {"name": "b"}), ("hit", {"number": 0, "name": "b"}),
+                     ("select", {}), ("keys", {"keys": ["command", "t"], "text": "x"})]:
+        assert c.ask(5, op, pid=1, **more)["error"]["code"] == "bad_request", (op, more)
+    # What looks risky asks here, too. The fake user says No.
+    for op, more in [("hit", {"number": 1, "name": "Send"}), ("hit", {"number": 1, "name": "Replace"}), ("keys", {"keys": ["command", "q"], "said": True}), ("keys", {"keys": ["command", "return"], "said": True}), ("keys", {"keys": ["command", "delete"], "said": True}),
+                     ("keys", {"keys": ["return"]}), ("keys", {"keys": ["space"]}), ("keys", {"keys": ["command", "v"]}), ("insert", {"text": "rm x\n"})]:
+        n = s.presses().count("asked")
+        assert c.ask(6, op, pid=1, **more)["error"]["code"] == "declined" and s.presses().count("asked") == n + 1, (op, more)
+    for keys in (["return"], ["space"], ["command", "v"]):
+        assert c.ask(7, "keys", pid=1, keys=keys, said=True)["ok"], keys
+    # The user's own clear words are a Yes, but not for what is hard to undo, and not for an assistant.
+    assert c.ask(8, "hit", pid=1, number=1, name="Send", said=True)["ok"]
+    assert c.ask(8, "hit", pid=1, number=1, name="Delete", said=True)["error"]["code"] == "declined"
+    assert c.ask(8, "hit", pid=1, number=1, name="Send", said=True, caller="Claude")["error"]["code"] == "declined"
+    # Typed text and addresses stay out of the log.
+    log = json.dumps(c.ask(8, "report", about="actions"))
+    assert "tea" not in log and "Ann" not in log and '"insert"' in log, log
+
+
+def test_web_addresses(s):
+    make_apps(s, "Applications/Google Chrome.app", "Applications/Notes.app")
+    c = s.client()
+    assert c.ask(1, "visit", url="https://mail.google.com/", said=True) == {"id": 1, "ok": True, "pid": 9}
+    assert s.presses()[-1] == "visit:/Applications/Safari.app:https://mail.google.com/"
+    assert c.ask(2, "visit", app="Google Chrome", url="https://mail.google.com/", said=True)["ok"]
+    assert s.presses()[-2:] == ["visit:/Applications/Google", "Chrome.app:https://mail.google.com/"]
+    assert c.ask(3, "visit", app="Notes", url="https://a.com/", said=True)["error"]["code"] == "not_possible"
+    done = len(s.presses())
+    for url in ("", "a.com", "file:///etc/passwd", "javascript:alert(1)", "ssh://a.com", "https://", "https://bank.com@evil.example/", "https://a.com/ b", "https://a.com/\\", "https://a\n.com", "https://" + "a" * 3000 + ".com"):
+        assert c.ask(4, "visit", url=url, said=True)["error"]["code"] == "bad_request", url
+    assert len(s.presses()) == done
+    # One that the user did not say is shown first, and an assistant can't claim it.
+    assert c.ask(5, "visit", url="https://evil.example/?q=secret")["error"]["code"] == "declined" and "evil.example/?q=secret" in lines(s, ".questions")[-1]
+    assert c.ask(6, "visit", url="https://evil.example/", said=True, caller="Claude")["error"]["code"] == "declined"
+
+
+def test_an_app_that_the_user_means_needs_no_yes(s):
+    def no(s):
+        make_apps(s, "Applications/Calculator.app")
+        c = s.client()
+        for op, more in EVERY_KIND:
+            if op != "list" or more:
+                assert c.ask(1, op, meant=True, **more)["ok"], op
+        # Nothing is remembered, an assistant can't claim it, and a close still asks.
+        assert lines(s, ".apps") == [] and allowed(s) == []
+        assert c.ask(2, "marks", pid=1)["error"]["code"] == "declined"
+        assert c.ask(3, "marks", pid=1, meant=True, caller="Claude")["error"]["code"] == "declined"
+        assert c.ask(4, "close", app="Calculator", meant=True)["error"]["code"] == "bad_request"
+        # It says nothing about a risky action.
+        assert press(c, 5, "Send").read()["error"]["code"] == "declined" and c.ask(6, "press", pid=1, names=["Send"], meant=True)["error"]["code"] == "declined"
+        save(s, "settings.json", {"blocked_apps": ["test.Fake"]})
+        assert c.ask(7, "marks", pid=1, meant=True)["error"]["code"] == "blocked_app" and not c.ask(7, "front")["front"]["allowed"]
+        os.remove(s.home + "/settings.json")
+        # Only the voice app hears the user.
+        open(s.log + ".no-voice", "w").close()
+        c = s.client()
+        assert c.ask(8, "marks", pid=1, meant=True)["error"]["code"] == "declined"
+        os.remove(s.log + ".no-voice")
+        assert c.ask(9, "marks", pid=1, meant=True)["error"]["code"] == "declined"
+    with_env(no, FAKE_APP_ANSWER="no")
+
+    def said(s):
+        open(s.log + ".no-voice", "w").close()
+        c = s.client()
+        assert not c.ask(4, "front")["front"]["allowed"]
+        assert c.ask(1, "keys", pid=1, keys=["return"], said=True)["error"]["code"] == "declined"
+        assert c.ask(2, "visit", url="https://a.com/", said=True)["error"]["code"] == "declined"
+        # Another program could take a picture of the screen this way.
+        for name in ("screenshot", "volume 50"): assert c.ask(3, "mac", name=name)["error"]["code"] == "refused"
+        assert not any(l.startswith("mac:") for l in s.presses())
+        assert c.ask(3, "answer", on=True)["error"]["code"] == "refused"
+        assert c.ask(5, "hit", pid=1, number=1, name="Send", said=True)["error"]["code"] == "declined"
+    said(s)
+
+
+def test_a_spoken_answer(s):
+    helper = s.dir + "/helper"
+    with open(helper, "w") as f:
+        f.write("#!/bin/sh\nread -r line\necho open\nexec sleep 60\n")
+    os.chmod(helper, 0o700)
+
+    def run(s):
+        save(s, "allowed-apps.json", [FAKE])
+        voice = s.client()
+        for on, code in ((True, "ok"), (False, "declined")):
+            c = s.client()
+            # One from before the question does not count, and one that comes too early neither.
+            assert voice.ask(1, "answer", on=True)["ok"]
+            c.send(1, "press", pid=1, names=["Send"], questions=True)
+            assert c.read()["question"] == "open"
+            time.sleep(0.3)
+            assert voice.ask(2, "answer", on=True)["ok"]
+            time.sleep(1.2)
+            assert s.presses().count("Send") == (not on)
+            assert voice.ask(3, "answer", on=on)["ok"] and c.read()["question"] == "closed"
+            r = c.read()
+            assert (r["error"]["code"] if not r["ok"] else "ok") == code, r
+        # A question for an assistant takes no spoken answer.
+        c = s.client()
+        c.send(1, "press", pid=1, names=["Send"], questions=True, caller="Claude")
+        assert c.read()["question"] == "open"
+        time.sleep(1.3)
+        assert voice.ask(4, "answer", on=True)["ok"]
+        time.sleep(0.2)
+        assert s.presses().count("Send") == 1
+        s.client().ask(1, "stop")
+    asking = Server(FAKE_HELPER=helper)
+    try:
+        run(asking)
+    finally:
+        asking.end()
 
 
 def test_the_question_window(s):

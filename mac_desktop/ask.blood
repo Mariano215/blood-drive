@@ -10,6 +10,8 @@ const SECOND_BUTTON: u64 = 1
 const STEP: f64 = 0.02
 
 pub shareable extern service AskSys {
+    fn socket_option(fd: i32, level: i32, name: i32, mut value: i32, mut size: u32) -> i32 = "getsockopt"
+    fn pid_info(pid: i32, kind: i32, arg: u64, @ptr mut buf: [u32], size: i32) -> i32 = "proc_pidinfo"
     fn pid_path(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_pidpath"
     fn data_new(alloc: Option<std.ffi.Ptr<u8>>, bytes: [u8]) -> Option<std.ffi.Ptr<u8>> = "CFDataCreate"
     fn plist_new(alloc: Option<std.ffi.Ptr<u8>>, data: std.ffi.Ptr<u8>, options: u64, format: Option<std.ffi.Ptr<u8>>, error: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "CFPropertyListCreateWithData"
@@ -17,6 +19,22 @@ pub shareable extern service AskSys {
     fn notice_wait(n: std.ffi.Ptr<u8>, timeout: f64, mut answer: u64) -> i32 = "CFUserNotificationReceiveResponse"
     fn notice_cancel(n: std.ffi.Ptr<u8>) -> i32 = "CFUserNotificationCancel"
     fn free(r: std.ffi.Ptr<u8>) = "CFRelease"
+}
+
+/// The process at the other end of a local socket, or 0.
+pub fn peer(fd: i32) -> i32 needs { AskSys } {
+    let pid: i32 = 0
+    let size: u32 = 4
+    // SOL_LOCAL and LOCAL_PEERPID.
+    if AskSys.socket_option(fd, 0, 2, mut pid, mut size) == 0 { pid } else { 0 }
+}
+
+/// The process that started this one, or 0.
+pub fn parent(pid: i32) -> i32 needs { AskSys } {
+    // struct proc_bsdinfo has 136 bytes and starts with flags, status, xstatus, pid, ppid.
+    let buf: [u32; 34] = [0; 34]
+    if pid <= 0 || AskSys.pid_info(pid, 3, 0, mut buf, 136) != 136 { return 0 }
+    buf[4].to_i32()
 }
 
 /// The program file of a process, or "" if macOS does not say.

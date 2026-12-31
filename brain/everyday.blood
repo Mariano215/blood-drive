@@ -1,0 +1,956 @@
+/// Everyday commands, such as "go to gmail.com", "click Save" or "scroll down". No model reads them, so they are fast and mean the
+/// same each time. What this does not know for sure goes to the model. English only. See docs/brain.md.
+namespace brain
+
+/// One thing to do, in the app in front or in `app`. `text` is what the user said for it.
+struct Command { app: Option<str>, what: What, text: str }
+
+enum What {
+    /// `shown` is the site as the user said it.
+    Go { url: str, shown: str }
+    Search { words: str, site: str }
+    /// `kind` is the word for the control, such as "link", or "". `at` counts from 1, and 0 is the last one. `sure` is false for words
+    /// that can also ask for something else. Then the model has a look if nothing in the window fits. `clear` is false if it may not be for the
+    /// Mac at all, as in "open the door".
+    Click { name: str, kind: str, at: Option<u64>, sure: bool, clear: bool }
+    Number { number: u64 }
+    Numbers { on: bool }
+    /// `times` counts for the same keys again.
+    Keys { keys: str, times: u64 }
+    CloseWindow
+    /// Without a field, at the cursor.
+    Type { text: str, field: Option<str> }
+    Open { app: str }
+    /// A menu item, or a button with that name. `names` are other names for the same, and "Window>Left" is a place in the menus.
+    Menu { names: str }
+    /// Something of the Mac itself, such as its volume.
+    Mac { name: str }
+    /// None is the app in front.
+    Close { app: Option<str> }
+}
+
+/// What came before, for "no, in Chrome" and "click 12".
+pub struct Heard {
+    pub before: str
+    /// The numbers that are on the screen now.
+    pub marks: Vec<control.Item>
+    /// True if a model can have changed the words. Then they are no Yes of the user.
+    pub reworded: bool
+    /// What the user said in the last minutes, the oldest first.
+    pub history: Vec<str>
+    /// If the user speaks to the Mac for sure, so that words without a name may be a guess.
+    pub loose: bool
+    /// Only says if the window in front has a field that the request fills in.
+    pub look: bool
+}
+
+pub fn Heard.nothing() -> Heard { Heard { before: "", marks: [], reworded: false, history: [], loose: false, look: false } }
+
+/// The words as they were said, and in small letters without the signs around them.
+struct Words { raw: Vec<str>, low: Vec<str> }
+
+fn split_words(text: str) -> Words {
+    let w = Words { raw: [], low: [] }
+    for part in text.replace("\n", " ").replace("\t", " ").replace("’", "'").split(" ") {
+        let low = std.text.lower(std.text.trim_matches(part, ".,!?;:\"“”'()")).replace("'", "")
+        // A web address can end in a slash, and a sign can stand alone.
+        if part.is_empty() || (low.is_empty() && std.text.trim_matches(part, ".,!?;:\"“”'()").is_empty() && part != "\"") { continue }
+        w.raw.push(part.clone())
+        w.low.push(low)
+    }
+    w
+}
+
+fn Words.len(w: Words) -> u64 { w.low.len() }
+
+fn Words.part(w: Words, from: u64, to: u64) -> Words { if from >= to { Words { raw: [], low: [] } } else { Words { raw: w.raw.slice(from, to), low: w.low.slice(from, to) } } }
+
+fn Words.after(w: Words, from: u64) -> Words { w.part(from, w.len()) }
+
+fn Words.text(w: Words) -> str { std.text.join(w.low, " ") }
+
+/// How many words of this phrase are at the start, or 0 if it is not there.
+fn Words.starts(w: Words, phrase: str) -> u64 {
+    let p = phrase.split(" ")
+    if p.len() > w.len() { return 0 }
+    for i in 0..p.len() { if w.low[i] != p[i] { return 0 } }
+    p.len()
+}
+
+fn Words.ends(w: Words, phrase: str) -> u64 {
+    let p = phrase.split(" ")
+    if p.len() > w.len() { return 0 }
+    for i in 0..p.len() { if w.low[w.len() - p.len() + i] != p[i] { return 0 } }
+    p.len()
+}
+
+fn starts_any(w: Words, phrases: str) -> u64 {
+    let best: u64 = 0
+    for p in phrases.split(",") { best = std.num.max(best, w.starts(p)) }
+    best
+}
+
+fn ends_any(w: Words, phrases: str) -> u64 {
+    let best: u64 = 0
+    for p in phrases.split(",") { best = std.num.max(best, w.ends(p)) }
+    best
+}
+
+fn is_one_of(word: str, list: str) -> bool { list.split(",").contains(word) }
+
+const POLITE: str = "hey,ok,okay,so,now,please,um,uh,well,alright,and,then,also,can you,could you,would you,will you,just,go ahead and,blood drive,i want you to,i need you to,i would like you to,id like you to,i want to,i would like to,id like to,lets"
+const THANKS: str = "please,for me,thanks,thank you,right now"
+const CORRECTS: str = "no,nope,wait,sorry,i mean,i meant,actually,i said,not that,instead,rather"
+
+fn without_polite(w: Words) -> Words {
+    let from: u64 = 0
+    while true {
+        let n = starts_any(w.after(from), POLITE)
+        if n == 0 || from + n >= w.len() { break }
+        from = from + n
+    }
+    w.after(from)
+}
+
+/// Speech to text often adds an s to the first word: "opens Safari".
+const HEARD_AS: str = "opens:open,closes:close,clicks:click,goes:go,selects:select,chooses:choose,presses:press,scrolls:scroll,searches:search,types:type,switches:switch,minimizes:minimize,launches:launch,quits:quit,enters:enter"
+
+fn as_command(w: Words) -> Words {
+    if w.len() < 2 { return w.part(0, w.len()) }
+    // How "in Safari" and "write a" are heard.
+    if w.low[0] == "insofar" { return as_command(Words { raw: ["in", "Safari"], low: ["in", "safari"] }.with(w.after(1))) }
+    if w.low[0] == "right" && is_one_of(w.low[1], "a,an,new,me,my") { return join_words("write", w.after(1)) }
+    for entry in HEARD_AS.split(",") {
+        let p = entry.split(":")
+        if w.low[0] == p[0] { return join_words(p[1], w.after(1)) }
+    }
+    w.part(0, w.len())
+}
+
+fn Words.with(w: Words, more: Words) -> Words {
+    let out = w.part(0, w.len())
+    for i in 0..more.len() { out.raw.push(more.raw[i].clone()); out.low.push(more.low[i].clone()) }
+    out
+}
+
+fn without_thanks(w: Words) -> Words {
+    let to = w.len()
+    while true {
+        let n = ends_any(w.part(0, to), THANKS)
+        if n == 0 || n >= to { break }
+        to = to - n
+    }
+    w.part(0, to)
+}
+
+/// The commands in a request, or none if any part of it is something else.
+/// `apps` has the names of the installed apps.
+fn read_commands(request: str, before: str, apps: Vec<str>) -> Option<Vec<Command>> {
+    let w = as_command(without_polite(split_words(request)))
+    let corrects: u64 = 0
+    while !before.is_empty() {
+        let n = starts_any(w.after(corrects), CORRECTS)
+        if n == 0 || corrects + n >= w.len() { break }
+        corrects = corrects + n
+    }
+    if corrects > 0 {
+        let rest = without_thanks(without_polite(w.after(corrects)))
+        // "No, in Chrome" is the last request again, in another app.
+        let name = rest.after(starts_any(rest, "in,with,use,using,on,open,do it in,do that in,try"))
+        let last = read_commands(before, "", apps)
+        if find_app(name, apps) is .Some(app) {
+            let .Some(old) = last else { return .None }
+            let first = old[0]
+            let what = if first.what is .Open { .. } { What.Open { app: app.clone() } } else { first.what.clone() }
+            let new: Vec<Command> = [Command { app: if what is .Open { .. } { .None } else { .Some(app) }, what: what, text: first.text.clone() }]
+            for c in old.slice(1, old.len()) { new.push(c.clone()) }
+            return .Some(new)
+        }
+        let there = address(rest)
+        if there.is_none() { there = undotted(rest) }
+        if there is .Some(url) && last is .Some(old) && old.len() == 1 && old[0].what is .Go { .. } {
+            return .Some([Command { what: What.Go { url: url, shown: rest.text() }, ..old[0].clone() }])
+        }
+        w = rest
+    }
+    // "Safari, new email".
+    if w.len() > 1 && find_app(w.part(0, 1), apps).is_some() && read_what(w.after(1), apps) is .Some(what) && what is .Menu { .. } { w = join_words("in", w) }
+    // "A little more" after "scroll down".
+    if corrects == 0 && !before.is_empty() && is_one_of(w.text(), REPEATS) && read_commands(before, "", apps) is .Some(last) && last.all({ c => c.what is .Keys { .. } || c.what is .Mac { .. } }) {
+        if w.text().ends_with("more") && last.len() == 1 && last[0].what is .Keys { keys, .. } {
+            if is_one_of(keys, "pagedown,down") { return .Some([Command { what: What.Keys { keys: "down", times: 6 }, ..last[0].clone() }]) }
+            if is_one_of(keys, "pageup,up") { return .Some([Command { what: What.Keys { keys: "up", times: 6 }, ..last[0].clone() }]) }
+        }
+        return .Some(last.map({ c => c.clone() }))
+    }
+    let .Some(all) = read_all(w, apps) else { return read_short(w, apps) }
+    // "Enter gmail.com and press enter": the address needs no Return, and in the new page it could press anything.
+    if all.len() == 2 && all[0].what is .Go { .. } && all[1].what is .Keys { keys, .. } && keys == "return" { return .Some([all[0].clone()]) }
+    .Some(all)
+}
+
+/// What can stand alone after "first" or "third". People leave out "open" when they look at a list.
+const LISTED: str = "email,mail,message,link,result,video,row,file,item,tab,picture,photo,image"
+
+/// "First email", "the third link in Safari" or "gmail com": only the thing, without a verb. The whole sentence must be that, because an open
+/// microphone hears other talk too.
+fn read_short(w: Words, apps: Vec<str>) -> Option<Vec<Command>> {
+    let rest = w.after(w.starts("the"))
+    if rest.len() > 1 && ordinal(rest.low[0]).is_some() && is_one_of(rest.low[1], LISTED) {
+        let place = rest.after(2)
+        if place.len() == 0 || is_one_of(place.text(), LIST_PLACES) || (is_one_of(place.low[0], "in,on") && find_app(place.after(1), apps).is_some()) { return read_all(join_words("open", join_words("the", rest)), apps) }
+    }
+    // An address with its dot was read before this. Other ends than "com" are words too, as in "safety net".
+    if w.len() == 0 || w.len() > 3 || !w.low[w.len() - 1].ends_with("com") { return .None }
+    if undotted(w) is .Some(u) { .Some([plain_step(What.Go { url: u, shown: w.text() }, w.text())]) } else { .None }
+}
+
+/// The last command again.
+const REPEATS: str = "again,do it again,do that again,once more,one more time,more,a little more,a bit more,a little bit more,some more,keep going,keep scrolling,continue scrolling,go on"
+
+/// Folders in the Go menu of the Finder.
+const FOLDERS: str = "downloads,documents,desktop,home,applications,utilities,recents"
+
+/// Requests that need more than one step. None if it is not one of these.
+fn read_steps(w: Words, apps: Vec<str>) -> Option<Vec<Command>> {
+    let text = std.text.join(w.raw, " ")
+    let short = split_words(std.text.join(w.low.filter({ x => !is_one_of(x, LEFT_OUT) }).map({ x => x.clone() }), " "))
+    for entry in CHAINS.split("\n") {
+        let parts = entry.split("|")
+        if is_one_of(short.text(), parts[1]) { return .Some(parts[0].split(";").map({ k => plain_step(What.Keys { keys: k.clone(), times: 1 }, text) })) }
+    }
+    let n = starts_any(short, "open,open up,show,show me,go to")
+    let folder = short.part(n, short.len() - ends_any(short, "folder,directory"))
+    let sure = short.ends("folder") > 0 || short.ends("directory") > 0 || is_one_of(folder.text(), "downloads,documents")
+    if n > 0 && sure && is_one_of(folder.text(), FOLDERS) { return .Some([plain_step(What.Open { app: "Finder" }, text), plain_step(What.Menu { names: "Go>${folder.text()}" }, text)]) }
+    let from = starts_any(short, "put,place,arrange,show,open,tile")
+    let to = short.len() - ends_any(short, "side by side,next to each other,beside each other")
+    if from > 0 && to < short.len() {
+        for i in from + 1..to {
+            if short.low[i] != "and" { continue }
+            if find_app(short.part(from, i), apps) is .Some(a) && find_app(short.part(i + 1, to), apps) is .Some(b) {
+                return .Some([plain_step(What.Open { app: a }, text), plain_step(What.Menu { names: "Window>Left" }, text), plain_step(What.Open { app: b }, text), plain_step(What.Menu { names: "Window>Right" }, text)])
+            }
+        }
+    }
+    .None
+}
+
+fn plain_step(what: What, text: str) -> Command { Command { app: .None, what: what.clone(), text: text.clone() } }
+
+fn read_all(words: Words, apps: Vec<str>) -> Option<Vec<Command>> {
+    let w = without_polite(words)
+    if w.len() == 0 || w.len() > 200 { return .None }
+    if read_steps(without_thanks(w), apps) is .Some(all) { return .Some(all) }
+    // At each "and", "then" or comma, both sides must be commands. "Type salt and pepper" has only one.
+    for i in 1..w.len() {
+        let joint = w.low[i] == "and" || w.low[i] == "then"
+        if !joint && !w.raw[i - 1].ends_with(",") { continue }
+        let .Some(first) = one(w.part(0, i), apps) else { continue }
+        let rest = w.after(if joint { i + 1 } else { i })
+        if first.what is .Type { .. } && !goes_on(rest, apps) { continue }
+        if read_all(rest, apps) is .Some(others) {
+            let all: Vec<Command> = [move first]
+            for o in others { all.push(o.clone()) }
+            // "Go to YouTube and search for jazz" is a search there. On a site that this doesn't know, the model must find the field.
+            if all[0].what is .Go { shown, .. } && all[1].what is .Search { words: about, site: "" } {
+                if search_url(about, shown).is_none() || site_line(shown).is_none() { return .None }
+                all[1].what = What.Search { words: about.clone(), site: shown.clone() }
+            }
+            return .Some(all)
+        }
+    }
+    let .Some(only) = one(w, apps) else { return .None }
+    .Some([only])
+}
+
+/// The way to a web page at the start of a longer request, and the rest of it for the model.
+fn read_lead(request: str, before: str, apps: Vec<str>) -> Option<(Vec<Command>, str)> {
+    let w = without_polite(split_words(request))
+    if !before.is_empty() && starts_any(w, CORRECTS) > 0 { return .None }
+    let found: Option<(Vec<Command>, str)> = .None
+    for i in 1..w.len() {
+        let joint = w.low[i] == "and" || w.low[i] == "then"
+        if !joint && !", . ; !".split(" ").any({ end => w.raw[i - 1].ends_with(end) }) { continue }
+        let .Some(all) = read_all(w.part(0, i), apps) else { continue }
+        if !all.all({ c => c.what is .Go { .. } || c.what is .Open { .. } || c.what is .Keys { .. } }) || !all.any({ c => c.what is .Go { .. } }) { continue }
+        let rest = w.after(if joint { i + 1 } else { i })
+        if rest.len() > 0 { found = .Some((all, std.text.join(rest.raw, " "))) }
+    }
+    found
+}
+
+/// True if words after a text to type are a new command, and not more text.
+fn goes_on(words: Words, apps: Vec<str>) -> bool {
+    let w = without_polite(words)
+    let .Some(c) = one(w, apps) else { return false }
+    match c.what { .Keys { .. } | .Go { .. } | .Open { .. } | .Number { .. } => true, .Click { .. } => w.low[0] == "click" || w.low[0] == "tap", .Type { .. } => w.low[0] == "type" && c.what is .Type { field: .Some(_), .. }, _ => false }
+}
+
+fn one(words: Words, apps: Vec<str>) -> Option<Command> {
+    let w = without_thanks(without_polite(words))
+    if w.len() == 0 { return .None }
+    let text = std.text.join(w.raw, " ")
+    if read_what(w, apps) is .Some(what) && !(what is .Click { .. }) && !(what is .Type { field: .None, .. }) && !(what is .Search { .. }) { return .Some(Command { app: .None, what: what, text: text }) }
+    // "Safari, go to gmail.com", also without the comma.
+    for i in 1..w.len() {
+        if i > 4 { break }
+        if find_app(w.part(0, i), apps) is .Some(app) && read_what(w.after(i), apps) is .Some(what) && (w.raw[i - 1].ends_with(",") || what is .Go { .. }) { return .Some(Command { app: .Some(app), what: what, text: text }) }
+    }
+    // "In Chrome, go to gmail.com" and "go to gmail.com in Chrome".
+    if w.starts("in") + w.starts("using") > 0 {
+        for i in 2..w.len() {
+            if find_app(w.part(1, i), apps) is .Some(app) && (i + 1 == w.len() || find_app(w.part(1, i + 1), apps).is_none()) {
+                let rest = without_polite(w.after(i))
+                let .Some(what) = read_what(rest, apps) else { return .None }
+                return .Some(Command { app: .Some(app), what: what, text: text })
+            }
+        }
+        return .None
+    }
+    for i in 1..w.len() {
+        if !is_one_of(w.low[i], "in,on,with,using") { continue }
+        let name = w.after(i + 1)
+        let app = if is_one_of(name.text(), "browser,the browser,my browser") { Option<str>.Some(BROWSER) } else { find_app(name, apps) }
+        if app is .Some(a) {
+            let .Some(what) = read_what(w.part(0, i), apps) else { return .None }
+            return .Some(Command { app: .Some(a), what: what, text: text })
+        }
+    }
+    let .Some(what) = read_what(w, apps) else { return .None }
+    .Some(Command { app: .None, what: what, text: text })
+}
+
+/// Stands for the browser in front, or else the user's own.
+const BROWSER: str = "*browser*"
+
+/// The one installed app with this name. "Chrome" is Google Chrome, and "word" Microsoft Word.
+fn find_app(words: Words, apps: Vec<str>) -> Option<str> {
+    let w = words.after(starts_any(words, "the,my,app"))
+    w = w.part(0, w.len() - ends_any(w, "app,application"))
+    if w.len() == 0 || w.len() > 5 { return .None }
+    let said = std.text.join(w.low, "")
+    if said == "vscode" { said = "visualstudiocode" }
+    for a in apps { if compact(a) == said { return .Some(a.clone()) } }
+    if said.len() < 4 { return .None }
+    let maker = apps.filter({ a => { let p = split_words(a).low; p.len() > 1 && std.text.join(p.slice(1, p.len()), "") == said } })
+    if maker.len() == 1 { return .Some(maker[0].clone()) }
+    .None
+}
+
+/// The words of a name in one piece, because speech to text also writes "text edit".
+fn compact(name: str) -> str { std.text.join(split_words(name.replace("-", " ").replace(".", " ")).low, "") }
+
+const CLICKS: str = "click on,click,tap on,tap,select,choose,pick,press on,press,push,hit"
+const LEFT_OUT: str = "the,this,that,my,a,an,current,it"
+
+fn read_what(w: Words, apps: Vec<str>) -> Option<What> {
+    if w.len() == 0 { return .None }
+    let plain = std.text.join(w.low.filter({ x => !is_one_of(x, LEFT_OUT) }).map({ x => x.clone() }), " ")
+    if is_one_of(plain, "show numbers,show me numbers,numbers,number everything,show labels") { return .Some(What.Numbers { on: true }) }
+    if is_one_of(plain, "hide numbers,remove numbers,hide labels,no numbers") { return .Some(What.Numbers { on: false }) }
+    if is_one_of(w.text(), "forward this,forward it,forward that") { return .Some(What.Menu { names: "Forward" }) }
+    for entry in PHRASES.split("\n") {
+        let parts = entry.split("|")
+        if is_one_of(plain, parts[1]) { return .Some(What.Keys { keys: parts[0].clone(), times: 1 }) }
+    }
+    for entry in MAC.split("\n") {
+        let parts = entry.split("|")
+        if is_one_of(plain, parts[1]) { return .Some(What.Mac { name: parts[0].clone() }) }
+    }
+    let n = starts_any(w, "set the volume to,set volume to,turn the volume to,turn the volume up to,turn the volume down to,volume to,put the volume at,volume at,volume")
+    if n > 0 {
+        let more = w.part(n, w.len() - ends_any(w, "percent,%"))
+        if number_in(split_words(more.text().replace("%", ""))) is .Some(level) && level <= 100 { return .Some(What.Mac { name: "volume $level" }) }
+    }
+    for entry in MENUS.split("\n") {
+        let parts = entry.split("|")
+        if is_one_of(plain, parts[1]) { return .Some(What.Menu { names: parts[0].clone() }) }
+    }
+    for entry in NEW_PAGES.split("\n") {
+        let parts = entry.split("|")
+        if is_one_of(plain, parts[1]) { return .Some(What.Go { url: "https://${parts[0]}", shown: parts[0].clone() }) }
+    }
+    if plain == "close window" { return .Some(What.CloseWindow) }
+    if is_one_of(plain, "close app,quit app,quit") { return .Some(What.Close { app: .None }) }
+    if tab_number(plain) is .Some(n) { return .Some(What.Keys { keys: "command $n", times: 1 }) }
+    if read_scroll(w) is .Some(s) { return .Some(s) }
+    if read_type(w, apps) is .Some(t) { return .Some(t) }
+    if read_go(w, apps) is .Some(g) { return .Some(g) }
+    if read_search(w) is .Some(s) { return .Some(s) }
+    if read_keys(w) is .Some(k) { return .Some(k) }
+    read_click(w)
+}
+
+/// Keys, and the phrases that mean them, without "the", "this" and the like.
+const PHRASES: str = "command l|click address bar,click on address bar,click in address bar,click url bar,click on url bar,click in url bar,select address bar,select url bar,focus address bar,focus url bar,go to address bar,go to url bar,address bar,url bar
+command t|new tab,open new tab,open tab,make new tab,add new tab
+command w|close tab
+shift command t|reopen tab,reopen closed tab,reopen last tab,open closed tab again,bring back tab,undo close tab
+control tab|next tab,go to next tab,switch to next tab
+shift control tab|previous tab,go to previous tab,switch to previous tab,go back tab
+command 9|last tab,go to last tab
+command [|go back,back,go back page,previous page,go to previous page,go back one page
+command ]|go forward,forward,go forward page,go forward one page
+command r|reload,refresh,reload page,refresh page,reload tab
+command n|new window,open new window
+command c|copy,copy selection,copy text
+command v|paste,paste here
+command x|cut,cut selection
+command z|undo,undo last change
+shift command z|redo
+command a|select all,select everything,select all text
+command s|save,save file,save document,save changes
+command f|find on page,open find
+command p|print,print page,print document
+command =|zoom in,make bigger
+command -|zoom out,make smaller
+command 0|actual size,reset zoom
+command m|minimise,minimize,minimize window,minimise window
+command h|hide,hide app,hide window
+control command f|full screen,go full screen,enter full screen,exit full screen,leave full screen,make full screen,make window full screen
+command b|bold,make bold,bold selection,bold text,bold selected text
+command i|italic,make italic,italicize,italicize selection,italicize text
+command u|underline,underline selection,underline text
+option shift command v|paste without formatting,paste as plain text,paste plain text
+escape|stop loading,cancel,dismiss
+command n|new document,new file
+command left|start of line,go to start of line,beginning of line,go to beginning of line
+command right|end of line,go to end of line
+command up|go to start,go to beginning,go to start of document,start of document
+command down|go to end,go to end of document,end of document
+shift command right|select to end of line
+shift command left|select to start of line
+option shift left|select previous word,select last word
+option shift right|select next word
+shift return|new line,next line
+delete|delete,backspace
+option delete|delete last word,delete previous word"
+
+/// Several keys one after the other, for what has no key of its own.
+const CHAINS: str = "command left;shift command right|select line
+command left;shift command right;delete|delete line
+shift return;shift return|new paragraph,next paragraph"
+
+/// Google's own addresses for a new file.
+const NEW_PAGES: str = "docs.new|open new google doc,new google doc,create new google doc,make new google doc,start new google doc
+sheets.new|open new google sheet,new google sheet,create new google sheet,make new google sheet,start new google sheet
+slides.new|open new google slides,new google slides,create new google slides,open new google presentation,new google presentation
+cal.new|new calendar event,create calendar event,new google calendar event"
+
+/// Things of the Mac itself.
+const MAC: str = "volume-up|volume up,turn volume up,turn up volume,turn up,louder,make louder,raise volume,increase volume,turn sound up
+volume-down|volume down,turn volume down,turn down volume,turn down,quieter,softer,make quieter,lower volume,decrease volume,turn sound down
+volume 100|full volume,maximum volume,max volume
+mute|mute,mute sound,mute volume,mute mac,mute computer,turn sound off,turn off sound,silence
+unmute|unmute,unmute sound,unmute mac,turn sound on,turn on sound,turn sound back on
+play-pause|play,pause,play music,pause music,resume music,resume,stop music,play song,pause song,play video,pause video,pause playback,resume playback,unpause
+next-track|next song,next track,skip song,skip track,play next song,play next track
+previous-track|previous song,previous track,last song,go back song,play previous song,play last song
+brightness-up|brightness up,turn brightness up,turn up brightness,brighter,make screen brighter,increase brightness
+brightness-down|brightness down,turn brightness down,turn down brightness,dimmer,dim screen,make screen darker,decrease brightness
+lock|lock screen,lock mac,lock computer
+screenshot|take screenshot,screenshot,take picture of screen,capture screen
+spotlight|open spotlight,spotlight,show spotlight
+mission-control|mission control,open mission control,show mission control,show all windows,show all my windows
+desktop|show desktop,go to desktop
+app-windows|show windows of app,app expose
+app-before|switch apps,switch app,go back to last app,go to last app,go back to previous app,previous app,last app,switch back,go to previous app
+browser|open browser,open web browser,open up browser,start browser
+battery|what is battery level,what's my battery level,battery level,how much battery is left,how much battery do i have,what's battery level,battery
+time|what time is,what time is now,what's time,what is time,tell me time
+date|what's date,what is date,what is today's date,what's today's date,what day is,what day is today"
+
+/// Menu items and buttons, by what people call them. macOS puts the window places in the Window menu of every app since version 15.
+const MENUS: str = "Window>Left|put window on left,put window left,move window left,move window to left,move window to left half,snap window left,snap window to left,window left,left half
+Window>Right|put window on right,put window right,move window right,move window to right,move window to right half,snap window right,snap window to right,window right,right half
+Window>Top|put window on top,move window to top,move window to top half,top half
+Window>Bottom|put window on bottom,move window to bottom,move window to bottom half,bottom half
+Window>Fill,Window>Zoom|maximize window,maximise window,maximize,maximise,fill screen,make window bigger,make window big,make window fill screen
+Window>Center,Window>Centre|center window,centre window,center,put window in middle,put window in center
+Window>Return to Previous Size|put window back,restore window size,make window smaller
+Duplicate Tab,Duplicate|duplicate tab
+Pin Tab,Pin|pin tab
+Unpin Tab,Unpin|unpin tab
+Mute Site,Mute Tab,Mute This Tab|mute tab
+New Incognito Window,New Private Window,New InPrivate Window|new private window,new incognito window,open new private window,open new incognito window,open private window,open incognito window,private window,incognito window
+Bookmark This Tab,Add Bookmark,Add Bookmark for This Page|bookmark page,bookmark tab,bookmark,add bookmark
+Show Full History,Show All History|show history,show full history,open history,history
+New Message,Compose,New Mail,New Email|new email,new message,new mail,new one,compose,compose email,write email,start email,write new one,write new email,write new message,write new mail,start new one,start new email,start new message,start new mail,open new email,open new message,open new mail,make new one,make new email,make new message,create new email,create new message,compose new one,compose new email,compose new message
+New Note|new note,make new note,create new note
+New Folder|new folder,make new folder,create new folder
+Back to Inbox,Back to Search Results,Back to Search results|close email,closed email,close mail,close message,back to list
+Reply|reply,reply to email,reply to message
+Reply All,Reply to all|reply all,reply to all,reply to everyone
+Next,Next Page|next page,go to next page
+Forward|forward email,forward message,forward mail"
+
+fn tab_number(plain: str) -> Option<u64> {
+    let w = split_words(plain)
+    let from = starts_any(w, "go to,switch to,open,select")
+    let rest = w.after(from)
+    if rest.len() != 2 { return .None }
+    let n = if rest.low[0] == "tab" { number_in(rest.after(1)) } else if rest.low[1] == "tab" { ordinal(rest.low[0]) } else { Option<u64>.None }
+    if n is .Some(x) && x >= 1 && x <= 8 { .Some(x) } else { .None }
+}
+
+fn read_scroll(w: Words) -> Option<What> {
+    if is_one_of(w.text(), "scroll left,scroll right") { return .Some(What.Keys { keys: w.low[1].clone(), times: 6 }) }
+    let text = w.text().replace("scroll all the way ", "scroll to ").replace("scroll to up", "scroll to top").replace("scroll to down", "scroll to bottom").replace(" the ", " ")
+    if is_one_of(text, "scroll to top,go to top,go to top of page,scroll to top of page,back to top,jump to top") { return .Some(What.Keys { keys: "home", times: 1 }) }
+    if is_one_of(text, "scroll to bottom,go to bottom,go to bottom of page,scroll to bottom of page,scroll to end,jump to bottom") { return .Some(What.Keys { keys: "end", times: 1 }) }
+    let n = starts_any(w, "scroll,page,keep scrolling,scroll the page,scroll page")
+    if n == 0 || n >= w.len() { return .None }
+    let down = w.low[n] == "down"
+    if !down && w.low[n] != "up" { return .None }
+    let rest = w.after(n + 1)
+    let more = rest.text()
+    if is_one_of(more, "a bit,a little,a little bit,slightly") { return .Some(What.Keys { keys: if down { "down" } else { "up" }, times: 6 }) }
+    if is_one_of(more, ",more,again,the page,a page,one page") { return .Some(What.Keys { keys: if down { "pagedown" } else { "pageup" }, times: 1 }) }
+    if is_one_of(more, "half a page,half page,half a screen") { return .Some(What.Keys { keys: if down { "down" } else { "up" }, times: 10 }) }
+    if is_one_of(more, "a lot,far,much more") { return .Some(What.Keys { keys: if down { "pagedown" } else { "pageup" }, times: 3 }) }
+    let count = rest.part(0, rest.len() - ends_any(rest, "times,pages"))
+    if times_of(count) is .Some(t) { return .Some(What.Keys { keys: if down { "pagedown" } else { "pageup" }, times: t }) }
+    .None
+}
+
+/// "Twice", or a number up to 20.
+fn times_of(w: Words) -> Option<u64> {
+    if w.text() == "once" { return .Some(1) }
+    if w.text() == "twice" { return .Some(2) }
+    let .Some(n) = number_in(w) else { return .None }
+    if n >= 1 && n <= 20 { .Some(n) } else { .None }
+}
+
+const URL_PLACES: str = "in the url bar,in the url field,in the url,in the address bar,in the address field,into the address bar,into the url bar,into the url,in url bar,in address bar,in the browser bar,in the browser"
+
+fn read_type(w: Words, apps: Vec<str>) -> Option<What> {
+    let verb = starts_any(w, "type in,type,dictate,enter,put,fill in,write,input")
+    if verb == 0 || verb >= w.len() { return .None }
+    let first = w.low[0]
+    let rest = w.after(verb)
+    // An address with its place. "Type" can also stand after it, as in "enter gmail.com in the URL bar and press Return".
+    let place = ends_any(rest, URL_PLACES)
+    if place > 0 {
+        let what = rest.part(0, rest.len() - place)
+        if address(what) is .Some(url) { return .Some(What.Go { url: url, shown: what.text() }) }
+        if undotted(what) is .Some(url) { return .Some(What.Go { url: url, shown: what.text() }) }
+        if site(what.text()) is .Some(url) { return .Some(What.Go { url: url, shown: what.text() }) }
+        return if what.len() > 0 { .Some(What.Search { words: spoken_text(what), site: "" }) } else { .None }
+    }
+    // "Enter gmail.com" and "enter the URL gmail.com".
+    if first == "enter" {
+        let what = rest.after(starts_any(rest, "the url,the address,the web address,url,address"))
+        if address(what) is .Some(url) { return .Some(What.Go { url: url, shown: what.text() }) }
+    }
+    if first == "type" || first == "dictate" { rest = rest.after(starts_any(rest, "the words,the word,the text,the following")) }
+    if rest.len() == 0 { return .None }
+    // The field: "in the To field", "into the search box". Without such a word, only "type" and "enter" with a clear end count.
+    for i in 1..rest.len() {
+        let n = starts_any(rest.after(i), "in the,into the,in,into,in my")
+        if n == 0 { continue }
+        let name = rest.after(i + n)
+        let end = ends_any(name, "field,box,bar,line,text field,text box,input")
+        if end == 0 { continue }
+        let field = name.part(0, name.len() - end)
+        if field.len() == 0 || field.len() > 6 { continue }
+        return .Some(What.Type { text: spoken_text(rest.part(0, i)), field: .Some(field.text()) })
+    }
+    if first != "type" && first != "dictate" { return .None }
+    // "Type an email to Ann" asks for a text that is not there yet.
+    if starts_any(rest, "a,an,my,some,out") > 0 && rest.low[1..rest.len()].any({ x => is_one_of(x, "email,mail,message,letter,note,poem,summary,reply,answer,story,list,text,essay,report,paragraph,sentence") }) { return .None }
+    .Some(What.Type { text: spoken_text(rest), field: .None })
+}
+
+/// The words with their own signs and capitals. Speech to text ends every sentence with a period, so one at the end of a short text does not count.
+fn spoken_text(w: Words) -> str {
+    let text = std.text.join(w.raw, " ")
+    if text.len() > 2 && text.starts_with("\"") && text.ends_with("\"") { return text[1..text.len() - 1].clone() }
+    if text.ends_with(",") { return text[0..text.len() - 1].clone() }
+    if text.ends_with(".") && !text.ends_with("..") && !text[0..text.len() - 1].contains(". ") && !text.contains("? ") && !text.contains("! ") { return text[0..text.len() - 1].clone() }
+    text
+}
+
+const GOES: str = "go to,goto,go on,open up,open,visit,navigate to,take me to,bring up,pull up,load,show me,browse to,switch to,go back to,get me to,launch,start,activate"
+
+fn read_go(w: Words, apps: Vec<str>) -> Option<What> {
+    let n = starts_any(w, GOES)
+    let rest = w.after(n)
+    let to = rest.len() - ends_any(rest, "in a new tab,in new tab,in another tab,in a new window,in this window,in this tab,here")
+    let what = rest.part(0, to)
+    what = what.after(starts_any(what, "the website,the web site,the page,the site,the url,the address,website,url"))
+    what = what.part(0, what.len() - ends_any(what, "website,web site,site,webpage,web page"))
+    if what.len() == 0 { return .None }
+    // An address alone is clear enough.
+    if address(what) is .Some(url) { return .Some(What.Go { url: url, shown: what.text() }) }
+    if n == 0 {
+        if starts_any(w, "close,quit,exit") == 1 && find_app(w.after(1), apps) is .Some(app) { return .Some(What.Close { app: .Some(app) }) }
+        return .None
+    }
+    if undotted(what) is .Some(url) { return .Some(What.Go { url: url, shown: what.text() }) }
+    let verb = w.part(0, n).text()
+    let there = is_one_of(verb, "go to,goto,go on,visit,navigate to,take me to,browse to,load,get me to")
+    // "Go to YouTube" is the site, and "open Slack" is the app if it is installed.
+    if !there { if find_app(what, apps) is .Some(app) { return .Some(What.Open { app: app }) } }
+    if site(what.text()) is .Some(url) && !is_one_of(verb, "switch to,start,launch,activate") { return .Some(What.Go { url: url, shown: what.text() }) }
+    if there { if find_app(what, apps) is .Some(app) { return .Some(What.Open { app: app }) } }
+    // "Open the first email" and "go to Settings" can mean something in the window.
+    if is_one_of(verb, "open,go to") && what.len() <= 6 && !what.low.any({ x => is_one_of(x, "and,then,with") }) && read_click(join_words("click", what)) is .Some(.Click { name, kind, at, .. }) {
+        return .Some(What.Click { name: name.clone(), kind: kind.clone(), at: at, sure: false, clear: !kind.is_empty() })
+    }
+    .None
+}
+
+fn join_words(first: str, w: Words) -> Words {
+    let out = Words { raw: [first.clone()], low: [first.clone()] }
+    for i in 0..w.len() { out.raw.push(w.raw[i].clone()); out.low.push(w.low[i].clone()) }
+    out
+}
+
+/// The ends of web addresses that people say. Two letters are a country.
+const ENDS: str = "com,org,net,edu,gov,mil,int,info,biz,app,dev,cloud,shop,store,online,site,tech,blog,news,live,life,world,today,space,design,studio,agency,email,xyz,link,page,wiki,art,film,music,video,games,health,museum,travel,academy,company,global,social,tools,example"
+
+/// Speech to text often leaves the dot out: "gmail com", "gmail dotcom" and "gmailcom". Only a word such as "go to" makes this clear.
+fn undotted(w: Words) -> Option<str> {
+    if w.len() == 0 || w.len() > 5 || w.low.any({ x => x.contains(".") || x.contains("@") || is_one_of(x, "dot,point,and,then,the,in,on") }) { return .None }
+    let last = w.low[w.len() - 1]
+    let before = std.text.join(w.part(0, w.len() - 1).low, "")
+    if w.len() == 1 {
+        // "Telecom" is a word, so one word needs a known site before the "com".
+        let name = if last.ends_with("dotcom") { last[0..last.len() - 6].clone() } else if last.ends_with("com") { last[0..last.len() - 3].clone() } else { "" }
+        return if site_line(name).is_some() || (last.ends_with("dotcom") && !name.is_empty()) { url_of("https", "$name.com", "$name.com") } else { .None }
+    }
+    let end = if is_one_of(last, "dotcom,dot-com") { "com" } else { last.clone() }
+    if !is_one_of(end, "com,org,net,edu,gov") || !std.bytes.of_str(before).all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' }) { return .None }
+    url_of("https", "$before.$end", "$before.$end")
+}
+
+/// The address in these words: "gmail.com", "gmail dot com", "github.com slash blood" or "https://…". None if it is anything else.
+fn address(w: Words) -> Option<str> {
+    // "Robin at example dot com" is a mail address.
+    if w.len() == 0 || (w.len() > 1 && w.low.contains("at")) { return .None }
+    let given = std.text.trim_matches(w.raw[0], ",;\"“”'()")
+    given = if given.ends_with(".") || given.ends_with("?") || given.ends_with("!") { given[0..given.len() - 1].clone() } else { given.clone() }
+    let small = std.text.lower(given)
+    // A usual mishearing.
+    if small == "g-mail.com" { given = "gmail.com" }
+    if w.len() == 1 && (small.starts_with("https://") || small.starts_with("http://")) { return if control.url_problem(given).is_none() { .Some(given) } else { .None } }
+    let text = ""
+    // True if the next word belongs to what is there.
+    let glue = true
+    for i in 0..w.len() {
+        let x = w.low[i]
+        let sign = match x { "dot" | "point" => ".", "slash" => "/", "dash" | "hyphen" => "-", "underscore" => "_", _ => "" }
+        if !sign.is_empty() && !text.is_empty() { text.push(sign); glue = true; continue }
+        // "New york times dot com" is one name.
+        if !glue && !w.low[i..w.len()].any({ y => y == "dot" || y == "point" }) { return .None }
+        text.push(if w.len() == 1 { given } else { x })
+        glue = x.ends_with(".") || x.ends_with("/")
+    }
+    if text.contains("@") || text.contains(" ") { return .None }
+    let host = std.text.lower(text.split("/")[0])
+    let labels = host.split(":")[0].split(".")
+    if labels.len() < 2 { return if host.starts_with("localhost:") { url_of("http", text, host) } else { .None } }
+    let end = labels[labels.len() - 1]
+    let letters = std.bytes.of_str(end).all({ b => b >= 'a' && b <= 'z' })
+    if !letters || !(end.len() == 2 || is_one_of(end, ENDS)) { return .None }
+    // "Etc." and "a.m" are no hosts.
+    if labels.any({ l => l.is_empty() || l.starts_with("-") || !std.bytes.of_str(l).all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' }) }) || (labels.len() == 2 && labels[0].len() == 1 && end.len() == 2 && end != "co" && end != "ai") { return .None }
+    url_of("https", text, host)
+}
+
+fn url_of(scheme: str, text: str, host: str) -> Option<str> {
+    let url = "$scheme://$host${text[host.len()..text.len()]}"
+    if control.url_problem(url).is_none() { .Some(url) } else { .None }
+}
+
+/// Sites that people name without the end. After the second sign comes how to search there, with "+" for the words.
+const SITES: str = "gmail,google mail|https://mail.google.com/|https://mail.google.com/mail/u/0/#search/+
+google|https://www.google.com/|https://www.google.com/search?q=+
+youtube,you tube|https://www.youtube.com/|https://www.youtube.com/results?search_query=+
+google maps|https://www.google.com/maps|https://www.google.com/maps/search/+
+google drive|https://drive.google.com/|https://drive.google.com/drive/search?q=+
+google docs|https://docs.google.com/document/|
+google sheets|https://docs.google.com/spreadsheets/|
+google slides|https://docs.google.com/presentation/|
+google calendar|https://calendar.google.com/|
+google photos|https://photos.google.com/|https://photos.google.com/search/+
+google translate|https://translate.google.com/|
+google images|https://images.google.com/|https://www.google.com/search?tbm=isch&q=+
+google news|https://news.google.com/|https://news.google.com/search?q=+
+bing|https://www.bing.com/|https://www.bing.com/search?q=+
+duckduckgo,duck duck go|https://duckduckgo.com/|https://duckduckgo.com/?q=+
+wikipedia|https://en.wikipedia.org/|https://en.wikipedia.org/w/index.php?search=+
+amazon|https://www.amazon.com/|https://www.amazon.com/s?k=+
+ebay|https://www.ebay.com/|https://www.ebay.com/sch/i.html?_nkw=+
+github,git hub|https://github.com/|https://github.com/search?q=+
+reddit|https://www.reddit.com/|https://www.reddit.com/search/?q=+
+facebook|https://www.facebook.com/|
+instagram|https://www.instagram.com/|
+linkedin,linked in|https://www.linkedin.com/|https://www.linkedin.com/search/results/all/?keywords=+
+twitter|https://x.com/|https://x.com/search?q=+
+tiktok,tik tok|https://www.tiktok.com/|https://www.tiktok.com/search?q=+
+pinterest|https://www.pinterest.com/|https://www.pinterest.com/search/pins/?q=+
+netflix|https://www.netflix.com/|https://www.netflix.com/search?q=+
+hulu|https://www.hulu.com/|
+imdb|https://www.imdb.com/|https://www.imdb.com/find/?q=+
+yahoo|https://www.yahoo.com/|https://search.yahoo.com/search?p=+
+yahoo mail|https://mail.yahoo.com/|
+outlook|https://outlook.live.com/mail/|
+icloud,i cloud|https://www.icloud.com/|
+chatgpt,chat gpt|https://chatgpt.com/|
+claude|https://claude.ai/|
+gemini|https://gemini.google.com/|
+hacker news|https://news.ycombinator.com/|https://hn.algolia.com/?q=+
+stack overflow|https://stackoverflow.com/|https://stackoverflow.com/search?q=+
+new york times,the new york times,nytimes,ny times|https://www.nytimes.com/|https://www.nytimes.com/search?query=+
+cnn|https://www.cnn.com/|
+bbc|https://www.bbc.com/|
+espn|https://www.espn.com/|
+zillow|https://www.zillow.com/|
+craigslist|https://www.craigslist.org/|
+paypal,pay pal|https://www.paypal.com/|
+canva|https://www.canva.com/|
+dropbox|https://www.dropbox.com/|
+notion|https://www.notion.so/|
+figma|https://www.figma.com/|"
+
+/// Loose words for a clear command. They only count while the user speaks to the Mac for sure.
+const LOOSELY: str = "scroll down|keep scrolling,keep going,scroll more,continue scrolling,scroll,go on,further down
+new tab|another tab,one more tab
+close tab|close this,close it,close that,close this one,close this page,close that page
+zoom in|make bigger,make text bigger,bigger,make larger,make text larger,larger,i cant read,i cant see text
+zoom out|make smaller,make text smaller,smaller"
+
+/// What a person says in passing while they work: "keep scrolling", "left, down, up", "bring up my notes", "I can't see that, make it bigger".
+fn read_loosely(request: str, browser: bool, apps: Vec<str>) -> Option<Vec<Command>> {
+    let w = as_command(without_thanks(without_polite(split_words(request))))
+    if w.len() == 0 { return .None }
+    let arrows = w.low.filter({ x => x != "and" && x != "then" }).map({ x => x.clone() })
+    if !arrows.is_empty() && arrows.len() <= 12 && arrows.all({ x => is_one_of(x, "left,right,up,down") }) { return .Some(arrows.map({ x => plain_step(What.Keys { keys: x.clone(), times: 1 }, x) })) }
+    let plain = std.text.join(w.low.filter({ x => !is_one_of(x, LEFT_OUT) && !is_one_of(x, "it,that,this") }).map({ x => x.clone() }), " ")
+    for line in LOOSELY.split("\n") {
+        let parts = line.split("|")
+        if is_one_of(w.text(), parts[1]) || (plain.len() > 0 && !plain.starts_with("close") && is_one_of(plain, parts[1])) { return read_commands(parts[0], "", apps) }
+    }
+    let n = starts_any(w, "open,open up,bring up,pull up,show,show me,let me see,let me look at,check,go to,see,read,look at,get")
+    let what = w.after(n)
+    if n > 0 && what.starts("my") == 1 {
+        // Gmail is a guess, but a web search for "email" helps nobody.
+        if is_one_of(what.text(), "my email,my emails,my mail,my mails,my inbox,my e-mail") { return read_commands(if browser { "go to gmail" } else { "open mail" }, "", apps) }
+        if find_app(what, apps) is .Some(app) { return .Some([plain_step(What.Open { app: app }, w.text())]) }
+    }
+    // The last part says what to do, and the first only why.
+    if is_one_of(w.low[0], "i,it,its,this,that,there,thats,theres") {
+        for i in 1..w.len() {
+            if !w.raw[i - 1].ends_with(",") && !w.raw[i - 1].ends_with(".") && w.low[i] != "so" { continue }
+            let rest = std.text.join(w.after(i).raw, " ")
+            let all = read_commands(rest, "", apps)
+            if all.is_none() { all = read_loosely(rest, browser, apps) }
+            if all is .Some(a) && !a.any({ c => c.what is .Click { .. } }) { return .Some(a.clone()) }
+        }
+    }
+    let changed = " ${std.text.join(w.raw, " ")} "
+    for pair in [("lose out of ", "lose "), ("lose this and ", "lose tab and "), ("lose it and ", "lose tab and "), ("lose that and ", "lose tab and ")] { changed = changed.replace(pair.0, pair.1) }
+    if std.text.trim(changed) == std.text.join(w.raw, " ") { .None } else { read_commands(std.text.trim(changed), "", apps) }
+}
+
+/// Words around an address that change nothing. Any other word, as in "what is gmail.com", leaves the request to the model.
+const AROUND: str = "a,an,the,to,in,into,on,at,of,for,me,my,i,id,is,it,its,and,then,now,so,ok,okay,um,uh,no,please,just,go,goto,going,open,up,enter,type,put,write,visit,load,navigate,browse,take,bring,pull,get,show,see,check,want,wanna,need,like,would,could,can,you,lets,let,said,meant,mean,try,use,website,web,site,page,webpage,url,address,bar,browser,safari,tab,field,box,line,new,press,hit,return,again,instead,there,here,over,sorry"
+
+/// "Enter the URL gmail.com", "I said gmail.com", "Safari, go to gmail.com": one address or site, and nothing else that means something.
+fn loose_address(request: str, apps: Vec<str>) -> Option<Vec<Command>> {
+    let w = split_words(request)
+    if w.len() == 0 || w.len() > 25 { return .None }
+    let browser: Option<str> = .None
+    let i: u64 = 0
+    let found: Option<What> = .None
+    while i < w.len() {
+        // The longest name first: "new york times" before "new".
+        let next: u64 = 0
+        for size in 1..7 {
+            let n = 7 - size
+            if i + n > w.len() || next > 0 { continue }
+            let part = w.part(i, i + n)
+            let named = if n < 4 { find_app(part, apps) } else { Option<str>.None }
+            if named is .Some(a) && is_browser_name(a) { browser = .Some(a); next = n; continue }
+            // "Go to example dot com": the words before an address are not a part of it.
+            let clean = !is_one_of(part.low[0], AROUND)
+            let url: Option<str> = if !clean { site(part.text()) } else if address(part) is .Some(u) { .Some(u) } else { undotted_or_site(part) }
+            if url is .Some(u) {
+                if found.is_some() { return .None }
+                found = .Some(What.Go { url: u, shown: part.text() })
+                next = n
+            }
+        }
+        if next == 0 { if !is_one_of(w.low[i], AROUND) { return .None }; next = 1 }
+        i = i + next
+    }
+    let .Some(what) = found else { return .None }
+    let all: Vec<Command> = []
+    if " ${w.text()} ".contains(" new tab ") { all.push(Command { app: browser.clone(), what: What.Keys { keys: "command t", times: 1 }, text: "new tab" }) }
+    all.push(Command { app: browser, what: move what, text: request.clone() })
+    .Some(all)
+}
+
+fn undotted_or_site(w: Words) -> Option<str> { if site(w.text()) is .Some(u) { .Some(u) } else { undotted(w) } }
+
+fn site_line(name: str) -> Option<Vec<str>> {
+    for line in SITES.split("\n") { let parts = line.split("|"); if is_one_of(name, parts[0]) { return .Some(parts) } }
+    .None
+}
+
+fn site(name: str) -> Option<str> { if site_line(name) is .Some(p) { .Some(p[1].clone()) } else { .None } }
+
+/// The address that searches for these words. Without a site, with Google.
+fn search_url(words: str, site: str) -> Option<str> {
+    let .Some(p) = site_line(if site.is_empty() { "google" } else { site }) else { return .None }
+    if p[2].is_empty() { return .None }
+    let coded = ""
+    let digits = std.bytes.of_str("0123456789ABCDEF")
+    for b in std.bytes.of_str(words) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' { coded.push_scalar(b.to_u32()) }
+        else { coded.push("%"); coded.push_scalar(digits[(b / 16).to_u64()].to_u32()); coded.push_scalar(digits[(b % 16).to_u64()].to_u32()) }
+    }
+    .Some(p[2].replace("+", coded))
+}
+
+fn read_search(w: Words) -> Option<What> {
+    if w.low[0] == "google" && w.len() > 1 { return .Some(What.Search { words: spoken_text(w.after(1)), site: "google" }) }
+    let n = starts_any(w, "search,search up,look up,look for,find")
+    if n == 0 || n >= w.len() { return .None }
+    let rest = w.after(n)
+    // "Search YouTube for cats".
+    for i in 1..rest.len() {
+        if rest.low[i] != "for" { continue }
+        let name = rest.part(starts_any(rest.part(0, i), "on,the,in"), i).text()
+        let where = if is_one_of(name, "web,internet,the web,online,net") { "google" } else { name }
+        if i + 1 < rest.len() && site_line(where).is_some() { return .Some(What.Search { words: spoken_text(rest.after(i + 1)), site: where }) }
+        break
+    }
+    let words = rest.after(rest.starts("for"))
+    if words.len() == 0 { return .None }
+    // "Search for cats on YouTube".
+    for i in 1..words.len() {
+        if !is_one_of(words.low[i], "on,in,with,using") { continue }
+        let name = words.after(i + 1).text()
+        let where = if is_one_of(name, "the web,the internet,google") { "google" } else { name }
+        if site_line(where).is_some() { return .Some(What.Search { words: spoken_text(words.part(0, i)), site: where }) }
+    }
+    if words.ends("online") == 1 && words.len() > 1 { return .Some(What.Search { words: spoken_text(words.part(0, words.len() - 1)), site: "google" }) }
+    // Mail, Finder and other apps have a search of their own, so this one counts in a browser only.
+    if w.low[0] == "search" { .Some(What.Search { words: spoken_text(words), site: "" }) } else { .None }
+}
+
+const KEY_WORDS: str = "return:return,enter:return,tab:tab,escape:escape,esc:escape,space:space,space bar:space,spacebar:space,delete:delete,backspace:delete,forward delete:forwarddelete,home:home,end:end,page up:pageup,page down:pagedown,up:up,down:down,left:left,right:right,up arrow:up,down arrow:down,left arrow:left,right arrow:right,arrow up:up,arrow down:down,arrow left:left,arrow right:right,plus:=,minus:-"
+
+/// "Press Return", "hit tab twice", "press command shift T".
+fn read_keys(w: Words) -> Option<What> {
+    let verb = starts_any(w, "press,hit,push")
+    let rest = w.after(verb + starts_any(w.after(verb), "the"))
+    let times: u64 = 1
+    for i in 1..rest.len() {
+        let t = rest.after(i)
+        let n = if t.ends("times") == 1 || t.len() == 1 { times_of(t.part(0, t.len() - t.ends("times"))) } else { Option<u64>.None }
+        if n is .Some(x) && (t.ends("times") == 1 || is_one_of(t.text(), "once,twice")) { times = x; rest = rest.part(0, i); break }
+    }
+    rest = rest.part(0, rest.len() - ends_any(rest, "key,keys,button"))
+    let held: Vec<str> = []
+    while rest.len() > 1 {
+        let m = match rest.low[0].replace("+", "") { "command" | "cmd" => "command", "control" | "ctrl" => "control", "option" | "alt" => "option", "shift" => "shift", _ => break }
+        if !held.contains(m) { held.push(m) }
+        rest = rest.after(1 + rest.after(1).starts("and"))
+    }
+    let name = rest.text()
+    let key: Option<str> = .None
+    for entry in KEY_WORDS.split(",") { let p = entry.split(":"); if p[0] == name { key = .Some(p[1].clone()) } }
+    if key.is_none() && !held.is_empty() {
+        if name.len() == 1 { key = .Some(name) } else if number_in(rest) is .Some(n) && n < 10 { key = .Some("$n") }
+    }
+    let .Some(k) = key else { return .None }
+    // Without "press", only a chord is clear.
+    if verb == 0 && held.is_empty() { return .None }
+    let all = "control,option,shift,command".split(",").filter({ m => held.contains(m) }).map({ m => m.clone() })
+    all.push(k)
+    .Some(What.Keys { keys: std.text.join(all, " "), times: times })
+}
+
+/// Words for what a control is, with the roles that can be meant.
+const KINDS: str = "link:AXLink,button:AXButton AXPopUpButton AXMenuButton,tab:AXRadioButton AXTab AXButton,checkbox:AXCheckBox,check box:AXCheckBox,box:AXCheckBox AXTextField,field:AXTextField AXTextArea AXComboBox,text field:AXTextField AXTextArea AXComboBox,row:AXRow,email:AXRow,message:AXRow,item:AXRow AXMenuItem AXLink,file:AXRow,menu:AXPopUpButton AXMenuButton AXMenuItem,popup:AXPopUpButton,card:,profile:,icon:,option:,one:,entry:,account:,menu item:AXMenuItem,switch:AXCheckBox,toggle:AXCheckBox,photo:,picture:,image:,video:,result:,word:"
+
+/// The words before a name when the user picks an account.
+const ACCOUNTS: str = "log in as,login as,log me in as,sign in as,sign me in as,continue as,sign in with,log in with,use"
+
+fn read_click(w: Words) -> Option<What> {
+    let as_whom = starts_any(w, ACCOUNTS)
+    // "Use" alone can mean anything.
+    if as_whom > 0 && as_whom < w.len() && w.len() <= 8 && (w.low[0] != "use" || w.ends("account") > 0) { return read_click(join_words("click", w.after(as_whom))) }
+    let n = starts_any(w, CLICKS)
+    if n == 0 || n >= w.len() { return if number_in(w.after(w.starts("number"))) is .Some(x) && w.starts("number") == 1 { .Some(What.Number { number: x }) } else { .None } }
+    let verb = w.low[0]
+    let rest = w.after(n)
+    let definite = starts_any(rest, "the,my,that,this,on the")
+    rest = rest.after(definite)
+    if rest.len() == 0 || rest.len() > 10 { return .None }
+    let clicks = verb == "click" || verb == "tap"
+    if number_in(rest.after(rest.starts("number"))) is .Some(x) { return if clicks || rest.starts("number") == 1 { .Some(What.Number { number: x }) } else { .None } }
+    // A sum for Calculator, or its keys.
+    let named = if rest.len() > 1 && rest.ends("one") == 1 { rest.part(0, rest.len() - 1) } else { rest }
+    if !clicks && named.low.any({ x => number_word(x).is_some() || is_one_of(x, "plus,minus,times,divided,equals,percent,clear,multiply,add,subtract,divide,buttons") }) { return .None }
+    // "Select the text from the first line to the end" is more than a click.
+    if rest.low.any({ x => is_one_of(x, "and,then,until,if,every,all") }) && !clicks { return .None }
+    // "Click Drag and drop" can be a name. If it is not, the model gets it all.
+    if rest.low.any({ x => is_one_of(x, "and,then") }) { clicks = false }
+    let at: Option<u64> = .None
+    if ordinal(rest.low[0]) is .Some(i) && rest.len() > 1 {
+        at = .Some(i)
+        rest = rest.after(1)
+        // "The first email in the list" is the first email.
+        let place = ends_any(rest, LIST_PLACES)
+        if place < rest.len() { rest = rest.part(0, rest.len() - place) }
+    }
+    let kind = ""
+    for entry in KINDS.split(",") { let k = entry.split(":")[0]; if rest.ends(k) > 0 && k.len() > kind.len() { kind = k.clone() } }
+    let name = if kind.is_empty() { rest } else { rest.part(0, rest.len() - kind.split(" ").len()) }
+    if name.len() == 0 && at.is_none() { return if kind.is_empty() { .None } else { .Some(What.Click { name: kind, kind: "", at: .None, sure: clicks, clear: true }) } }
+    .Some(What.Click { name: name.text(), at: at, sure: clicks, clear: clicks || (verb == "press" && rest.len() <= 3) || definite > 0 || !kind.is_empty() || (is_one_of(verb, "select,choose") && rest.len() <= 4 && !is_one_of(rest.low[0], "a,an,some,any,one,something,between")), kind: kind })
+}
+
+const LIST_PLACES: str = "in the list,on the list,in this list,on the page,on this page,on the screen,in the window,in the inbox,in my inbox"
+const ORDINALS: str = "last,first,second,third,fourth,fifth,sixth,seventh,eighth,ninth,tenth"
+
+fn ordinal(word: str) -> Option<u64> {
+    let all = ORDINALS.split(",")
+    for i in 0..all.len() { if all[i] == word { return .Some(i) } }
+    let digits = word.replace("st", "").replace("nd", "").replace("rd", "").replace("th", "")
+    if digits.len() < word.len() && !digits.is_empty() && std.bytes.of_str(digits).all({ b => b >= '0' && b <= '9' }) { (try { std.num.parse_u64(digits)? }).ok() } else { .None }
+}
+
+const NUMBERS: str = "zero,one,two,three,four,five,six,seven,eight,nine,ten,eleven,twelve,thirteen,fourteen,fifteen,sixteen,seventeen,eighteen,nineteen"
+const TENS: str = "twenty,thirty,forty,fifty,sixty,seventy,eighty,ninety"
+
+fn number_word(word: str) -> Option<u64> {
+    if !word.is_empty() && word.len() < 5 && std.bytes.of_str(word).all({ b => b >= '0' && b <= '9' }) { return (try { std.num.parse_u64(word)? }).ok() }
+    let small = NUMBERS.split(",")
+    for i in 0..small.len() { if small[i] == word { return .Some(i) } }
+    let tens = TENS.split(",")
+    for i in 0..tens.len() { if tens[i] == word { return .Some((i + 2) * 10) } }
+    .None
+}
+
+/// "12", "twelve", "twenty-three" or "one hundred and four".
+fn number_in(w: Words) -> Option<u64> {
+    let parts = w.text().replace("-", " ").split(" ").filter({ p => !p.is_empty() && p != "and" })
+    if parts.is_empty() || parts.len() > 4 { return .None }
+    let sum: u64 = 0
+    let last: u64 = 10000
+    for p in parts {
+        if p == "hundred" { if sum == 0 || sum > 9 { return .None }; sum = sum * 100; last = 100; continue }
+        let .Some(n) = number_word(p) else { return .None }
+        // "Twenty three" goes down, and "three twenty" is no number.
+        if n >= last || (last < 100 && (last < 20 || n > 9)) || (last < 10000 && n == 0) { return .None }
+        sum = sum + n
+        last = n
+    }
+    .Some(sum)
+}

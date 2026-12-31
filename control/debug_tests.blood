@@ -1,0 +1,11 @@
+namespace control
+
+test "the log of everything is off in every normal build" { assert !DEBUG_LOG }
+
+test "the log never has what is typed or what a field holds" {
+    let field = Item { value: .Some("secret words"), ..Item.new(0, "AXTextField", "To") }
+    let box = Item { value: .Some("on"), ..Item.new(0, "AXCheckBox", "Wrap") }
+    let line = DebugLine { from: "client", what: "x", request: .Some(Request { text: .Some("secret words"), ..new_request("insert") }), reply: .Some(Reply { controls: .Some([field, box]), ..Reply.done(1) }) }
+    let text = std.json.encode<DebugLine>(line.clean())
+    assert !text.contains("secret") && text.contains("[12 bytes]") && text.contains("Wrap") && text.contains("\"on\"")
+}

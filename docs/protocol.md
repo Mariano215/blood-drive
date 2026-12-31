@@ -44,6 +44,15 @@ request stops.
 | `{"id":1,"op":"open","app":"Calculator"}` | Opens an installed app, or brings it forward, and gives its process ID. |
 | `{"id":2,"op":"list","pid":123}` | Lists the controls in the app's focused window. Without `pid`, it uses the app in front. |
 | `{"id":2,"op":"menus","pid":123}` | Lists the items of the menu bar, without the Apple menu, which `choose` refuses too. The path for `choose` follows the depths. |
+| `{"id":2,"op":"front"}` | Says which app is in front: `{"pid":123,"app":"Mail","allowed":true,"browser":false}` in `front`. Blood Drive's own windows don't count. It reads nothing in the app, so it asks nothing. |
+| `{"id":2,"op":"mac","name":"volume 50"}` | Does something of the Mac itself, and says what in `answer`. The names are in `MAC_THINGS` in `control/protocol.blood`. It takes no `caller`, and only the voice app and what it starts may send it. All others get `refused`. |
+| `{"id":2,"op":"marks","pid":123}` | Lists what a person can click in the focused window, each with a `number` and a `place` on the screen. |
+| `{"id":1,"op":"hit","pid":123,"number":12,"name":"Send"}` | Clicks the one with this number and name from the last `marks`. |
+| `{"id":1,"op":"select","pid":123,"name":"Inbox"}` | Selects a row of a list or a table. `position` works as for `press`. |
+| `{"id":1,"op":"visit","app":"Safari","url":"https://example.com"}` | Opens a web address, `http` or `https`. Without `app`, in the user's own browser. |
+| `{"id":1,"op":"keys","pid":123,"keys":["command","t"]}` | Presses one key, with modifiers before it, in the app in front. |
+| `{"id":1,"op":"insert","pid":123,"text":"Hello"}` | Types where the cursor is. Password fields are refused. |
+| `{"id":3,"op":"answer","on":true}` | The user's spoken answer to the open question. Only from the voice app itself. See [safety](safety.md#by-voice). |
 | `{"id":2,"op":"task"}` | Stays open until a stop. For programs that send one action after another. |
 | `{"id":5,"op":"watch"}` | Stays open and tells where each change happens. |
 | `{"id":3,"op":"stop"}` | Stops everything that arrived before it, from every connection. |
@@ -68,7 +77,12 @@ that assistant, apart from the apps that Blood Drive itself may use. See [assist
 The first request for an app asks the user if Blood Drive may use it, also `list`, `wait` and `open`.
 An action whose name looks like sending, buying, deleting or publishing first asks the user in a
 window. See [safety](safety.md). The reply comes after the answer, so wait for it without a
-short time limit. No request can give the answer.
+short time limit. Only one request can give the answer, `answer`, and only the voice app may send it.
+
+Two fields are for the voice app and the programs that it starts. From any other client they change nothing:
+
+- `"meant":true`: the user named this app, or it was in front when they spoke. Then the first request for it asks no question.
+- `"said":true`, with `visit` and `keys`: the address or the key is in the user's own words, and not a model's idea.
 
 The client has the same as commands: `blood-drive open APP`, `blood-drive PID press NAME...`, `pick POSITION NAME`,
 `type NAME TEXT`, `submit NAME`, `choose NAME NAME...`, `set NAME on|off`, `wait NAME SECONDS` and
@@ -126,7 +140,7 @@ key events, so an app may show the text but not act on it.
 {"id":3,"ok":true,"cancelled":4}
 {"id":4,"ok":true,"changed":false}
 {"id":5,"ok":true,"pid":123}
-{"id":4,"ok":true,"features":["apps","caller","close","questions","reports","session","submit","search","watch","quit_idle"]}
+{"id":4,"ok":true,"features":["apps","caller","close","everyday","questions","reports","session","submit","search","watch","quit_idle"]}
 {"id":10,"ok":true,"changed":true}
 {"id":1,"ok":false,"pressed":1,"error":{"code":"not_found","message":"No button has that name."}}
 ```
@@ -137,6 +151,7 @@ key events, so an app may show the text but not act on it.
   name. Then use `"search":true` instead of `name`.
 - It can also have a `value`: what a text shows, or `on`, `off` or `mixed`, when `name` is something else.
   A password field has neither `target` nor `value`.
+- `box` is true for what is in the open message or dialog, and `focused` for the text field with the cursor.
 - `search` is true for a field that says through Accessibility that it is a search field. Otherwise it is
   not there.
 - `changed` is in a reply to `set` and `forget`. It is false when the control had that state already,
@@ -239,5 +254,15 @@ object per line to stdout:
 - `waiting` means that a question is on the screen now: about a new app, or about a risky action. The user must answer it there. The next
   line comes after the answer. One action can ask more than once.
 - To stop, send `stop` on the control socket. No event can answer the question or add to the request.
+- `{"event":"marks","pid":123,"marks":[...]}` has the numbers to show over the window of that app, as the reply to `marks` has them. An empty
+  list hides them.
+- With `--heard`, the input is one JSON object: `{"request":"no, in Chrome","before":"go to gmail.com","marks":[...]}`. `before` is the
+  user's last request, and `marks` the numbers that are on the screen now. With `"reworded":true`, a model can have changed the request, so
+  its words do not count as the user's Yes to a risky action.
+  With `"loose":true`, the user speaks to the Mac for sure, so a request without a clear name may be a guess. `history` has the last requests, the
+  oldest first, and helps with "the first one". A local model then picks one thing of the window in front. If it is not sure, a `marks` event comes.
+  `{"event":"talk"}` says that the words have nothing to do with the window, and nothing was done. Cloud models are never used for a guess.
+- `blood-drive understands --heard -` reads the same and changes nothing. Its exit status is 0 if the request needs no model. For words such as
+  "subject lunch", it looks if the window in front has that field.
 - `action`, `answer` and `message` can hold text from other apps. Treat them as data.
 See [brain](brain.md) for the rest of `ask`.

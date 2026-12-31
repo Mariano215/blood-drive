@@ -13,6 +13,16 @@ struct TalkKey {
         case again
         /// The press that started this talk was a short one, so the talk begins a new conversation.
         case fresh
+        /// Hear the answer to a question on the screen, and nothing else. The microphone was off.
+        case hearAnswer
+        /// The key went up after that.
+        case endAnswer
+    }
+    enum Question { case none
+        /// About something that the user asked for in this talk. They can answer it by voice while they hold the key.
+        case mine
+        /// Of an AI assistant, for example. Only the window answers it.
+        case other
     }
     /// A press of this many seconds is a long one.
     static let long = 0.5
@@ -21,13 +31,18 @@ struct TalkKey {
     /// This press started the talk, so its end can end it.
     private var started = false
 
-    /// `asking` is true while a question of Blood Drive is on the screen. Only a click answers it, so the key leaves it alone.
-    mutating func down(at time: Double, _ talk: Talk, asking: Bool = false) -> Action {
+    private var answers = false
+
+    /// `question` is what Blood Drive asks on the screen now. The key never ends it.
+    mutating func down(at time: Double, _ talk: Talk, question: Question = .none) -> Action {
         // A key that is held can repeat.
         guard since == nil else { return .nothing }
         since = time
         started = false
-        if asking { return .nothing }
+        answers = question == .mine && talk == .answering
+        if answers { return .hearAnswer }
+        // With the microphone on, `LocalEngine.holdKey` does the rest.
+        if question != .none { return .nothing }
         switch talk {
         case .starting, .on: return .stop
         case .off, .answering:
@@ -38,6 +53,7 @@ struct TalkKey {
 
     mutating func up(at time: Double, _ talk: Talk) -> Action {
         defer { since = nil }
+        if answers { answers = false; return talk == .answering ? .endAnswer : .nothing }
         guard let since, started else { return .nothing }
         guard time - since >= Self.long else { return .fresh }
         return switch talk {

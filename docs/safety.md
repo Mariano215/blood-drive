@@ -14,6 +14,10 @@ Apps on the built-in list below are never part of it. Who used Blood Drive befor
 
 - Every request asks, also one that only reads the window (`list`), waits, or opens an app. `list`
   without a process ID asks about the app in front. An app is opened only after the Yes.
+- One exception: you speak, and you name the app or it is in front. "Go to gmail.com in Chrome" then needs no question about Chrome. That
+  holds for this request, and only for the voice app and what it starts. Blood Drive looks at the process that sent the request, so a
+  command in Terminal can't claim it. It never holds for an AI assistant, a cloud model, or an app that is never touched, and risky
+  actions still ask.
 - No is the default, and counts for that request only. Yes is remembered in `allowed-apps.json`.
 - Yes is for one program path together with its bundle identifier (such as `com.apple.Notes`). If
   only one of them is the same, Blood Drive asks again. An app that moves therefore asks again.
@@ -98,6 +102,11 @@ With `"confirm": "every"`, Blood Drive asks once for each request that acts, and
 in order. `list` and `wait` change nothing, so they do not ask. If the actions do not fit in the
 question, the error is `too_long` and nothing is done. There is no setting that never asks.
 
+The clear words of the user are a Yes for some of these. After "close Safari", "click Send" or "click Post" by voice, there is no question, if the
+whole name of the button was said. Deleting, paying, overwriting, restarting and changes to the Mac still ask, because one word that was heard wrong
+would be hard to undo. A step that a model chose always asks, and so does each step for an assistant. A change to the Mac is a new default browser, a
+permission, or an installation. If the user corrected themselves and a model wrote the sentence again, its words are no Yes either.
+
 With `risky`, Blood Drive asks before it presses a button, chooses a menu item, sets a checkbox or types into a
 field with a name that looks like one of these:
 
@@ -123,7 +132,16 @@ the field itself says through Accessibility that it is a search field (role `AXT
 with a risky name still asks. A search field without a name is used only if the window has no other search
 field, and the same rules apply. The question then says "the search field without a name". Blood Drive looks at the field before the question and again right before the
 action, and does nothing if it is another field or another kind now. It uses Accessibility's own action
-for Return, `AXConfirm`, and never posts key events. Password fields are refused.
+for Return, `AXConfirm`. Password fields are refused.
+
+A click by number, a selected row and a click by name follow the same rules as a button. Two other kinds have rules of their own:
+
+- **Keys.** Keys that move, look or edit text, such as Tab, Page Down and Command+C, do not ask. Return, Space, Delete, Paste and Close Window
+  do not ask if you said them yourself, and ask if a model chose them. Every other key asks, and so do Return, Delete, Paste and Undo in Finder.
+- **Web addresses.** An address that you said does not ask. One that a model chose does, because an address can carry text away.
+
+In a web page, the local model may press only what has a word of your request in its name, and type only your own words into a search field.
+The text of a page can still mislead it, so the questions above stay.
 
 The full lists are in `control/safety.blood`. They match whole words in any letter case, so
 "Send" asks and "Sender" does not. The app checks every name in a request before its first action.
@@ -149,9 +167,20 @@ The full lists are in `control/safety.blood`. They match whole words in any lett
 - On the same day, typing in the terminal answered nothing, and Control+Option+A, Tab and Return on a real keyboard gave a Yes.
   Other versions of macOS are not tested, so repeat the test there.
 - VoiceOver is not tested.
+
+### By voice
+
+- While you hold the talk key, you can say "yes" or "no". The whole sentence must be the answer: "yes, but use Mail" is none, and the
+  question stays. Without the key, a spoken "yes" does nothing.
+- It counts only for what you asked for yourself in this talk, never for a question of an AI assistant.
+- It counts only after the question was on the screen for a second.
+- Only the voice app can bring it. Blood Drive checks which process sent it, and refuses programs that the voice app started too,
+  because a model works in those.
+- It does not know your voice. Somebody next to you could say "yes" while you hold the key.
+- Not with Gemini, because Google then decides what was said.
 - A window that can't be shown is a No. So is a stop, or a client that disconnects.
 - A Yes to an action counts for that one request.
-- There is no request that answers it, because an AI client could then approve itself. Blood Drive
+- No other request answers it, because an AI client could then approve itself. Blood Drive
   also refuses to press anything in the program that shows the window, in both of them.
 
 ## The exemption
@@ -192,7 +221,7 @@ The kinds are `Press`, `Choose` (a menu item), `Type`, `Set` (a checkbox) and `O
 
 - `enter` needs to know which app it is about: a process, or for `Open` the program file of the app
   that was found. If macOS gives no program file, `enter` refuses with `no_app`.
-- `Close` always asks, for every client and every time, because work that is not saved can be lost. It reads no window, so there is no
+- `Close` asks every time, unless the user themselves said "close" and the name of the app by voice, because work that is not saved can be lost. It reads no window, so there is no
   second question about the app.
 - `Open` asks about the app, but its action is never risky. With `every` it asks like the others.
   After the start, Blood Drive compares the program file of the new process with the checked one.
@@ -207,5 +236,9 @@ The kinds are `Press`, `Choose` (a menu item), `Type`, `Set` (a checkbox) and `O
   new content, for example a row in a list.
 - `Type` looks for a risky field name, and for line breaks and control characters in the text. Words
   in the text do not ask, because they do nothing by themselves. Never store or log the text.
-- Never send key events. The window refuses them, but that is the second line of defense.
+- Key events of `keys` go only to the process of the app that was checked, never to the whole system. The question window refuses them too.
+- `mac` is for the Mac itself: volume, music, brightness, screenshot, lock, Mission Control, the app before, the browser, time and battery.
+  It takes one name from a fixed list, never text or keys, and nothing on it deletes, sends or opens a file, so it asks nothing. It takes no
+  `caller`, and no model gets it. Only the voice app and what it starts may use it, because a picture of the screen would else give any program
+  what macOS keeps behind its Screen Recording permission. The program `mac_things/main.swift` does it. A few of these are keys for macOS, so they do go to the whole system.
 - Keep one worker for all actions, so that nothing else runs while a question is open.

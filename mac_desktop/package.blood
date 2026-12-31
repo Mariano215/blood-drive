@@ -5,7 +5,7 @@ Package {
     caps: []
     test_caps: [.Scheduler, .Fs]
     ffi: Ffi {
-        symbols: ["AX*", "CF*", "CGWindowListCopyWindowInfo", "proc_pidpath", "proc_listpids", "getuid", "LSOpenCFURLRef", "LSCopyApplicationURLsForBundleIdentifier", "Sec*"]
+        symbols: ["AX*", "CF*", "CGWindowListCopyWindowInfo", "proc_pidpath", "proc_listpids", "proc_pidinfo", "getsockopt", "getuid", "LSOpenCFURLRef", "LSCopyApplicationURLsForBundleIdentifier", "LSOpenFromURLSpec", "LSCopyDefaultApplicationURLForURL", "LSCopyApplicationURLsForURL", "CGEventCreateKeyboardEvent", "CGEventSetFlags", "CGEventKeyboardSetUnicodeString", "CGEventPostToPid", "Sec*"]
         macos: Link { frameworks: ["ApplicationServices", "CoreFoundation", "CoreGraphics", "CoreServices", "Security"] }
     }
 }

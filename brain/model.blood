@@ -25,15 +25,19 @@ fn is_counted(units: Vec<usage.Units>) -> bool { ["input_text", "output_text"].a
 
 fn model_request(s: Settings, system: str, prompt: str, must_end: bool) -> str {
     match s.provider {
-        .Ollama => {
-            // The same context size as voice. Ollama loads the model again if it differs.
-            // No chance (temperature 0), because small models then make fewer mistakes in JSON.
-            let body = "{\"model\":${text_json(s.model)},\"messages\":[{\"role\":\"system\",\"content\":${text_json(system)}},{\"role\":\"user\",\"content\":${text_json(prompt)}}],\"stream\":false,\"think\":false,\"keep_alive\":\"$OLLAMA_STAYS\",\"format\":${if must_end { END_SHAPE } else { SHAPE }},\"options\":{\"num_ctx\":8192,\"num_predict\":$OLLAMA_OUTPUT,\"temperature\":0}}"
-            // HTTP 1.0, so the answer comes in one piece and ends when the connection does.
-            "POST /api/chat HTTP/1.0\r\nHost: 127.0.0.1:${s.port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
-        }
+        .Ollama => local_request(s, system, prompt, if must_end { END_SHAPE } else { SHAPE }, OLLAMA_OUTPUT),
         .Anthropic => claude_request(s.model, system, prompt, must_end),
     }
+}
+
+/// `shape` is the JSON schema of the answer. Without one, the answer is one plain line.
+fn local_request(s: Settings, system: str, prompt: str, shape: str, most: u64) -> str {
+    // The same context size as voice. Ollama loads the model again if it differs.
+    // No chance (temperature 0), because small models then make fewer mistakes in JSON.
+    let (format, stop) = if shape.is_empty() { ("", ",\"stop\":[\"\\n\"]") } else { (",\"format\":$shape", "") }
+    let body = "{\"model\":${text_json(s.model)},\"messages\":[{\"role\":\"system\",\"content\":${text_json(system)}},{\"role\":\"user\",\"content\":${text_json(prompt)}}],\"stream\":false,\"think\":false,\"keep_alive\":\"$OLLAMA_STAYS\"$format,\"options\":{\"num_ctx\":8192,\"num_predict\":$most,\"temperature\":0$stop}}"
+    // HTTP 1.0, so the answer comes in one piece and ends when the connection does.
+    "POST /api/chat HTTP/1.0\r\nHost: 127.0.0.1:${s.port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
 }
 
 fn read_said(s: Settings, bytes: std.bytes.Bytes) -> Said fails { BadReply } {

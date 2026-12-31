@@ -31,3 +31,23 @@ test "names split into an array in order" {
         assert children_in(names).is_none()
     }
 }
+
+fn listed(pid: i32, layer: i32, height: i32) -> str { "<dict><key>kCGWindowOwnerPID</key><integer>$pid</integer><key>kCGWindowLayer</key><integer>$layer</integer><key>kCGWindowBounds</key><dict><key>Height</key><integer>$height</integer></dict></dict>" }
+
+fn order(windows: Vec<str>, active: i32) -> Vec<i32> needs { Cf, Plist } {
+    let list = load("<plist version=\"1.0\"><array>${std.text.join(windows, "")}</array></plist>")
+    defer Cf.release(list)
+    fronts(list, { pid => pid == active })
+}
+
+test "the active app comes first, not the first window of the list" {
+    provide { Cf, Plist } {
+        // As in a real try: the bars of Chrome on another screen came before Safari (2), which was active.
+        let all: Vec<str> = [listed(9, 25, 30), listed(1, 0, 41), listed(1, 0, 81), listed(2, 0, 1324), listed(1, 0, 1323)]
+        assert order(all, 2) == [2, 1]
+        assert order(all, 1) == [1, 2]
+        // No app says that it is active, so flat windows do not count at first.
+        assert order(all, 0) == [2, 1]
+        assert order([listed(1, 0, 41)], 0) == [1] && order([listed(9, 25, 30)], 9) == []
+    }
+}

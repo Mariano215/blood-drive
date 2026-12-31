@@ -3,6 +3,7 @@
 /// blood-drive stop                     cancels everything that runs or waits
 /// blood-drive ping | quit              checks or ends the background app
 /// blood-drive ask REQUEST              does what a plain English request asks, see ask.blood
+/// blood-drive understands -            says if a request needs no model, see ask.blood
 /// blood-drive usage ...                shows what model calls cost, see usage.blood
 /// blood-drive mcp                      lets an AI assistant use the apps on this Mac, see mcp.blood
 /// blood-drive connect | disconnect ... connects Claude Code or the Claude app, see connect.blood
@@ -23,6 +24,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     if args.len() > 0 && args[0] == "ask" {
         return provide { std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
             provide { std.sys.Signals.Live } { ask(args.slice(1, args.len())) }
+        }
+    }
+    if args.len() > 0 && args[0] == "understands" {
+        return provide { std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+            provide { std.sys.Signals.Live } { understands(args.slice(1, args.len())) }
         }
     }
     if args.len() == 1 && args[0] == "mcp" {

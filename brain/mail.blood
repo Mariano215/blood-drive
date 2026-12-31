@@ -1,0 +1,524 @@
+/// Fills in the fields of an open message by voice: "to robin at example dot com", "subject lunch", "message are you free on Friday" and
+/// "send it". No model reads these. They count only if the window has such a field now, because the same words can be talk.
+namespace brain
+
+/// `field` is to, cc, bcc, subject or message, the name of another field, or next, send or fix. `sure` is false for words that can also be talk.
+/// `add` keeps what is there. `from` is what "change the number to 215" replaces.
+struct Fill { field: str, text: Words, sure: bool, add: bool, from: str }
+
+/// The window of a fill, and its field.
+struct Filling { pid: i64, fills: Vec<Fill>, items: Vec<control.Item> }
+
+const FILL_VERBS: str = "enter,type in,type,write,put in,put,say,add,insert,is,should be,should say"
+const SEND_IT: str = "send,send it,send this,send that,send the email,send the mail,send the message,send this email,send this message,send my email,send email,send mail,send message,send it off"
+const ANYWAY: str = "send it anyway,send anyway,send it anyways,send this anyway,yes send it,yes send it anyway,send it empty,send it as it is"
+const NEXT_FIELD: str = "next field,the next field,go to the next field,go to next field,move to the next field,jump to the next field,next box,next text field"
+
+const IN_MAIL: str = "in the email,in the mail,in this email,in my email,of the email,of the mail,of this email,to the email"
+
+/// The field that these words name. "Two" and "too" are how speech to text writes "to".
+fn mail_field(name: str) -> str {
+    match name {
+        "to" | "two" | "too" | "recipient" | "recipients" => "to"
+        "cc" | "c c" => "cc"
+        "bcc" | "b c c" => "bcc"
+        "subject" | "subject line" | "title" => "subject"
+        "message" | "body" | "message body" | "email body" | "text of the email" => "message"
+        _ => ""
+    }
+}
+
+fn new_fill(field: str, text: Words, sure: bool, add: bool) -> Fill { Fill { field: field.clone(), text: text.part(0, text.len()), sure: sure, add: add, from: "" } }
+
+/// What the request wants to fill in, or none. "To robin at example dot com subject lunch" is two of them.
+fn read_fills(request: str, before: str) -> Vec<Fill> {
+    if sends_anyway(request, before) { return [new_fill("send", split_words(""), true, false)] }
+    let all = split_words(request)
+    let w = without_thanks(without_polite(all))
+    let add = all.low.slice(0, all.len() - without_polite(all).len()).contains("also")
+    fills_in(w, add)
+}
+
+fn fills_in(w: Words, add: bool) -> Vec<Fill> {
+    for i in 2..w.len() {
+        if i + 1 >= w.len() || !is_one_of(w.low[i], "subject,message") { continue }
+        let joint = is_one_of(w.low[i - 1], "and,then") || w.raw[i - 1].ends_with(",") || w.raw[i - 1].ends_with(".")
+        let .Some(first) = read_fill(w.part(0, if is_one_of(w.low[i - 1], "and,then") { i - 1 } else { i }), add) else { continue }
+        // An address ends by itself. A subject needs a word between it and the message.
+        if !(is_people(first.field) && mail_address(first.text).is_some()) && !(joint && first.field == "subject") { continue }
+        let out: Vec<Fill> = [move first]
+        for f in fills_in(w.after(i), false) { out.push(f.clone()) }
+        if out.len() > 1 { return out }
+    }
+    if read_fill(w, add) is .Some(f) { [f.clone()] } else { [] }
+}
+
+fn is_people(field: str) -> bool { is_one_of(field, "to,cc,bcc") }
+
+fn read_fill(words: Words, add: bool) -> Option<Fill> {
+    let w = words.part(0, words.len())
+    while w.len() > 1 { let n = starts_any(w, CORRECTS); if n == 0 || n >= w.len() { break }; w = without_polite(w.after(n)) }
+    if w.len() == 0 { return .None }
+    if is_one_of(w.text(), NEXT_FIELD) { return .Some(new_fill("next", w.part(0, 0), true, false)) }
+    if is_one_of(w.text(), SEND_IT) { return .Some(new_fill("send", w.part(0, 0), true, false)) }
+    // "In the To field enter Ann", also after other words, "enter Ann in the To field" and "under the subject lunch".
+    for i in 0..w.len() {
+        let n = starts_any(w.after(i), "in the,into the,in,into,under the,under,for the")
+        if n == 0 { continue }
+        for k in 1..5 {
+            let to = i + n + k
+            if to > w.len() { break }
+            let name = w.part(i + n, to).text()
+            let box = starts_any(w.after(to), "field,box,line")
+            let known = mail_field(name)
+            if known.is_empty() && box == 0 { continue }
+            let rest = w.after(to + box)
+            if known == "message" { rest = rest.after(starts_any(rest, IN_MAIL)) }
+            let verb = starts_any(rest, FILL_VERBS)
+            let text = rest.after(verb)
+            // "In two minutes" is about no field.
+            if known == "to" && box == 0 { continue }
+            if text.len() > 0 && (i == 0 || (box > 0 && verb > 0)) { return .Some(new_fill(if known.is_empty() { name } else { known }, text, true, add)) }
+            let before = w.part(0, i)
+            let verb_before = starts_any(before, FILL_VERBS)
+            if rest.len() == 0 && !known.is_empty() && verb_before > 0 && verb_before < before.len() { return .Some(new_fill(known, before.after(verb_before), true, add)) }
+        }
+    }
+    let fix = starts_any(w, "change,replace,correct")
+    let making = starts_any(w, "make,set,change")
+    let label = w.after(making)
+    label = label.after(label.starts("the"))
+    // "Subject lunch", "the subject is lunch" and "make the subject lunch".
+    for k in 1..3 {
+        if k >= label.len() { break }
+        let known = mail_field(label.part(0, k).text())
+        if known.is_empty() || label.low[0] == "title" { continue }
+        let rest = label.after(k)
+        let box = starts_any(rest, "field,box,line")
+        let text = rest.after(box)
+        if known == "message" { text = text.after(starts_any(text, IN_MAIL)) }
+        text = text.after(starts_any(text, "of,is,should be,should say,says,will be,colon"))
+        if making > 0 { text = text.after(starts_any(text, "to")) }
+        if text.len() == 0 { continue }
+        return .Some(new_fill(known, text, box > 0 || (making == 0 && known == "subject"), add))
+    }
+    let to = starts_any(w, "send it to,send this to,send that to,address it to,address this to,email it to,send the email to,send an email to,write an email to,email to,mail it to")
+    if to > 0 && to < w.len() { return .Some(new_fill("to", w.after(to), false, add)) }
+    if starts_any(w, "add") > 0 && mail_address(w.after(1)).is_some() { return .Some(new_fill("to", w.after(1), true, true)) }
+    // "Change the number to 215" and "change five to fifteen".
+    if fix > 0 {
+        for i in fix + 1..w.len() {
+            if i + 1 >= w.len() || !is_one_of(w.low[i], "to,with,into,by") { continue }
+            let from = w.part(fix, i)
+            from = from.after(from.starts("the"))
+            if from.len() == 0 { return .None }
+            let what = from.text()
+            let new = w.after(i + 1)
+            if !(what == "email" && new.text() == "gmail") && is_one_of(what, "address,email,email address,mail address,recipient") { return .Some(new_fill("to", new, true, false)) }
+            // "Email" is how "Gmail" is heard, so this one is no address.
+            return .Some(Fill { from: if is_one_of(what, "number,numbers,digits") { "number" } else { joined(from) }, ..new_fill("fix", new, false, false) })
+        }
+        return .None
+    }
+    // An address alone, also with a few words before it.
+    let bare = w.after(starts_any(w, "its,it is,the address is,the email is,address,email,the email address is,my email is,my address is"))
+    if mail_address(bare).is_some() && (bare.len() == 1 || bare.low.contains("at")) && bare.len() < 9 { return .Some(new_fill("to", bare, true, add)) }
+    if starts_any(w, "write,send,email,compose,mail,draft") > 0 && address_in(w) is .Some(part) { return .Some(new_fill("to", part.part(0, part.len()), true, add)) }
+    let say = starts_any(w, "say,tell them,write")
+    if say > 0 && say < w.len() && starts_any(w.after(say), "hello to,hi to,hey to,goodbye to,thanks to,thank you to,sorry to") == 0 && !is_one_of(w.low[say], "a,an,my,me,myself,him,her,some,out,the,it,back,down,that,this,to,something,anything,one,in,on") { return .Some(new_fill("message", w.after(say), false, true)) }
+    // "First name is Ann".
+    for i in 1..w.len() {
+        if i > 5 || i + 1 >= w.len() || w.low[i] != "is" { continue }
+        let name = w.part(0, i)
+        name = name.after(starts_any(name, "the,my"))
+        if name.len() == 0 || is_one_of(name.low[0], "what,who,where,when,why,how,which,it,this,that,there,he,she,here") { return .None }
+        return .Some(new_fill(name.text(), w.after(i + 1), false, false))
+    }
+    .None
+}
+
+// Spoken addresses
+
+const MAIL_SITES: str = "gmail,googlemail,yahoo,outlook,hotmail,icloud,aol,live,msn,protonmail,proton,me,mac"
+
+/// These words as one, with numbers as digits and the signs that they stand for: "robin dot smith" is "robin.smith". "Two hundred and fifteen" is 215, and "two one five" too.
+fn joined(w: Words) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < w.len() {
+        let size: u64 = 0
+        for k in 1..6 { if i + k <= w.len() && w.low[i + k - 1] != "and" && number_in(w.part(i, i + k)).is_some() { size = k } }
+        if size > 0 && number_in(w.part(i, i + size)) is .Some(n) {
+            // "007" keeps its zeros.
+            out.push(if size == 1 && number_word(w.low[i]).is_some() && std.bytes.of_str(w.low[i])[0] == '0' { w.low[i].clone() } else { "$n" })
+            i = i + size
+            continue
+        }
+        out.push(match w.low[i] { "at" => "@", "dot" | "point" | "period" => ".", "dash" | "hyphen" | "minus" => "-", "underscore" => "_", "plus" => "+", x => x })
+        i = i + 1
+    }
+    out
+}
+
+/// The mail address that these words are, or none if they are anything else.
+fn mail_address(w: Words) -> Option<str> {
+    if w.len() == 0 || w.len() > 16 { return .None }
+    let text = joined(w)
+    let parts = text.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || !std.bytes.of_str(text).all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '@' || b == '.' || b == '-' || b == '_' || b == '+' }) { return .None }
+    let site = parts[1].clone()
+    // "Gmailcom" and "gmail com".
+    if !site.contains(".") {
+        for end in "com,org,net,edu,gov".split(",") {
+            if site.ends_with(end) && site.len() > end.len() + 1 && (end == "com" || is_one_of(site[0..site.len() - end.len()].clone(), MAIL_SITES) || w.low[w.len() - 1] == end) { site = "${site[0..site.len() - end.len()]}.$end"; break }
+        }
+    }
+    let labels = site.split(".")
+    let end = labels[labels.len() - 1].clone()
+    if labels.len() < 2 || labels.any({ l => l.is_empty() }) || end.len() < 2 || !std.bytes.of_str(end).all({ b => b >= 'a' && b <= 'z' }) || parts[0].starts_with(".") || parts[0].ends_with(".") || text.contains("..") { return .None }
+    .Some("${parts[0]}@$site")
+}
+
+/// The words of an address in a longer sentence: one word and the numbers after it, then "at" and the rest.
+fn address_in(w: Words) -> Option<Words> {
+    for i in 0..w.len() {
+        if w.low[i].contains("@") && mail_address(w.part(i, i + 1)).is_some() { return .Some(w.part(i, i + 1)) }
+        if w.low[i] != "at" || i == 0 { continue }
+        let from = i - 1
+        while from > 0 && (number_word(w.low[from]).is_some() || is_one_of(w.low[from], "hundred,and") || is_one_of(w.low[from], "dot,underscore,dash") || is_one_of(w.low[from - 1], "dot,underscore,dash")) { from = from - 1 }
+        for to in 0..w.len() - i { if mail_address(w.part(from, w.len() - to)).is_some() { return .Some(w.part(from, w.len() - to)) } }
+    }
+    .None
+}
+
+// Fields
+
+fn is_in_box(i: control.Item) -> bool { i.box ?? false }
+
+/// What is in the open message or dialog comes first, because a model gets only the start of a long list.
+fn box_first(items: Vec<control.Item>) -> Vec<control.Item> {
+    let out: Vec<control.Item> = []
+    for i in items { if is_in_box(i) { out.push(i.clone()) } }
+    for i in items { if !is_in_box(i) { out.push(i.clone()) } }
+    out
+}
+
+fn people_field(name: str) -> str {
+    let own = plain_words(name)
+    if own.starts_with(" bcc ") { "bcc" } else if own.starts_with(" cc ") { "cc" } else if own.starts_with(" to ") || own.starts_with(" recipient") { "to" } else { "" }
+}
+
+fn fits_field(field: str, i: control.Item) -> bool {
+    let own = plain_words(i.name)
+    match field {
+        "to" | "cc" | "bcc" => people_field(i.name) == field
+        "subject" => own.contains(" subject ")
+        "message" => (i.role == "AXTextArea" || own.contains(" message ") || own.contains(" body ")) && people_field(i.name).is_empty() && !own.contains(" subject ")
+        _ => false
+    }
+}
+
+/// The place of the one field that is meant. Fields in the open message count first.
+fn field_for(field: str, items: Vec<control.Item>) -> Option<u64> {
+    let all = indices(items, { i => is_field(i.role) && !(i.off ?? false) })
+    let near = narrowed(all, { i => is_in_box(items[i]) })
+    if field == "next" {
+        for k in 0..near.len() { if items[near[k]].focused ?? false { return .Some(near[(k + 1) % near.len()]) } }
+        return .None
+    }
+    if mail_field(field) == field && !field.is_empty() {
+        let found = near.filter({ i => fits_field(field, items[i]) }).map({ i => i })
+        // Beside "Message Body", Gmail has "Describe your message" for its AI helper.
+        if field == "message" { for word in [" body ", " message "] { found = narrowed(found, { i => plain_words(items[i].name).contains(word) }) } }
+        return if found.len() == 1 { .Some(found[0]) } else { .None }
+    }
+    match pick(field, "", .None, near.map({ i => items[i].clone() })) { .One { index } => .Some(near[index]), _ => .None }
+}
+
+/// The button that sends, without the shortcut that some pages put into its name.
+fn send_button(items: Vec<control.Item>) -> Option<u64> {
+    let all = indices(items, { i => i.presses() && !(i.off ?? false) && std.text.trim(plain_words(short_name(i.name))) == "send" })
+    let near = narrowed(all, { i => is_in_box(items[i]) })
+    if near.len() == 1 { .Some(near[0]) } else { .None }
+}
+
+/// "Send (⌘Enter)" is "Send" for a person.
+fn short_name(name: str) -> str {
+    let at = name.split("(")
+    if at.len() == 2 && !std.text.trim(at[0]).is_empty() && ["⌘", "Ctrl", "⌥", "⇧"].any({ k => at[1].contains(k) }) { std.text.trim(at[0].replace("\u{202A}", "")).clone() } else { name.clone() }
+}
+
+/// True if a message is open. Gmail shows no To field while the cursor is somewhere else.
+fn is_mail(items: Vec<control.Item>) -> bool {
+    let subject = field_for("subject", items).is_some()
+    let message = field_for("message", items).is_some()
+    if field_for("to", items).is_some() { subject || message } else { subject && message }
+}
+
+/// True if this window has what `f` fills in. Words that can be talk need an open message, and more of them if the user did not speak to the Mac for sure.
+fn has_place(f: Fill, items: Vec<control.Item>, loose: bool) -> bool {
+    match f.field {
+        "send" => send_button(items).is_some() && (loose || is_mail(items)),
+        "fix" => is_mail(items) && f.text.len() < 9,
+        "message" if !f.sure && f.add => is_mail(items) && field_for("message", items) is .Some(i) && (loose || items.any({ x => is_in_box(x) && (x.focused ?? false) }) || (items[i].focused ?? false)),
+        field if is_people(field) => {
+            let spoken = mail_address(f.text).is_some()
+            (field_for(field, items).is_some() || (field == "to" && is_mail(items))) && (spoken || f.sure || (loose && f.text.len() <= 3))
+        }
+        field => field_for(field, items).is_some() && (f.sure || loose || is_mail(items)),
+    }
+}
+
+/// The window in front if the request fills in something there.
+fn Task.filling(mut t: Task, request: str, before: str, loose: bool, show: (Event) -> bool) -> Option<Filling> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let fills = read_fills(request, before)
+    if fills.is_empty() { return .None }
+    let here = t.here(show)?
+    let .Some(pid) = here.pid else { return .None }
+    // This must not become a question.
+    if !here.allowed || std.text.eq_fold(here.app, "Calculator") { return .None }
+    let items = t.tell(control.Request { pid: .Some(pid), ..control.new_request("marks") }, show)?.controls ?? []
+    if fills.all({ f => has_place(f, items, loose) }) { .Some(Filling { pid: pid, fills: fills, items: items.clone() }) } else { .None }
+}
+
+fn Task.fill_all(mut t: Task, all: Filling, show: (Event) -> bool) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let said: Vec<str> = []
+    for i in 0..all.fills.len() {
+        let start = std.sys.Clock.now()
+        // The first field can have moved the others.
+        let items = if i == 0 { all.items.clone() } else { (t.tell(control.Request { pid: .Some(all.pid), ..control.new_request("marks") }, show)?.controls ?? []).clone() }
+        let (action, message, ok) = match t.fill(all.pid, all.fills[i], items, show)? {
+            .Did { action, answer } => (action.clone(), answer.clone(), true),
+            .Failed { action, message } => (action.clone(), message.clone(), false),
+            .NotMine => ("type", "I can't find that field now, so I typed nothing.", false),
+        }
+        if !show(Event.Step { number: i + 1, action: .Some(action), ok: ok, result: if ok { "ok" } else { message.clone() }, thinking_ms: 0, doing_ms: (std.sys.Clock.now() - start) / 1000000 }) { fail Ended.Interrupted }
+        said.push(message.clone())
+        if !ok { return End.Failed { message: std.text.join(said, " ") } }
+    }
+    End.Done { answer: std.text.join(said, " ") }
+}
+
+fn Task.fill(mut t: Task, pid: i64, f: Fill, items: Vec<control.Item>, show: (Event) -> bool) -> Did needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    if f.field == "send" {
+        let .Some(i) = send_button(items) else { return .NotMine }
+        return t.hit(pid, items[i], true, show)?
+    }
+    if (f.field == "to" || f.field == "fix") && field_for("to", items).is_none() {
+        let shown = t.open_to(pid, items, show)?
+        if field_for("to", shown).is_none() { return Did.Failed { action: "type in \"To\"", message: "I can't get to the To field now, so I typed nothing. Click it, and say that again." } }
+        return t.fill(pid, f, shown, show)?
+    }
+    if f.field == "fix" {
+        let old = t.recipients(pid, show)?
+        if old.len() != 1 { return Did.Failed { action: "change the address", message: if old.is_empty() { "I see no address in the To field, so I changed nothing." } else { "There is more than one address, so I changed nothing. Say the whole address." } } }
+        let .Some(new) = changed_address(old[0], f.from, joined(f.text)) else { return Did.Failed { action: "change the address", message: "I can't find that part in ${old[0]}, so I changed nothing. Say the whole address." } }
+        return t.fill_people(pid, "to", new, false, items, show)?
+    }
+    let .Some(at) = field_for(f.field, items) else { return .NotMine }
+    if f.field == "next" {
+        return match t.hit(pid, items[at], false, show)? { .Did { action, .. } => Did.Did { action: action.clone(), answer: "Now in ${items[at].name}." }, .Failed { action, message } => Did.Failed { action: action.clone(), message: message.clone() }, .NotMine => Did.NotMine }
+    }
+    if is_people(f.field) {
+        let to = mail_address(f.text) ?? spoken_text(f.text)
+        return match t.fill_people(pid, f.field, to, f.add, items, show)? {
+            .Did { action, answer } => Did.Did { action: action.clone(), answer: "$answer${heard_wrong(f.text, to)}" },
+            .Failed { action, message } => Did.Failed { action: action.clone(), message: message.clone() },
+            .NotMine => Did.NotMine,
+        }
+    }
+    let old = items[at].value ?? ""
+    let text = spoken_text(f.text)
+    // A message goes on. Any other field gets the new text in place of the old one.
+    let keeps = f.field == "message" || f.add
+    let first = t.hit(pid, items[at], false, show)?
+    if !(first is .Did { .. }) { return first }
+    if !old.is_empty() && !keeps { if t.press(pid, "command a", 1, show)? is .Failed { action, message } { return Did.Failed { action: action.clone(), message: message.clone() } } }
+    let name = if f.field == "subject" { "Subject" } else if f.field == "message" { "Message" } else { items[at].name.clone() }
+    let own = if f.field == "message" { own_text(old) } else { old }
+    t.write_in(pid, f.field, name, text, own, if keeps && !own.is_empty() && !own.ends_with(" ") && !own.ends_with("\n") { " $text" } else { text }, show)?
+}
+
+/// Writes at the cursor. The user hears what is there now.
+fn Task.write_in(mut t: Task, pid: i64, field: str, name: str, text: str, old: str, typed: str, show: (Event) -> bool) -> Did needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let r = t.tell(control.Request { pid: .Some(pid), text: .Some(typed.clone()), ..control.new_request("insert") }, show)?
+    let action = "type in ${text_json(name)}"
+    let end = did(r, action, "$name: ${shorter(text, 80)}.")
+    if end is .Failed { message, .. } {
+        // The first part of an address can be the address of somebody else.
+        if !is_people(field) { return Did.Failed { action: action, message: "$name: $message" } }
+        let _ = t.press(pid, "command a", 1, show)?
+        let _ = t.press(pid, "delete", 1, show)?
+        return Did.Failed { action: action, message: "$name: $message I took the first part out again." }
+    }
+    // Only what the window shows counts.
+    for i in 0..READ_BACKS {
+        if i > 0 { let _ = t.wires.look(.Some(std.sys.Clock.now() + 40000000))? }
+        let now = t.tell(control.Request { pid: .Some(pid), ..control.new_request("marks") }, show)?.controls ?? []
+        if field_for(field, now) is .Some(at) && same_text(now[at].value ?? "", text) {
+            // A page can put the cursor before the old text.
+            if field == "message" && !same_text(now[at].value ?? "", "$old$typed") { return Did.Failed { action: action, message: "I typed it, but not at the end of the message. Please look at it." } }
+            return end
+        }
+        // The address can be a small label by now.
+        if is_people(field) && t.recipients(pid, show)?.any({ r => r == text || r.contains(text) }) { return end }
+    }
+    Did.Failed { action: action, message: "I typed it, but $name does not show it. Please look at it." }
+}
+
+const READ_BACKS: u64 = 8
+
+/// How to put an address right that speech to text often gets wrong: "two one five" becomes "two and five", and "Gmail" becomes "email".
+fn heard_wrong(w: Words, to: str) -> str {
+    let out = ""
+    for i in 1..w.len() {
+        if i + 1 < w.len() && w.low[i] == "and" && to.contains("@") && is_digit_word(w.low[i - 1]) && is_digit_word(w.low[i + 1]) { out = " If the number is wrong, say change the number to, and then the right one."; break }
+    }
+    if to.ends_with("@email.com") { out = "$out If you said Gmail, say change email to gmail." }
+    out
+}
+
+fn is_digit_word(word: str) -> bool { is_one_of(word, "zero,oh,one,two,three,four,five,six,seven,eight,nine,0,1,2,3,4,5,6,7,8,9") }
+
+/// True if the field has this text. Lines and spaces can differ.
+fn same_text(shown: str, text: str) -> bool { std.text.join(split_words(shown).low, " ").contains(std.text.join(split_words(text).low, " ")) }
+
+/// A mail can have a signature before anybody writes something. It begins with two hyphens in a line of their own.
+fn own_text(body: str) -> str {
+    let out: Vec<str> = []
+    for line in body.split("\n") { if is_one_of(std.text.trim(line), "--,—") { break }; out.push(line.clone()) }
+    // The empty lines before the signature are not the user's.
+    if out.len() < body.split("\n").len() {
+        let n = out.len()
+        while n > 0 && std.text.trim(out[n - 1]).is_empty() { n = n - 1 }
+        out = out.slice(0, n)
+    }
+    let all = std.text.join(out, "\n")
+    if std.text.trim(all).is_empty() { "" } else { all }
+}
+
+/// Shows the To field again. It is before the subject, so Shift Tab goes there from the subject.
+fn Task.open_to(mut t: Task, pid: i64, items: Vec<control.Item>, show: (Event) -> bool) -> Vec<control.Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let .Some(at) = field_for("subject", items) else { return items.clone() }
+    if !(t.hit(pid, items[at], false, show)? is .Did { .. }) { return items.clone() }
+    if t.press(pid, "shift tab", 1, show)? is .Failed { .. } { return items.clone() }
+    (t.tell(control.Request { pid: .Some(pid), ..control.new_request("marks") }, show)?.controls ?? []).clone()
+}
+
+/// An address that was heard wrong must go before the new one comes. Mail pages turn a finished address into a small label, which Delete takes away.
+fn Task.fill_people(mut t: Task, pid: i64, field: str, text: str, add: bool, items: Vec<control.Item>, show: (Event) -> bool) -> Did needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let .Some(at) = field_for(field, items) else { return .NotMine }
+    let name = match field { "cc" => "Cc", "bcc" => "Bcc", _ => "To" }
+    let old = items[at].value ?? ""
+    // Only the addresses of the To field are known.
+    let there = if field == "to" && !add { t.recipients(pid, show)? } else { [] }
+    let first = t.hit(pid, items[at], false, show)?
+    if !(first is .Did { .. }) { return first }
+    if !add && (!old.is_empty() || !there.is_empty()) {
+        if !old.is_empty() { let _ = t.press(pid, "command a", 1, show)?; let _ = t.press(pid, "delete", 1, show)? }
+        let left = t.recipients(pid, show)?
+        if field == "to" && !left.is_empty() {
+            for _i in 0..left.len() * 2 { let _ = t.press(pid, "delete", 1, show)?; left = t.recipients(pid, show)?; if left.is_empty() { break } }
+            if !left.is_empty() { return Did.Failed { action: "type in ${text_json(name)}", message: "I could not take out ${std.text.join(left, " and ")}, so I typed nothing." } }
+        }
+    }
+    t.write_in(pid, field, name, text, "", if add && !old.is_empty() { ", $text" } else { text }, show)?
+}
+
+/// The mail addresses between the start of the To field and the subject. The sender is not one of them.
+fn Task.recipients(mut t: Task, pid: i64, show: (Event) -> bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    recipients_in(t.tell(control.Request { pid: .Some(pid), ..control.new_request("list") }, show)?.controls ?? [])
+}
+
+fn recipients_in(all: Vec<control.Item>) -> Vec<str> {
+    let near = all.filter({ i => is_in_box(i) }).map({ i => i.clone() })
+    let items = if near.is_empty() { all.clone() } else { near }
+    let out: Vec<str> = []
+    let subject = ""
+    for i in items { if is_field(i.role) && fits_field("subject", i) { subject = (i.value ?? "").clone() } }
+    // Without a To field, everything before the subject counts.
+    let inside = !items.any({ i => is_field(i.role) && people_field(i.target ?? i.name) == "to" })
+    for i in items {
+        let name = i.target ?? i.name
+        if !people_field(name).is_empty() { inside = true }
+        if (is_field(i.role) && (fits_field("subject", i) || fits_field("message", i))) || (inside && plain_words(name).starts_with(" from ")) { if inside { break } else { continue } }
+        if !inside { continue }
+        // "Ann Lee (example.com)" is all that Gmail shows after the cursor has left the field.
+        if i.role == "AXStaticText" && short_person(name) && !(!subject.is_empty() && name.contains(subject)) && !out.contains(name) { out.push(name.clone()); continue }
+        for word in "${i.name} ${i.value ?? ""}".replace(",", " ").replace(";", " ").replace("\n", " ").split(" ") {
+            let one = std.text.lower(std.text.trim_matches(word, "<>()[]\"'.:"))
+            if mail_address(Words { raw: [one.clone()], low: [one.clone()] }).is_some() && !out.contains(one) { out.push(one) }
+        }
+    }
+    out
+}
+
+/// "robin205@gmail.com" with another number, or with one part in place of another. None if that is not clear.
+fn changed_address(old: str, from: str, to: str) -> Option<str> {
+    let part = from.clone()
+    if from == "number" {
+        let runs: Vec<str> = [""]
+        for c in old.split("@")[0].chars() { if c >= 48 && c <= 57 { let n = runs.len() - 1; runs[n].push_scalar(c) } else if !runs[runs.len() - 1].is_empty() { runs.push("") } }
+        let found = runs.filter({ r => !r.is_empty() }).map({ r => r.clone() })
+        if found.len() != 1 { return .None }
+        part = found[0].clone()
+    }
+    if part.is_empty() || old.split(part).len() != 2 { return .None }
+    let new = old.replace(part, to)
+    mail_address(Words { raw: [new.clone()], low: [new.clone()] })
+}
+
+/// A name with a mail domain behind it.
+fn short_person(name: str) -> bool {
+    let p = name.split("(")
+    if p.len() != 2 || std.text.trim(p[0]).is_empty() || !p[1].ends_with(")") { return false }
+    let site = p[1][0..p[1].len() - 1].clone()
+    mail_address(Words { raw: ["a@$site"], low: [std.text.lower("a@$site")] }).is_some()
+}
+
+fn near_name(all: Vec<control.Item>, name: str) -> bool { all.any({ i => is_in_box(i) && std.text.trim(plain_words(i.name)) == name }) }
+
+/// A mail that is about to go. `open` is true if the window shows an empty or a filled To field.
+struct Parcel { people: Vec<str>, empty: bool, open: bool }
+
+/// Why this mail should not go now, in words for the user. `to` is the address that the user said last.
+fn Parcel.problem(p: Parcel, anyway: bool, to: str) -> Option<str> {
+    if p.people.is_empty() && p.open { return .Some("I did not send it, because I see no address in the To field.") }
+    if anyway { return .None }
+    if p.people.is_empty() { return .Some("I can't see who gets it. Say send it anyway to send.") }
+    let site = if to.is_empty() { "" } else { to.split("@")[1].clone() }
+    if !to.is_empty() && !p.people.is_empty() && !p.people.any({ x => x == to || (!x.contains("@") && x.ends_with("($site)")) }) { return .Some("The To field shows ${std.text.join(p.people, " and ")}, and not $to, so I did not send it. Say the address again, or say: send it anyway.") }
+    if p.empty { return .Some("The message is still empty, so I did not send it. Say the message, or say: send it anyway.") }
+    .None
+}
+
+fn Parcel.answer(p: Parcel) -> str { if p.people.is_empty() { "I clicked Send, but I can't see who gets it." } else { "Sent to ${std.text.join(p.people, " and ")}." } }
+
+fn sends_anyway(request: str, before: str) -> bool {
+    let said = without_thanks(without_polite(split_words(request))).text()
+    is_one_of(said, ANYWAY) || (is_one_of(said, "yes,yeah,yep,sure,yes please,do it,yes do it") && is_one_of(without_thanks(without_polite(split_words(before))).text(), "$SEND_IT,click send,press send"))
+}
+
+/// The last address that was said for the To field. A later correction of a part changes it in a way that only the window shows.
+fn last_address(heard: Heard) -> str {
+    let out = ""
+    let all = heard.history.map({ h => h.clone() })
+    all.push(heard.before.clone())
+    for h in all {
+        for f in read_fills(h, "") {
+            if f.field == "to" && !f.add { out = mail_address(f.text) ?? "" }
+            if f.field == "fix" || (f.field == "to" && f.add) || f.field == "send" { out = "" }
+        }
+    }
+    out
+}
+
+/// Before anything is sent by voice: who gets it. None if the window has no field for that.
+fn Task.goes_to(mut t: Task, pid: i64, show: (Event) -> bool) -> Option<Parcel> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let all = t.tell(control.Request { pid: .Some(pid), ..control.new_request("list") }, show)?.controls ?? []
+    let near = all.filter({ i => is_in_box(i) }).map({ i => i.clone() })
+    let fields = (if near.is_empty() { all.clone() } else { near }).filter({ i => is_field(i.role) }).map({ i => control.Item { name: (i.target ?? i.name).clone(), ..i.clone() } })
+    if !is_mail(fields) { return .None }
+    let body: Option<str> = if field_for("message", fields) is .Some(i) { .Some(own_text(fields[i].value ?? "")) } else { .None }
+    .Some(Parcel { people: recipients_in(all), empty: body is .Some(b) && std.text.trim(b).is_empty(), open: field_for("to", fields).is_some() || near_name(all, "recipients") })
+}

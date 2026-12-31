@@ -12,13 +12,15 @@ fn outcome(args: Vec<str>) -> str {
 fn returns(args: Vec<str>) -> bool {
     try {
         let sent = request_for(parse_args(args)?)
-        let (_, op, _, _, _) = parse(std.bytes.of_str(std.json.encode<Request>(sent)))?
+        let (_, op, _, _, _, _, _) = parse(std.bytes.of_str(std.json.encode<Request>(sent)))?
         let .Run { action } = op else { return false }
         std.json.encode<Request>(request_for(action)) == std.json.encode<Request>(sent)
     } catch { BadArgs.Pid | BadArgs.Command | Refused { .. } => false }
 }
 
 test "every command survives the trip to the server" {
+    // What belongs to the Mac itself is for the voice app only.
+    assert outcome(["mac", "screenshot"]) == "bad pid" && outcome(["42", "mac", "screenshot"]) == "bad command"
     assert returns(["42"])
     assert returns(["42", "press", "5", "×"])
     assert returns(["42", "pick", "2", "Save"])

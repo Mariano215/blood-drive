@@ -28,6 +28,13 @@ func afterCorrection(_ text: String) -> String? {
     return rest.isEmpty ? nil : rest
 }
 
+/// "No, in Chrome": the user corrects what they said before this sentence.
+func correctsTheLast(_ text: String) -> Bool {
+    let words = plain(withoutFiller(text)).split(separator: " ").map(String.init)
+    guard words.count > 1 else { return false }
+    return ["no", "nope", "wait", "actually", "sorry", "instead"].contains(words[0]) || (words[0] == "i" && ["mean", "meant", "said"].contains(words[1]))
+}
+
 let correctionInstructions = """
     The user spoke and corrected themselves. Write the sentence again as they finally meant it, and nothing else. \
     Remove the part that was corrected and the words of the correction. Keep every other word. If nothing was corrected, repeat the sentence unchanged. Examples:
@@ -60,26 +67,50 @@ func deniesPower(_ text: String) -> Bool {
     plain(text).contains(#/\b(i (cant|cannot|can not|could not|couldnt|wont be able|am unable|am not able|am not allowed|do not have|dont have)|im (unable|not able|not allowed))\b/#)
 }
 
-/// Holds back the first sentence of an answer until it is clear that it does not deny what Blood Drive can do.
+/// The words of somebody who fills in something, such as a mail.
+func asksToFill(_ text: String) -> Bool { plain(text).contains(#/\b(type|enter|write|put|fill|insert|field|subject|message|body|recipient)\b/#) }
+
+/// "Message: are you free.", "I have sent it." and "I will open Safari." Talk does nothing on the Mac, so the model may not say that something was done or will be.
+func claimsWork(_ text: String) -> Bool {
+    if text.contains(#/^\s*(to|cc|bcc|subject|message|body)\s*:/#.ignoresCase()) { return true }
+    let done = "typed|entered|inserted|filled|clicked|pressed|selected|opened|closed|sent|set|changed|updated|added|removed|deleted|moved|saved|scrolled|written|wrote|put"
+    let next = "open|close|type|enter|click|press|select|send|scroll|launch|quit|delete|change", now = "opening|closing|typing|entering|clicking|pressing|selecting|sending|scrolling|launching|quitting|deleting|changing"
+    let words = plain(text)
+    // "Opening a bakery takes time and money" is talk.
+    if words.split(separator: " ").count < 6, words.range(of: "^(ok |okay |sure )?(\(now))\\b", options: .regularExpression) != nil { return true }
+    return ["\\b(i will|ill|i shall|i am going to|im going to|i can now|let me)( (now|just|quickly))* (\(next))\\b", "\\b(i am|im)( (now|just))* (\(now))\\b",
+            "^(\(done))\\b", "^(ok |okay |sure |yes |alright )?(its |it is |all )?done$",
+            "\\b(i|ive|i have)( (have|just|already|now))* (\(done))\\b",
+            "\\b(it|that|this|message|mail|email|subject|field|text|address|window|app|page|tab|file)( is| was| has been|s)( (now|already|just))* (\(done))\\b"]
+        .contains { words.range(of: $0, options: .regularExpression) != nil }
+}
+
+/// "Did you send it?" is about something that can have happened before.
+func asksWhatHappened(_ said: String) -> Bool { plain(said).contains(#/^(did|have|has|had|was|were|is|are|what|which|who|when|where|why|how)\b/#) }
+
+/// Holds back each sentence of an answer until it is clear that it does not deny what Blood Drive can do, and does not claim that something was done.
 struct DenialGuard {
     private var held = "", decided = false
-    private(set) var denied = false
+    private let claims: Bool
+    private(set) var denied = false, claimed = false
 
-    /// `on` is false if the user asked for nothing on this Mac. Then nothing is held back.
-    init(on: Bool) { decided = !on }
+    /// `on` is false if the user asked for nothing on this Mac. `claims` is false if something was really done.
+    init(on: Bool, claims: Bool = false) { decided = !on; self.claims = claims }
 
     /// What may be spoken now.
     mutating func add(_ text: String) -> String {
         if denied { return "" }
-        if decided { return text }
+        if decided, !claims { return text }
         held += text
         return held.contains { ".!?\n".contains($0) } ? finish() : ""
     }
 
     mutating func finish() -> String {
-        if decided || denied { return "" }
-        if deniesPower(held) { denied = true; return "" }
+        if denied { return "" }
+        claimed = claims && claimsWork(held)
+        if claimed || (!decided && deniesPower(held)) { denied = true; held = ""; return "" }
         decided = true
+        defer { held = "" }
         return held
     }
 }

@@ -163,12 +163,71 @@ final class TalkKeyTests: XCTestCase {
     func testAQuestionOnTheScreenIsLeftAlone() {
         var key = TalkKey()
         for talk in [TalkKey.Talk.on, .answering, .off] {
-            XCTAssertEqual(key.down(at: 0, talk, asking: true), .nothing)
+            XCTAssertEqual(key.down(at: 0, talk, question: .other), .nothing)
             XCTAssertEqual(key.up(at: 2, talk), .nothing)
         }
         // The question came during the long press. The microphone still goes off.
         XCTAssertEqual(key.down(at: 3, .off), .start)
         XCTAssertEqual(key.up(at: 6, .on), .finish)
+    }
+
+    func testAPressOverAnOwnQuestionHearsOnlyTheAnswer() {
+        var key = TalkKey()
+        XCTAssertEqual(key.down(at: 0, .answering, question: .mine), .hearAnswer)
+        XCTAssertEqual(key.up(at: 0.1, .answering), .endAnswer, "also after a short press, or the microphone would stay on")
+        XCTAssertEqual(key.down(at: 1, .answering, question: .mine), .hearAnswer)
+        XCTAssertEqual(key.up(at: 2, .off), .nothing, "the answer ended the talk while the key was down")
+        // The microphone is on already.
+        XCTAssertEqual(key.down(at: 3, .on, question: .mine), .nothing)
+        XCTAssertEqual(key.up(at: 4, .on), .nothing)
+        XCTAssertEqual(key.down(at: 5, .answering), .again, "without a question, it is a new talk as before")
+    }
+
+    /// Renders to memory. The microphone gives a tone.
+    func testTheMicrophoneIsOnAgainOnlyWhileTheKeyIsDown() throws {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let sound = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
+        sound.frameLength = 4096
+        for i in 0..<4096 { sound.floatChannelData![0][i] = sin(Float(i) / 10) / 2 }
+        let audio = LiveAudio(makeEngine: {
+            let engine = AVAudioEngine()
+            try! engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
+            XCTAssertTrue(engine.inputNode.setManualRenderingInputPCMFormat(format) { _ in sound.audioBufferList })
+            // The engine takes the microphone only if something uses it.
+            engine.connect(engine.inputNode, to: engine.mainMixerNode, format: format)
+            return engine
+        })
+        func render() throws {
+            let out = AVAudioPCMBuffer(pcmFormat: audio.engine.manualRenderingFormat, frameCapacity: 4096)!
+            for _ in 0..<20 { _ = try audio.engine.renderOffline(4096, to: out); usleep(2_000) }
+        }
+        let lock = NSLock()
+        var first = 0, second = 0
+        try audio.start { _ in lock.withLock { first += 1 } }
+        try render()
+        XCTAssertGreaterThan(lock.withLock { first }, 0)
+        audio.stopHearing()
+        usleep(300_000)
+        // The key went up before macOS had started anything.
+        audio.expectAnswer()
+        audio.endAnswer()
+        XCTAssertFalse(try audio.hearAnswer { _ in lock.withLock { second += 1 } })
+        usleep(200_000)
+        audio.expectAnswer()
+        XCTAssertTrue(try audio.hearAnswer { _ in lock.withLock { second += 1 } })
+        try render()
+        let heard = lock.withLock { second }
+        XCTAssertGreaterThan(heard, 0)
+        audio.endAnswer()
+        try? render()
+        usleep(300_000)
+        try render()
+        XCTAssertLessThanOrEqual(lock.withLock { second }, heard + 1, "nothing counts after the key is up")
+        // The voice still plays, on an engine without a microphone.
+        audio.play([Float](repeating: 0.1, count: 24_000))
+        usleep(100_000)
+        XCTAssertTrue(audio.engine.isRunning)
+        audio.stop()
     }
 
     /// A program with the name of the question window, but without a window. Not the real name, because a real question can be open now.

@@ -128,6 +128,7 @@ fn Identity.is_blocked(a: Identity, rules: Rules) -> bool needs { Guard } {
 
 /// Lets a request into an app, or fails. It asks the user the first time. Nothing in the app may be
 /// read or changed before this. If `note` has a caller, the user must have allowed the app for that assistant.
+/// `ticket.meant` is true if the user named this app or had it in front. Then no question is needed, unless an assistant asks.
 /// `closes` is true if the only act is to close the app. That always asks by itself, reads no window and gives no text
 /// to anybody, so one question is enough, and its Yes is not remembered. All other rules hold.
 pub fn enter(folder: str, subject: Subject, closes: bool, ticket: Ticket, mut note: usage.Deed) -> Entry needs { Guard, std.sys.Fs } fails { Fault } {
@@ -147,7 +148,7 @@ pub fn enter(folder: str, subject: Subject, closes: bool, ticket: Ticket, mut no
     note.app = .Some(plain_app_name(holder.program))
     if holder.is_blocked(rules) { fail blocked(holder.program) }
     if note.caller.is_some() && holder.is_closed_to_assistants() { fail closed(holder.program) }
-    if !closes && !is_allowed(folder, rules, holder, note.caller) {
+    if !closes && !(ticket.meant() && note.caller.is_none()) && !is_allowed(folder, rules, holder, note.caller) {
         let remembered = !holder.id.is_empty()
         let place = if holder.bundles.is_empty() { program.clone() } else { holder.bundles[0].clone() }
         let detail = "It is at ${quoted(place)}. ${if remembered { "Yes is remembered." } else { "It has no identifier, so Yes counts for this request only." }} No counts for this request only."
@@ -166,6 +167,34 @@ pub fn enter(folder: str, subject: Subject, closes: bool, ticket: Ticket, mut no
         if remembered { remember(folder, holder, note.caller) ?? () }
     }
     Entry { subject: subject.clone(), app: app, every: rules.every, warning: rules.warning.clone() }
+}
+
+/// True if this app may be used without a question. `voice` is true if the user spoke while it was in front. It asks nothing and reads nothing in the app.
+fn may_use(folder: str, pid: i32, voice: bool, caller: Option<str>) -> bool needs { Guard, std.sys.Fs } {
+    let subject = Subject.Process { pid: pid }
+    let program = program_now(subject)
+    let rules = try { read_rules(folder)? } catch { Fault { .. } => return false }
+    let app = identify(program)
+    let holder = installed(subject, app)
+    if program.is_empty() || app.is_own() || program.starts_with(QUESTION_WINDOWS) || app.is_blocked(rules) || holder.is_blocked(rules) { return false }
+    if caller.is_some() && (app.is_closed_to_assistants() || holder.is_closed_to_assistants()) { return false }
+    (voice && caller.is_none()) || is_allowed(folder, rules, holder, caller)
+}
+
+/// Where the voice app of this Blood Drive can be: inside the same app, as in the download, or beside it, as after a build.
+pub fn voice_programs(server: str) -> Vec<str> {
+    let bundles = bundles_of(server)
+    if bundles.is_empty() { return [] }
+    let folder = bundles[0].split("/")
+    folder.truncate(folder.len() - 1)
+    let inside = "Blood Drive Voice.app/Contents/MacOS/BloodVoice"
+    ["${bundles[0]}/Contents/Helpers/$inside", "${std.text.join(folder, "/")}/$inside"]
+}
+
+/// True for the program files of Blood Drive and of the window that asks. An app behind them counts as the one in front.
+pub fn is_ours(program: str) -> bool {
+    let name = last_part(program)
+    program.starts_with(QUESTION_WINDOWS) || OWN_PROGRAMS.split(",").any({ n => std.text.eq_fold(n, name) })
 }
 
 /// Fails if the process is another program now, or gone. Its number can go to another app at any time.

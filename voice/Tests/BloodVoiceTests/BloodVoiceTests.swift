@@ -460,7 +460,7 @@ final class BloodVoiceTests: XCTestCase {
             var seen: [String] = []
             let path = try standIn(connections: 2, forever: true) { request in
                 lock.withLock { seen.append(request) }
-                return request.contains("ping") ? (new ? #"{"ok":true,"features":["session"]}"# : #"{"ok":true}"#) : #"{"ok":true}"#
+                return request.contains("ping") ? (new ? #"{"ok":true,"features":["session","everyday"]}"# : #"{"ok":true}"#) : #"{"ok":true}"#
             }
             let control = try SocketControl(path: path)
             control.session = "abc"
@@ -468,6 +468,7 @@ final class BloodVoiceTests: XCTestCase {
             _ = control.open("Notes")
             let opens = lock.withLock { seen.filter { $0.contains("open") } }
             XCTAssertEqual(opens.map { $0.contains("abc") }, [new, new])
+            XCTAssertEqual(opens.map { $0.contains("meant") }, [new, new], "an app that the user named needs no question")
             XCTAssertEqual(lock.withLock { seen.count }, 3, "it asks once what the app can do")
         }
     }
@@ -1056,6 +1057,22 @@ final class BloodVoiceTests: XCTestCase {
         }
     }
 
+    func testAModelsWordsAreNoYes() throws {
+        let lock = NSLock()
+        var closes: [String] = []
+        let path = try standIn(connections: 2, forever: true) { request in
+            if request.contains("close") { lock.withLock { closes.append(request) } }
+            return #"{"ok":true,"features":["close"]}"#
+        }
+        let control = try SocketControl(path: path)
+        for reworded in [false, true] { _ = runTool("close_app", ["app": "Finder", "reworded": reworded], said: "close Finder", control: control) }
+        XCTAssertEqual(lock.withLock { closes.map { $0.contains("said") } }, [true, false])
+        for reworded in [false, true] {
+            let line = String(decoding: Heard(request: "click send", before: "", marks: [], reworded: reworded).line, as: UTF8.self)
+            XCTAssertEqual(line.contains("reworded"), reworded)
+        }
+    }
+
     func testOnlyAClickAnswersAQuestion() throws {
         let lock = NSLock()
         var seen: [String] = []
@@ -1236,6 +1253,20 @@ final class BloodVoiceTests: XCTestCase {
         for words in ["stop finder", "yes"] { _ = try await late.reply(to: words, say: { _ in }, act: { _, _, _ in XCTFail("too late"); return "ok" }) }
     }
 
+    func testTheLogOfEverythingIsOffInEveryNormalBuild() { XCTAssertFalse(DebugLog.on) }
+
+    func testWordsAboutTheScreenNeedNoAppName() async throws {
+        for text in ["select Robin Example", "click the blue one", "please choose my account", "use the first account", "log in as Robin", "can you scroll to the end"] { XCTAssertTrue(pointsAtScreen(text), text) }
+        for text in ["choose a name for my dog", "how do I select a row", "pick a number", "use less salt", "select it, never mind", "mike click the thing", "click"] { XCTAssertFalse(pointsAtScreen(text), text) }
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        // No model is asked what kind of sentence it is.
+        ScriptedModel.replies = []
+        var ran: [String] = []
+        _ = try await Chat(model: "scripted", mode: .local).reply(to: "log in as Robin", say: { _ in }, act: { tool, _, said in ran.append("\(tool) \(said)"); return "Done." })
+        XCTAssertEqual(ran, ["do_task log in as Robin"])
+    }
+
     func testTheModelNeverHasTheLastWordOnWhatItCanDo() async throws {
         URLProtocol.registerClass(ScriptedModel.self)
         defer { URLProtocol.unregisterClass(ScriptedModel.self) }
@@ -1265,6 +1296,40 @@ final class BloodVoiceTests: XCTestCase {
         for text in ["You can't do that in Word.", "It is closed.", "I can do that."] { XCTAssertFalse(deniesPower(text), text) }
     }
 
+    /// The sentences of a real try. The model said that the message was in the mail, and nothing had been typed.
+    func testTalkNeverSaysThatSomethingWasDone() async throws {
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        func says(_ text: String) -> String { #"{"message":{"content":"\#(text)"}}"# }
+        for (words, answer, result, spoken) in [
+            ("message are you free on friday", "Message: are you free on friday.", "Message: are you free on friday.", "Message: are you free on friday."),
+            ("in the message in the email", "The message is already set to lunch.", notForTheWindow, "I heard: in the message in the email. I did nothing. Please say it in another way."),
+            ("in the message in the email are you free on friday", "Sure. The message is already set to are you free on friday.", "That did not work. I see no such field.", "I see no such field."),
+            ("the topic is lunch", "I have changed the subject.", notForTheWindow, "I heard: the topic is lunch. I did nothing. Please say it in another way."),
+        ] {
+            // Twice, because a sentence that can be work is first sorted by the model.
+            ScriptedModel.replies = [says(answer), says(answer)]
+            var heard: [String] = [], ran: [String] = []
+            _ = try await Chat(model: "scripted", mode: .local).reply(to: words, say: { heard.append($0) }, act: { tool, _, _ in ran.append(tool); return result })
+            XCTAssertEqual(heard.joined(separator: " ").replacingOccurrences(of: "  ", with: " "), spoken, words)
+            XCTAssertEqual(ran, [everydayName], words)
+        }
+        for text in ["Message: hello.", "I sent it.", "I've already typed that.", "Clicked Send.", "The email has been sent.", "It's now set to lunch.", "Done.", "I will open Safari for you.", "I'll close the email application.", "I am opening Safari.", "Opening Safari.", "Let me close that.", "Okay, sending it now."] { XCTAssertTrue(claimsWork(text), text) }
+        for text in ["Rome was founded long ago.", "I can open that for you.", "Shall I send it?", "What should the message say?", "You sent it yesterday.", "The store is open.", "I will tell you a joke.", "Let me think.", "I will write you a poem.", "Opening a bakery takes time and money.", "It will open at nine.", "I am happy to help."] { XCTAssertFalse(claimsWork(text), text) }
+        // "OK Safari" opens it. The other words are talk, or name an app that people also talk about.
+        let apps = ["Safari", "Music", "Comfy Desktop"]
+        for (text, app) in [("ok safari", "Safari"), ("Okay, Safari.", "Safari"), ("okay comfy desktop", "Comfy Desktop")] {
+            let found = directRequest(text, installed: { apps }, others: [:])
+            XCTAssertEqual(found?.app, app, text)
+            XCTAssertEqual(found?.tool, "open_app", text)
+        }
+        for text in ["okay", "okay music", "ok safari is slow", "safari"] { XCTAssertNil(directRequest(text, installed: { apps }, others: [:]), text) }
+        // The To field is compared with the address that was said, also without a held key.
+        let line = String(decoding: Heard(request: "send it", before: "", marks: [], history: ["to robin at example dot com"]).line, as: UTF8.self)
+        XCTAssertTrue(line.contains(#""history":["to robin at example dot com"]"#) && !line.contains("loose"), line)
+        XCTAssertTrue(asksWhatHappened("Did you send it?") && !asksWhatHappened("send it"))
+    }
+
     /// A stand-in for the client: a shell script that gets the request on its input.
     private func client(_ script: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("client-\(UUID().uuidString)")
@@ -1280,10 +1345,14 @@ final class BloodVoiceTests: XCTestCase {
             request=$(cat)
             echo '{"event":"waiting"}'
             echo '{"event":"step","step":1,"action":"open","ok":true}'
-            echo "{\"event\":\"done\",\"answer\":\"$1 $2 $3 $request\"}"
+            echo '{"event":"marks","pid":7,"marks":[{"number":3,"role":"AXButton","name":"Send","place":{"x":1,"y":2,"width":30,"height":10}}]}'
+            words=$(printf %s "$request" | tr -cd 'a-z ')
+            echo "{\"event\":\"done\",\"answer\":\"$1 $2 $3 $4 $words\"}"
             """#))
-        XCTAssertEqual(good.run("write tea", waiting: { waits += 1 }, goesOn: { steps += 1 }), .done("ask --events - write tea"))
-        XCTAssertEqual([waits, steps], [1, 2])
+        defer { Marks.shared.hide() }
+        XCTAssertEqual(good.run("write tea", waiting: { waits += 1 }, goesOn: { steps += 1 }), .done("ask --events --heard - beforemarksrequestwrite tea"))
+        XCTAssertEqual([waits, steps], [1, 3])
+        XCTAssertEqual(Marks.shared.current().first?["name"] as? String, "Send")
         XCTAssertFalse(good.isRunning)
         XCTAssertEqual(TaskRunner(client: try client("cat >/dev/null; echo '{\"event\":\"failed\",\"message\":\"no\"}'; exit 1")).run("x", waiting: {}), .failed("no"))
         XCTAssertEqual(TaskRunner(client: try client("cat >/dev/null; echo too old >&2; exit 70")).run("x", waiting: {}), .failed("too old"))
@@ -1304,6 +1373,150 @@ final class BloodVoiceTests: XCTestCase {
         let end = await task.value
         XCTAssertEqual(end, .stopped)
         XCTAssertLessThan(now() - asked, 0.5)
+    }
+
+    func testTheClientSaysIfItNeedsNoModel() throws {
+        let runner = TaskRunner(client: try client(#"[ "$1 $2 $3" = "understands --heard -" ] && grep -q 'scroll down'"#))
+        XCTAssertTrue(runner.understands(Heard(request: "scroll down", before: "", marks: [])))
+        XCTAssertFalse(runner.understands(Heard(request: "write a poem", before: "", marks: [])))
+        XCTAssertFalse(TaskRunner(client: URL(fileURLWithPath: "/nowhere")).understands(Heard(request: "scroll down", before: "", marks: [])))
+        let line = try JSONSerialization.jsonObject(with: Heard(request: "a \"b\"\n", before: String(repeating: "x", count: 2000), marks: []).line) as? [String: Any]
+        XCTAssertEqual(line?["request"] as? String, "a \"b\"\n")
+        XCTAssertEqual(line?["before"] as? String, "", "too long, and the client would refuse all of it")
+    }
+
+    func testEverydayCommandsReachNoModelAndACorrectionKnowsWhatItCorrects() async throws {
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        // A call of the model would fail.
+        ScriptedModel.replies = []
+        let chat = Chat(model: "test", mode: .local)
+        chat.understands = { text, _ in !text.contains("poem") }
+        var did: [String] = [], said: [String] = [], result = quietly
+        func say(_ text: String) async throws {
+            _ = try await chat.reply(to: text, say: { said.append($0) }, act: { tool, arguments, words in
+                did.append("\(tool) | \(toolArguments(arguments)["before"] ?? "") | \(words)")
+                return result
+            })
+        }
+        try await say("Go to gmail.com.")
+        try await say("No, in Chrome, enter gmail.com in the URL.")
+        XCTAssertEqual(did, ["everyday |  | Go to gmail.com.", "everyday | Go to gmail.com. | No, in Chrome, enter gmail.com in the URL."])
+        XCTAssertEqual(said, [quietly, quietly])
+        try await say("No, in Safari.")
+        XCTAssertTrue(did.last!.contains("| Go to gmail.com. |"), "a second correction still has the address")
+        said = []
+        result = "That did not work. I see nothing called Send in Mail."
+        try await say("Click Send")
+        XCTAssertEqual(said, ["I see nothing called Send in Mail."])
+        let count = did.count
+        // Nothing is done, and the model only says so.
+        ScriptedModel.replies = [#"{"message":{"content":"Okay."}}"#]
+        try await say("Click Send, no, never mind")
+        XCTAssertEqual(did.count, count)
+        // A page that is not clear is no question for the model either.
+        chat.understands = { _, _ in false }
+        said = []
+        try await say("Go to the website")
+        XCTAssertEqual(said, ["I heard: Go to the website. I did nothing. Say the address with its dot, such as gmail dot com."])
+        XCTAssertEqual(did.count, count)
+        for text in ["go to gmail com", "in Safari go to gmail com", "Navigate to gmail.com, please", "open the website", "enter gmail.com in the URL", "goto gmailcom"] { XCTAssertTrue(asksForPage(text), text) }
+        for text in ["go to bed", "I will go to the store", "open Safari", "what is a website", "type hello", "Anna, go to the net shop"] { XCTAssertFalse(asksForPage(text), text) }
+        for text in ["no", "open the no name file", "stop"] { XCTAssertFalse(correctsTheLast(text), text) }
+        for text in ["No, in Chrome", "um wait, the second one", "I meant Safari"] { XCTAssertTrue(correctsTheLast(text), text) }
+    }
+
+    func testLooseWordsAreFirstAboutTheWindowAndThenTalk() async throws {
+        URLProtocol.registerClass(ScriptedModel.self)
+        defer { URLProtocol.unregisterClass(ScriptedModel.self) }
+        // A call of the model would fail.
+        ScriptedModel.replies = []
+        let chat = Chat(model: "test", mode: .local)
+        var sent: [[String: Any]] = [], said: [String] = [], result = "Clicked Robin Example."
+        func say(_ text: String, loose: Bool = true) async throws {
+            _ = try await chat.reply(to: text, loose: loose, say: { said.append($0) }, act: { tool, arguments, words in
+                sent.append(toolArguments(arguments).merging(["tool": tool, "words": words]) { $1 })
+                return result
+            })
+        }
+        try await say("yeah, that first one up there")
+        XCTAssertEqual(said, ["Clicked Robin Example."])
+        XCTAssertEqual(sent.last?["words"] as? String, "yeah, that first one up there")
+        XCTAssertEqual(sent.last?["history"] as? [String], [])
+        try await say("and the one below")
+        XCTAssertEqual(sent.last?["history"] as? [String], ["yeah, that first one up there"])
+        XCTAssertEqual(sent.last?["loose"] as? Bool, true)
+        // Nothing in the window: the chat model answers the same sentence.
+        ScriptedModel.replies = [#"{"message":{"content":"It is deep."}}"#]
+        (result, said) = (notForTheWindow, [])
+        try await say("how deep is the ocean")
+        XCTAssertEqual(said.joined(), "It is deep.")
+        // Without the key nothing is sent.
+        ScriptedModel.replies = [#"{"message":{"content":"Very old."}}"#]
+        let count = sent.count
+        try await say("how old is the moon", loose: false)
+        XCTAssertEqual(sent.count, count)
+        for text in ["click the blue one", "open my email", "go to gmail.com"] { XCTAssertTrue(beginsAsCommand(text), text) }
+        for text in ["Lucy carry this box upstairs", "I will open the window", "how deep is the ocean"] { XCTAssertFalse(beginsAsCommand(text), text) }
+        XCTAssertEqual(PracticeControl().looseTask(Heard(request: "x", before: "", marks: []), say: { _ in }), .talk)
+    }
+
+    func testTheClientSaysThatItIsTalk() throws {
+        let runner = TaskRunner(client: try client(#"grep -q '"history":\["a"\],"loose":true' && echo '{"event":"talk"}'; echo '{"event":"failed","message":"no"}'; exit 1"#))
+        XCTAssertEqual(runner.run(Heard(request: "x", before: "", marks: [], loose: true, history: ["a"]), waiting: {}), .talk)
+        XCTAssertEqual(runner.run("x", waiting: {}), .failed("no"))
+    }
+
+    func testOnlyAWholeSentenceIsASpokenAnswer() {
+        for text in ["Yes.", "yeah", "um, okay", "Yes, please.", "Go ahead.", "do it", "Allow it."] { XCTAssertEqual(spokenAnswer(text), true, text) }
+        for text in ["No.", "Don't!", "no thanks", "Cancel.", "no, don't do it"] { XCTAssertEqual(spokenAnswer(text), false, text) }
+        for text in ["", "um", "yes but use mail", "yes or no", "is it", "that", "it", "no yes", "yes no", "I said yes to Anna", "press yes"] { XCTAssertNil(spokenAnswer(text), text) }
+        XCTAssertFalse(questionByVoice.lowercased().contains("yes"), "its echo would be an answer")
+    }
+
+    func testASpokenAnswerGoesOverItsOwnConnection() throws {
+        let lock = NSLock(), sent = expectation(description: "answer")
+        var seen: [String] = []
+        let control = try SocketControl(path: standIn(connections: 2, forever: true) { request in
+            lock.withLock { seen.append(request) }
+            sent.fulfill()
+            return #"{"ok":true}"#
+        })
+        control.answer(true)
+        wait(for: [sent], timeout: 2)
+        let request = try JSONSerialization.jsonObject(with: Data(lock.withLock { seen[0] }.utf8)) as? [String: Any]
+        XCTAssertEqual(request?["op"] as? String, "answer")
+        XCTAssertEqual(request?["on"] as? Bool, true)
+    }
+
+    func testNumbersOnTheScreen() {
+        let marks = Marks()
+        var drawn: [[Int]] = []
+        marks.changed = { drawn.append($0.map(\.number)) }
+        let item: [String: Any] = ["number": 4, "name": "Send", "role": "AXButton", "place": ["x": 10.0, "y": 20.0, "width": 50.0, "height": 20.0]]
+        marks.set([item, ["number": 5]], of: 7, at: 100)
+        XCTAssertEqual(marks.current(at: 129).count, 2)
+        XCTAssertEqual(marks.current(at: 131).count, 0, "the window has probably changed")
+        marks.cameForward(7)
+        XCTAssertEqual(drawn, [[4]], "one without a place is not drawn")
+        let old = marks.version
+        marks.set([item], of: 7)
+        marks.hide(ifStill: old)
+        XCTAssertEqual(drawn.count, 2, "these are newer")
+        marks.cameForward(8)
+        XCTAssertEqual(drawn, [[4], [4], []])
+        marks.hide()
+        XCTAssertEqual(drawn.count, 3)
+
+        // The second screen is left of the first one. Nothing covers another number or leaves the screen.
+        let left = CGRect(x: -1000, y: 0, width: 1000, height: 800), right = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        func mark(_ n: Int, _ x: Double, _ y: Double) -> Mark { Mark(number: n, name: "", place: CGRect(x: x, y: y, width: 40, height: 20)) }
+        let all = [mark(1, -900, 5), mark(2, 0, 0), mark(3, 2, 1), mark(4, 985, 790)], size = { (_: Int) in CGSize(width: 20, height: 15) }
+        XCTAssertEqual(tagPlaces(all, in: left, size: size).map(\.number), [1])
+        let tags = tagPlaces(all, in: right, size: size)
+        XCTAssertEqual(tags.map(\.number), [2, 3, 4])
+        XCTAssertTrue(tags.allSatisfy { right.contains($0.place) })
+        XCTAssertFalse(tags[0].place.intersects(tags[1].place))
     }
 
     func testATaskNeedsTheUsersOwnWords() {

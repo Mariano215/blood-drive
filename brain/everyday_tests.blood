@@ -1,0 +1,190 @@
+namespace brain
+
+const INSTALLED: Vec<str> = ["Finder", "Google Chrome", "Safari", "Notes", "Calculator", "System Settings", "Mail", "Slack", "Microsoft Word", "TextEdit", "Visual Studio Code"]
+
+fn read(text: str) -> str { read_after(text, "") }
+
+fn read_after(text: str, before: str) -> str {
+    let .Some(all) = read_commands(text, before, INSTALLED) else { return "model" }
+    std.text.join(all.map({ c => "${if c.app is .Some(a) { "[$a] " } else { "" }}${say(c.what)}" }), "; ")
+}
+
+fn say(w: What) -> str {
+    match w {
+        .Go { url, .. } => "go $url",
+        .Search { words, site } => "search $site: $words",
+        .Click { name, kind, at, sure, clear } => "click $name/$kind${if at is .Some(n) { " #$n" } else { "" }}${if sure { "" } else if clear { "?" } else { "??" }}",
+        .Number { number } => "number $number",
+        .Numbers { on } => if on { "numbers" } else { "no numbers" },
+        .Keys { keys, times } => if times == 1 { keys.clone() } else { "$keys x$times" },
+        .CloseWindow => "close window",
+        .Type { text, field } => "type '$text'${if field is .Some(f) { " in $f" } else { "" }}",
+        .Open { app } => "open $app",
+        .Menu { names } => "menu $names",
+        .Mac { name } => "mac $name",
+        .Close { app } => "close ${app ?? "front"}",
+    }
+}
+
+test "the four sentences that failed" {
+    assert read("Open Chrome.") == "open Google Chrome"
+    assert read("Select the Robin Example card.") == "click robin example/card?"
+    assert read("Go to gmail.com.") == "go https://gmail.com"
+    assert read_after("No, in Chrome, enter gmail.com in the URL.", "go to gmail.com") == "[Google Chrome] go https://gmail.com"
+    assert read_after("no in chrome", "go to gmail.com") == "[Google Chrome] go https://gmail.com"
+    assert read("In Chrome, enter gmail.com in the URL") == "[Google Chrome] go https://gmail.com"
+}
+
+test "web addresses" {
+    for text in ["go to gmail dot com", "Can you go to Gmail.com, please?", "visit gmail.com", "gmail.com", "open gmail.com in a new tab", "enter gmail.com in the address bar", "take me to the website gmail.com"] { assert read(text) == "go https://gmail.com" }
+    assert read("go to gmail") == "go https://mail.google.com/" && read("open YouTube") == "go https://www.youtube.com/"
+    assert read("go to github.com/Mariano215/blood-drive") == "go https://github.com/Mariano215/blood-drive"
+    assert read("go to github dot com slash openai") == "go https://github.com/openai"
+    assert read("go to new york times dot com") == "go https://newyorktimes.com" && read("open https://a.example/B?c=D") == "go https://a.example/B?c=D"
+    assert read("go to docs.google.com in Safari") == "[Safari] go https://docs.google.com"
+    assert read("open gmail.com in the browser") == "[*browser*] go https://gmail.com" || read("open gmail.com in the browser") == "go https://gmail.com"
+    for text in ["go to bed", "go to the store", "open the door", "it is 3.5", "meet at 5 p.m.", "go to ann@example.com"] { assert !read(text).contains("https") }
+    // An installed app wins for open, and the site for go to.
+    assert read("open Slack") == "open Slack" && read("go to Notes") == "open Notes" && read("switch to word") == "open Microsoft Word" && read("open settings") == "open System Settings"
+}
+
+test "accounts and addresses in other words" {
+    assert read("select Robin Example") == "click robin example/" || read("select Robin Example") == "click robin example/?"
+    assert read("log in as Robin") == "click robin/" && read("sign in with robin@example.com") == "click robin@example.com/"
+    assert read("use the first account") == "click /account #1" && read("select my account") == read("choose my account")
+    assert read("enter gmail.com") == "go https://gmail.com" && read("enter the url gmail.com") == "go https://gmail.com" && read("open gmail.com in this window") == "go https://gmail.com"
+    // Not clear enough, so it is no everyday command.
+    assert read("choose a name for my dog").ends_with("??") && !understands("choose a name for my dog", Heard.nothing(), []) && understands("select Robin Example", Heard.nothing(), [])
+    for text in ["select every file", "use the calculator", "enter my name"] { assert read(text) == "model" }
+}
+
+test "several commands in one sentence" {
+    assert read("Open Chrome and go to gmail.com") == "open Google Chrome; go https://gmail.com"
+    assert read("open a new tab, go to youtube and search youtube for cat videos") == "command t; go https://www.youtube.com/; search youtube: cat videos"
+    assert read("type hello and press return") == "type 'hello'; return" && read("Type Hello, Ann. Then press Enter.") == "type 'Hello, Ann'; return"
+    assert read("type salt and pepper") == "type 'salt and pepper'" && read("type bread and open the door") == "type 'bread and open the door'"
+    assert read("scroll down and click Sign in") == "pagedown; click sign in/"
+    assert read("click compose, type ann@example.com in the To field") == "click compose/; type 'ann@example.com' in to"
+    assert read("open notes and write a poem about tea") == "model" && read("go to gmail.com and tell me who wrote") == "model"
+}
+
+test "clicks" {
+    assert read("click Save") == "click save/" && read("click on the Sign In button") == "click sign in/button" && read("press the send button") == "click send/button?"
+    assert read("click the second link") == "click /link #2" && read("click the last email") == "click /email #0" && read("choose the 3rd row") == "click /row #3?"
+    assert read("click 12") == "number 12" && read("click number twenty three") == "number 23" && read("number seven") == "number 7" && read("tap one hundred and four") == "number 104"
+    assert read("click File") == "click file/" && read("click the profile") == "click profile/"
+    assert read("open the Robin Example profile") == "click robin example/profile?" && read("click Save in Notes") == "[Notes] click save/"
+    assert read("show numbers") == "numbers" && read("show me the numbers") == "numbers" && read("hide the numbers") == "no numbers"
+    for text in ["press two plus two in calculator", "press 5", "press the percent button", "select every file", "click", "press clear"] { assert read(text) == "model" }
+}
+
+test "keys, tabs and scrolling" {
+    let all = [("new tab", "command t"), ("open a new tab", "command t"), ("close this tab", "command w"), ("go back", "command ["), ("Refresh the page.", "command r"), ("next tab", "control tab"), ("go to tab three", "command 3"), ("second tab", "command 2"),
+               ("press enter", "return"), ("hit the tab key twice", "tab x2"), ("press command shift t", "shift command t"), ("command c", "command c"), ("press down three times", "down x3"), ("press control option b", "control option b"),
+               ("scroll down", "pagedown"), ("scroll up a little bit", "up x6"), ("scroll down 3 times", "pagedown x3"), ("scroll to the bottom", "end"), ("scroll all the way up", "home"), ("page down", "pagedown"),
+               ("select all", "command a"), ("copy that", "command c"), ("undo", "command z"), ("save the document", "command s"), ("zoom in", "command ="), ("close the window", "close window"), ("quit this app", "close front"), ("close Safari", "close Safari")]
+    for a in all { assert read(a.0) == a.1 }
+    for text in ["back in my day", "up", "return", "save money", "copy the first line to notes", "undo the damage", "scroll"] { assert read(text) == "model" }
+}
+
+test "typing and searching" {
+    assert read("type Hello World.") == "type 'Hello World'" && read("Type: is it four? I think so.") == "type 'is it four? I think so.'"
+    assert read("dictate the words See you at 5") == "type 'See you at 5'" && read("type tea in Notes") == "[Notes] type 'tea'"
+    assert read("enter Ann Lee into the full name field") == "type 'Ann Lee' in full name" && read("type cats in the search box") == "type 'cats' in search"
+    for text in ["type an email to Ann about lunch", "write a letter to Bob", "enter the room", "put the cat out", "write down my number"] { assert read(text) == "model" }
+    assert read("search for blue shoes") == "search : blue shoes" && read("google blue shoes") == "search google: blue shoes" && read("search YouTube for jazz") == "search youtube: jazz" && read("find tents on amazon") == "search amazon: tents"
+    assert read("look up the weather on google") == "search google: the weather" && read("find my keys") == "model" && read("look up the word") == "model"
+    assert search_url("blue shoes & Ü", "") == .Some("https://www.google.com/search?q=blue%20shoes%20%26%20%C3%9C")
+}
+
+test "corrections" {
+    assert read_after("no, Safari", "open Chrome") == "open Safari" && read_after("No, I meant outlook.com", "go to gmail.com") == "go https://outlook.com"
+    assert read_after("wait, go to gmail.com", "go to outlook.com") == "go https://gmail.com" && read_after("no in Safari please", "search youtube for jazz") == "[Safari] search youtube: jazz"
+    assert read_after("no, in Chrome", "write a poem about tea") == "model" && read("no in Chrome") == "model"
+}
+
+test "only the thing, without a verb" {
+    assert read("first email") == "click /email #1?" && read("The third link.") == "click /link #3?" && read("last message in the list") == "click /message #0?"
+    assert read("first email in Notes") == "[Notes] click /email #1?"
+    for text in ["gmailcom", "gmail com", "gmail.com", "Gmail dot com."] { assert read(text) == "go https://gmail.com" }
+    for text in ["first email in the morning", "the first message to Bob was late", "the second time", "first", "safety net", "email"] { assert read(text) == "model" }
+}
+
+test "talk is left alone" {
+    for text in ["what is the capital of France", "how do I click a link", "is there a new tab in my browser", "tell me a joke", "I went to the store and back", "Meg, delete my number", "the numbers look good", "select a good wine for dinner tonight with my friends please", "never mind"] {
+        assert read(text) == "model" || read(text).ends_with("??")
+    }
+}
+
+fn lead(text: str) -> str {
+    if read_lead(text, "", INSTALLED) is .Some(l) { "${std.text.join(l.0.map({ c => "${if c.app is .Some(a) { "[$a] " } else { "" }}${say(c.what)}" }), "; ")} | ${l.1}" } else { "none" }
+}
+
+test "the way to a page comes before the model" {
+    assert lead("Go to example.com in Google Chrome and tell me what green tea costs") == "[Google Chrome] go https://example.com | tell me what green tea costs"
+    assert lead("In Google Chrome, go to example.com, search for cups and tell me the price.") == "[Google Chrome] go https://example.com | search for cups and tell me the price."
+    assert lead("Open Chrome, go to example.com. What is the phone number?") == "open Google Chrome; go https://example.com | What is the phone number?"
+    assert lead("open notes and write a poem") == "none" && lead("tell me what is on example.com and why") == "none"
+    assert read("go to youtube and search for jazz") == "go https://www.youtube.com/; search youtube: jazz" && read("go to example.com and search for jazz") == "model"
+}
+
+test "an address without its dot" {
+    for text in ["go to gmail com", "Go to Gmail. com.", "goto gmail.com", "go to gmailcom", "go to gmail dotcom", "navigate to gmail com", "open gmail com", "enter gmail com in the URL"] { assert read(text) == "go https://gmail.com" }
+    assert read("go to gmail com in Chrome") == "[Google Chrome] go https://gmail.com" && read("Chrome, go to gmail.com") == "[Google Chrome] go https://gmail.com" && read("Chrome go to gmail com") == "[Google Chrome] go https://gmail.com"
+    assert read("go to new york times com") == "go https://newyorktimes.com" && read_after("no, gmail com", "go to outlook.com") == "go https://gmail.com"
+    assert read("telecom") == "model"
+    assert read("click on the address bar") == "command l" && read("click in the URL bar") == "command l"
+}
+
+test "windows, menus and folders" {
+    assert read("Put this window on the left") == "menu Window>Left"
+    assert read("move the window to the right half please") == "menu Window>Right"
+    assert read("maximize") == "menu Window>Fill,Window>Zoom"
+    assert read("bookmark this page") == "menu Bookmark This Tab,Add Bookmark,Add Bookmark for This Page"
+    assert read("new incognito window").starts_with("menu New Incognito Window,")
+    assert read("forward this") == "menu Forward"
+    assert read("open my Downloads folder") == "open Finder; menu Go>downloads"
+    assert read("open the applications folder") == "open Finder; menu Go>applications"
+    assert read("put Chrome and Notes side by side") == "open Google Chrome; menu Window>Left; open Notes; menu Window>Right"
+    // A folder that the Go menu lacks is not guessed.
+    assert !read("open the taxes folder").contains("menu")
+    assert !read("put salt and pepper side by side").contains("menu")
+}
+
+test "lines and words" {
+    assert read("delete this line") == "command left; shift command right; delete"
+    assert read("select the line") == "command left; shift command right"
+    assert read("new paragraph") == "shift return; shift return"
+    assert read("delete the last word") == "option delete"
+    assert read("type new line of code") == "type 'new line of code'"
+}
+
+test "the last command again" {
+    assert read_after("a little more", "scroll down") == "down x6"
+    assert read_after("keep going", "scroll down") == "pagedown"
+    assert read_after("again", "scroll up") == "pageup"
+    // Only what moves, writes or looks is done again.
+    assert read_after("again", "open Chrome") == "model"
+    assert read_after("more", "") == "model"
+}
+
+test "things of the Mac itself" {
+    assert read("turn it up") == "mac volume-up"
+    assert read("Turn the volume down, please.") == "mac volume-down"
+    assert read("set the volume to 50") == "mac volume 50"
+    assert read("set the volume to thirty percent") == "mac volume 30"
+    assert read("volume 20%") == "mac volume 20"
+    assert !read("set the volume to 500").starts_with("mac")
+    assert read("mute") == "mac mute"
+    assert read("pause the music") == "mac play-pause"
+    assert read("skip this song") == "mac next-track"
+    assert read("take a screenshot") == "mac screenshot"
+    assert read("What time is it?") == "mac time"
+    assert read("switch back") == "mac app-before"
+    assert read("open the browser and go to gmail.com") == "mac browser; go https://gmail.com"
+    assert read("open a new Google Sheet") == "go https://sheets.new"
+    assert read_after("again", "volume up") == "mac volume-up"
+    // They are about something else.
+    assert !read("play the video called mute").starts_with("mac")
+    assert !read("what time is the meeting").starts_with("mac")
+}

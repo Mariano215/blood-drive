@@ -84,13 +84,15 @@ func type(_ settings: Settings) async throws {
     let chat = Chat(model: settings.llm, mode: .text, meter: Meter(path: Settings.socket))
     let control = makeControl(settings)
     control.session = chat.session
+    chat.understands = { control.understands($0, before: $1) }
+    Marks.shared.changed = { $0.forEach { print("\($0.number)  \($0.name.isEmpty ? "(no name)" : $0.name)") } }
     print("Text only (\(settings.llm)). An empty line quits.")
     showActions(settings)
     while true {
         print("> ", terminator: "")
         fflush(stdout)
         guard let line = readLine(), !line.isEmpty else { return }
-        _ = try await chat.reply(to: line, say: { print($0, terminator: ""); fflush(stdout) }, act: { runTool($0, $1, said: $2, control: control, say: { print($0) }) })
+        _ = try await chat.reply(to: line, say: { print($0 == quietly ? "Done." : $0, terminator: ""); fflush(stdout) }, act: { runTool($0, $1, said: $2, control: control, say: { print($0) }) })
         print()
     }
 }

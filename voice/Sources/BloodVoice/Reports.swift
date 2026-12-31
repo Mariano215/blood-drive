@@ -48,7 +48,7 @@ struct Reports {
 
     static func action(_ id: Int, _ a: [String: Any]) -> Action {
         let kind = a["action"] as? String ?? "action"
-        let verb = ["press": "Press", "open": "Open", "close": "Close", "menu": "Choose", "choose": "Choose", "type": "Type text", "list": "Look at the window"][kind] ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
+        let verb = ["press": "Press", "open": "Open", "close": "Close", "menu": "Choose", "choose": "Choose", "type": "Type text", "insert": "Type text", "list": "Look at the window", "marks": "Look for things to click", "visit": "Go to", "select": "Select", "hit": "Click", "keys": "Press keys"][kind] ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
         let names = (a["names"] as? [String])?.joined(separator: ", ")
         let app = a["app"] as? String
         let what = ["open", "close"].contains(kind) ? [verb, app ?? "an app"] : [verb, names, app.map { "in \($0)" }].compactMap { $0 }

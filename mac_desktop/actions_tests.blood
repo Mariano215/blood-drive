@@ -55,6 +55,19 @@ layer FakeAx(root: std.ffi.Ptr<u8>): Ax needs { Cf, Plist } {
         if dict_i32(el, "Stuck").is_none() { Plist.set(el, name, value) }
         0
     }
+    fn patience(_el: std.ffi.Ptr<u8>, _seconds: f32) {}
+    /// Leaves the code of the last key in the app.
+    fn key(_pid: i32, code: u16, _flags: u64, text: Vec<u16>) -> bool {
+        let mark = new_string(if code == 0 && !text.is_empty() { "Wrote" } else { "Key$code" })
+        defer Cf.release(mark)
+        Plist.set(root, mark, mark)
+        let after = new_string("AfterKey")
+        defer Cf.release(after)
+        let focus = new_string("AXFocusedUIElement")
+        defer Cf.release(focus)
+        if Cf.dict_get(root, after) is .Some(el) { Plist.set(root, focus, el) }
+        true
+    }
     /// A pair is a dictionary with "a" and "b", in whole numbers.
     fn pair(value: std.ffi.Ptr<u8>, _kind: u32, mut out: Pair) -> u8 {
         if Cf.type_of(value) != Plist.dict_type() { return 0 }
@@ -522,7 +535,8 @@ test "only the field itself says that it is a search field" {
         provide { FakeAx(root) } {
             assert field_kind("Library") == "search"
             assert field_kind("Search") == "other" && field_kind("Find") == "other"
-            assert field_kind("Mute") == "no_submit" && field_kind("Silent") == "no_submit"
+            // Fields without the action for Return, as in web pages. They get the key.
+            assert field_kind("Mute") == "search" && field_kind("Silent") == "search"
             assert field_kind("Pin") == "password_field" && field_kind("Off") == "disabled" && field_kind("Go") == "not_found"
             assert count(root, "Done") == 0 && count(root, "WasRead") == 0
         }
@@ -530,8 +544,40 @@ test "only the field itself says that it is a search field" {
     }
 }
 
+test "a field without the action for Return gets the focus and then the key" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        for pair in [("", "ok"), (with("Stuck", "<integer>1</integer>"), "no_submit")] {
+            let root = load(fake_app(node("AXWindow", "Main", kids([node("AXTextField", "Silent", pair.0)]))))
+            defer Cf.release(root)
+            provide { FakeAx(root) } {
+                let r = outcome(try {
+                    let p = pin_submit(PID, one("Silent"), .None) { => true }?
+                    defer unpin(p)
+                    submit(PID, one("Silent"), p, { _ => () }) { => true }?
+                    true
+                })
+                // The key is 36.
+                assert r == pair.1 && count(root, "Key36") == if r == "ok" { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+test "a single key that writes needs a text field that the app reports" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let root = load(fake_app(node("AXWindow", "Main", kids([node("AXTextField", "Silent", "")]))))
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            for pair in [("delete", "no_field"), ("x", "no_field"), ("return", "ok"), ("command t", "ok")] {
+                assert outcome(try { press_keys(PID, pair.0.split(" ")) { => true }?
+                    true }) == pair.1
+            }
+        }
+    }
+}
+
 /// Pins the field in one window, then submits it in another. Also what the app was told to do.
-fn submit_after(before: str, after: str, going: bool) -> (str, str) needs { Cf, Plist } {
+fn submit_after(before: str, after: str, going: bool) -> (str, str) needs { Cf, Plist, std.tasks.Tasks } {
     let first = load(fake_app(before))
     defer Cf.release(first)
     let second = load(fake_app(after))
@@ -709,4 +755,130 @@ fn pair(a: i64, b: i64) -> str { "<dict><key>a</key><integer>$a</integer><key>b<
 
 fn shown(el: std.ffi.Ptr<u8>) -> str needs { Sys } {
     match place_of(el) { .Some(p) => "${p.x.to_i64()} ${p.y.to_i64()} ${p.width.to_i64()} ${p.height.to_i64()}", .None => "none" }
+}
+
+/// A mail in the list of a web page: a row that takes the selection but does nothing with it. The link in it opens the mail.
+fn mail_row(name: str, y: i64, links: Vec<str>) -> str {
+    let page = with("AXParent", node("AXGroup", "", with("AXParent", node("AXWebArea", "", ""))))
+    let press = with("Actions", "<array><string>AXPress</string></array>")
+    let parts: Vec<str> = [node("AXCheckBox", name, at(10, y, 10, 10))]
+    for l in links { parts.push(node("AXCell", "", cat([at(20, y, 200, 10), kids([node("AXLink", l, cat([at(20, y, 200, 10), press.clone()]))])]))) }
+    node("AXRow", name, cat([page, at(0, y, 300, 20), with("Stuck", "<integer>1</integer>"), kids(parts)]))
+}
+
+/// What a click on this row did: the outcome, the pressed elements, and if the row was selected.
+fn row_click(rows: Vec<str>, number: u64, name: str, role: str) -> (str, u64) needs { Cf, Plist, std.tasks.Tasks } {
+    let front = node("AXWindow", "Main", cat([at(0, 0, 400, 400), kids(rows)]))
+    let root = load("<plist version=\"1.0\">${node("AXApplication", "App", with("AXFocusedWindow", front))}</plist>")
+    defer Cf.release(root)
+    provide { FakeAx(root) } {
+        let end = outcome(try { hit(PID, number, name, role, .None, { _ => () }) { => true }?; true })
+        (end, count(root, "Done"))
+    }
+}
+
+test "a click on a mail of a web page presses the link in its row" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let ann = mail_row("Ann Lee, Lunch on Friday, 9:12 AM, There is a new place", 20, ["Lunch on Friday There is a new place"])
+        assert row_click([ann], 1, "Ann Lee, Lunch on Friday, 9:12 AM, There is a new place", "AXRow") == ("ok", 1)
+        // A link that the name of the row does not have can be anything, such as Delete, so it is not pressed.
+        assert row_click([mail_row("Ann Lee, Lunch", 20, ["Delete"])], 1, "Ann Lee, Lunch", "AXRow") == ("not_confirmed", 0)
+        assert row_click([mail_row("Ann Lee, Lunch", 20, ["Delete", "Lunch"])], 1, "Ann Lee, Lunch", "AXRow") == ("ok", 1)
+    }
+}
+
+test "the log of a row has roles and actions, and no names" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let row = mail_row("Ann Lee, Lunch", 20, ["Lunch", "Delete"])
+        let front = node("AXWindow", "Main", cat([at(0, 0, 400, 400), kids([row])]))
+        let root = load("<plist version=\"1.0\">${node("AXApplication", "App", with("AXFocusedWindow", front))}</plist>")
+        defer Cf.release(root)
+        provide { FakeAx(root) } {
+            let all = std.text.join(debug_row(PID, 1, "Ann Lee, Lunch"), "\n")
+            assert all.contains("in a web page: true") && all.contains("AXLink [AXPress] 1 of 1") && all.contains("AXLink [AXPress] 0 of 1") && !all.contains("Lunch") && !all.contains("Ann")
+        }
+    }
+}
+
+test "a click finds its item again if only the numbers changed" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let (ann, bob) = (mail_row("Ann, Lunch", 20, ["Lunch"]), mail_row("Bob, Trip", 50, ["Trip"]))
+        // Bob was the first with number 1. Ann's mail came after that.
+        assert row_click([ann.clone(), bob.clone()], 1, "Bob, Trip", "AXRow") == ("ok", 1)
+        // Without the role it can be the checkbox too, and two of the same are not clear.
+        assert row_click([ann.clone(), bob.clone()], 1, "Bob, Trip", "") == ("changed", 0)
+        assert row_click([ann.clone(), bob.clone(), bob], 1, "Bob, Trip", "AXRow") == ("changed", 0)
+        assert row_click([ann], 1, "Bob, Trip", "AXRow") == ("changed", 0)
+    }
+}
+
+/// A page with an inbox and a message after it. `role` and `sort` are those of the part around the message, and `cursor` is the field in use.
+fn mail_page(sort: str, cursor: str) -> str {
+
+    let message = node("AXGroup", "", cat([text("AXSubrole", sort), at(100, 100, 200, 200), kids([fn_field("AXComboBox", "To", 110), fn_field("AXTextField", "Subject", 130), node("AXGroup", "", cat([at(100, 150, 200, 100), kids([fn_field("AXTextArea", "Body", 150), node("AXButton", "Send", at(110, 200, 40, 10))])]))])]))
+    let page = node("AXWebArea", "", cat([at(0, 0, 400, 400), kids([fn_field("AXTextField", "Search", 0), node("AXButton", "Compose", at(0, 20, 40, 10)), message, node("AXButton", "Help", at(0, 380, 40, 10))])]))
+    let used = if cursor.is_empty() { "" } else { with("AXFocusedUIElement", node("AXTextField", cursor, "")) }
+    "<plist version=\"1.0\">${node("AXApplication", "App", cat([with("AXFocusedWindow", node("AXWindow", "Main", cat([at(0, 0, 400, 400), kids([page])]))), used]))}</plist>"
+}
+
+fn fn_field(role: str, name: str, y: i64) -> str { node(role, name, at(110, y, 80, 10)) }
+
+/// The names in the open message, first of the list to click and then of the whole window.
+fn in_message(sort: str) -> (str, str) needs { Cf, Plist } {
+    let root = load(mail_page(sort, ""))
+    defer Cf.release(root)
+    provide { FakeAx(root) } {
+        let a = try { std.text.join(marks(PID) { => true }?.filter({ m => m.box }).map({ m => m.name.clone() }), ",") } catch { _ => "failed" }
+        let b = try { std.text.join(controls(PID)?.filter({ c => c.box && !c.name.is_empty() }).map({ c => c.name.clone() }), ",") } catch { _ => "failed" }
+        (a, b)
+    }
+}
+
+/// The place of the message among parts such as "2:text", with their depth. "cursor" is the text field in use.
+fn near(sorts: str) -> str {
+    let parts: Vec<Part> = []
+    for s in sorts.split(" ") {
+        let x = s.split(":")
+        parts.push(Part { depth: std.num.parse_u64(x[0]) ?? 0, first: parts.len(), dialog: x[1] == "dialog", page: x[1] == "page", text: x[1] == "text" || x[1] == "cursor", focus: x[1] == "cursor" })
+    }
+    let n = open_box(parts, parts.len())
+    "${n.from}-${n.to}"
+}
+
+test "the open message is found by the tree" {
+    provide { Cf, Plist } {
+        assert in_message("AXApplicationDialog") == ("To,Subject,Body,Send", "To,Subject,Body,Send")
+        assert in_message("") == ("", "")
+    }
+    // Without a dialog, it is the smallest group with the cursor and one more field.
+    assert near("0:page 1:text 1:group 2:group 3:cursor 2:text 1:button") == "2-6"
+    assert near("0:page 1:text 1:group 2:group 3:text 2:text 1:button") == "0-0"
+    // The dialog around the cursor, also if a smaller group has two fields. With the cursor somewhere else, the last dialog.
+    assert near("0:page 1:dialog 2:group 3:cursor 3:text 2:text") == "1-6"
+    assert near("0:page 1:cursor 1:dialog 2:text 1:dialog 2:button 1:button") == "2-4"
+    // The page itself is no message.
+    assert near("0:page 1:cursor 1:text") == "0-0"
+}
+
+/// Types into an app whose focus is `first`, and `later` after the first letters. Gives "ok" or what went wrong.
+fn typed_with(first: str, later: str) -> str needs { Cf, Plist, std.tasks.Tasks } {
+    let root = load("<plist version=\"1.0\">${node("AXApplication", "App", cat([with("AXFocusedWindow", window()), with("AXFocusedUIElement", first), with("AfterKey", later)]))}</plist>")
+    defer Cf.release(root)
+    provide { FakeAx(root) } { try { insert_text(PID, "robin215@gmail.com", { _ => }) { => true }?; "ok" } catch { Error.Problem { message, .. } => message.clone(), _ => "failed" } }
+}
+
+test "a list of suggestions does not stop the typing" {
+    provide { Cf, Plist, std.tasks.PoolTasks } {
+        let to = node("AXComboBox", "To recipients", "")
+        let entry = node("AXStaticText", "Robin Example", with("AXParent", node("AXList", "To recipients", "")))
+        assert typed_with(to, entry) == "ok"
+        // The page has built the field again.
+        assert typed_with(to, node("AXComboBox", "To recipients", text("AXValue", "robin215@gmail"))) == "ok"
+        // Any other place stops it.
+        for other in [node("AXTextField", "Subject", ""), node("AXButton", "Send", ""), node("AXComboBox", "To recipients", text("AXSubrole", "AXSecureTextField")), node("AXComboBox", "Cc recipients", "")] {
+            assert typed_with(to, other) == "Another field got the keyboard, so the rest was not typed."
+        }
+        assert typed_with(node("AXTextField", "Subject", ""), entry) == "Another field got the keyboard, so the rest was not typed."
+        assert typed_with(node("AXTextField", "", ""), node("AXTextField", "", text("AXValue", "x"))) == "Another field got the keyboard, so the rest was not typed."
+    }
 }

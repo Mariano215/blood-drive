@@ -8,12 +8,15 @@ enum Chime {
     /// It goes to sleep.
     static let off = beat(0.45, [(0, 330, 220, 0.055, 0.02, body, 1), (0.17, 200, 110, 0.085, 0.03, body, 1)])
 
+    /// One soft tap: a command was done, and the screen shows it. At the speed of the voice's sound.
+    static let done = beat(0.12, [(0, 620, 520, 0.03, 0.01, body, 1)], rate: Double(speakerRate)).map { $0 * 0.5 }
+
     private typealias Tone = (at: Double, from: Double, to: Double, decay: Double, bend: Double, overtones: [(Double, Double)], level: Double)
     private static let body = [(1.0, 1.0), (2.0, 0.55), (3.0, 0.3), (4.0, 0.12)]
     private static let glass = [(1.0, 1.0), (2.0, 0.18), (3.01, 0.08)]
 
     /// Tones that slide from one pitch to another and fade.
-    private static func beat(_ seconds: Double, _ tones: [Tone]) -> [Float] {
+    private static func beat(_ seconds: Double, _ tones: [Tone], rate: Double = Chime.rate) -> [Float] {
         var sound = [Double](repeating: 0, count: Int(rate * seconds))
         for tone in tones {
             var phase = 0.0

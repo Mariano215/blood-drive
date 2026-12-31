@@ -13,11 +13,13 @@ struct Choice {
     path: Option<Vec<str>>
     on: Option<bool>
     window: Option<str>
+    url: Option<str>
+    down: Option<bool>
     answer: Option<str>
 }
 
 /// The same as a JSON schema. The model server keeps the model to it if it can.
-const SHAPE: str = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"open\",\"close\",\"press\",\"type\",\"submit\",\"choose\",\"set\",\"wait\",\"done\",\"fail\"]},\"app\":{\"type\":\"string\"},\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"position\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"on\":{\"type\":\"boolean\"},\"window\":{\"type\":\"string\"},\"answer\":{\"type\":\"string\"}},\"required\":[\"op\"]}"
+const SHAPE: str = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"open\",\"close\",\"press\",\"type\",\"submit\",\"choose\",\"set\",\"wait\",\"go\",\"scroll\",\"done\",\"fail\"]},\"app\":{\"type\":\"string\"},\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"position\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"on\":{\"type\":\"boolean\"},\"window\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"down\":{\"type\":\"boolean\"},\"answer\":{\"type\":\"string\"}},\"required\":[\"op\"]}"
 
 /// The same for a model that may only end the task.
 const END_SHAPE: str = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"done\",\"fail\"]},\"answer\":{\"type\":\"string\"}},\"required\":[\"op\",\"answer\"]}"
@@ -50,9 +52,20 @@ fn read_step(text: str, screen: Screen) -> Step fails { Wrong } {
             // Some models put empty names between the others.
             r.names = .Some((c.names ?? []).filter({ n => !n.is_empty() }).map({ n => n.clone() }))
             r.position = c.position
+            // WINDOW shows the kind before the name, and a model can take it for a name: ["link", "Inbox"].
+            let given = (r.names ?? []).clone()
+            if given.len() == 2 && is_one_of(given[0], "button,link,row,option,menu,item,tab,cell") && !screen.items.any({ i => i.name == given[0] }) && screen.items.any({ i => i.name == given[1] }) { r.names = .Some([given[1].clone()]) }
+            // A row of a list is selected, and a model calls that a press, too.
+            let first = if (r.names ?? []).len() == 1 { (r.names ?? [])[0].clone() } else { "" }
+            if !first.is_empty() && !screen.items.any({ i => i.presses() && i.name == first }) && screen.items.any({ i => i.role == "AXRow" && i.name == first }) {
+                r = control.new_request("select")
+                r.name = .Some(first)
+                r.position = c.position
+            }
             // Small models press menu items. The safety question sees the menu item all the same.
             let names = (r.names ?? []).clone()
-            if menu_for(names, screen)? is .Some(path) { r = control.new_request("choose"); r.path = .Some(path.clone()) }
+            if r.op == "select" {}
+            else if menu_for(names, screen)? is .Some(path) { r = control.new_request("choose"); r.path = .Some(path.clone()) }
             else if is_menu(names, screen) { fail Wrong { message: no_path(names) } }
         }
         "type" => { r.name = c.name.clone(); r.text = c.text.clone() }
@@ -60,10 +73,17 @@ fn read_step(text: str, screen: Screen) -> Step fails { Wrong } {
         "choose" => { r.path = .Some((menu_for(c.path ?? [], screen)? ?? (c.path ?? [])).clone()) }
         "set" => { r.name = c.name.clone(); r.on = c.on }
         "wait" => { r.name = c.name.clone(); r.window = c.window.clone(); r.timeout_ms = .Some(WAIT_TIME) }
+        "go" => {
+            r = control.new_request("visit")
+            let url = std.text.trim(c.url ?? "")
+            r.url = .Some(if url.contains("://") { url } else { "https://$url" })
+            r.app = if (c.app ?? "").is_empty() { .None } else { c.app.clone() }
+        }
+        "scroll" => { r = control.new_request("keys"); r.keys = .Some([(if c.down ?? true { "pagedown" } else { "pageup" }).clone()]) }
         // The socket knows more, such as stop and allow. The model may not use those.
-        _ => fail Wrong { message: "op must be open, close, press, type, submit, choose, set, wait, done or fail." },
+        _ => fail Wrong { message: "op must be open, close, press, type, submit, choose, set, wait, go, scroll, done or fail." },
     }
-    if c.op != "open" && c.op != "close" {
+    if c.op != "open" && c.op != "close" && c.op != "go" {
         if screen.pid.is_none() { fail Wrong { message: "No app is open yet. Use open first." } }
         r.pid = screen.pid
     }
@@ -76,7 +96,7 @@ fn read_step(text: str, screen: Screen) -> Step fails { Wrong } {
 /// The full menu path that these names mean, if no button has the first name. They may leave out
 /// levels, if only one item fits. Three dots count as "…".
 fn menu_for(names: Vec<str>, screen: Screen) -> Option<Vec<str>> fails { Wrong } {
-    if names.is_empty() || screen.items.any({ i => i.role == "AXButton" && i.name == names[0] }) { return .None }
+    if names.is_empty() || screen.items.any({ i => i.presses() && i.name == names[0] }) { return .None }
     let wanted = names.map({ n => n.replace("...", "…") })
     if screen.menus.any({ m => m == wanted }) { return .Some(wanted) }
     let found = screen.menus.filter({ m => m.len() > 1 && leads_to(wanted, m) })
@@ -91,7 +111,7 @@ fn menu_for(names: Vec<str>, screen: Screen) -> Option<Vec<str>> fails { Wrong }
 
 /// True if these names start in a menu and not at a button.
 fn is_menu(names: Vec<str>, screen: Screen) -> bool {
-    !names.is_empty() && !screen.items.any({ i => i.role == "AXButton" && i.name == names[0] }) && screen.menus.any({ m => m.contains(names[0]) })
+    !names.is_empty() && !screen.items.any({ i => i.presses() && i.name == names[0] }) && screen.menus.any({ m => m.contains(names[0]) })
 }
 
 fn no_path(names: Vec<str>) -> str { "The menus have no item with the path ${std.json.encode<Vec<str>>(names)}." }
@@ -109,7 +129,7 @@ fn target_problem(r: control.Request, screen: Screen) -> Option<str> {
     if r.names is .Some(names) {
         for name in names {
             let count: u64 = 0
-            for i in screen.items { if i.role == "AXButton" && i.name == name { count = count + 1 } }
+            for i in screen.items { if i.presses() && i.name == name { count = count + 1 } }
             if count == 0 { return .Some("No button in the window has the name ${text_json(name)}.") }
             if (r.position ?? 1) > count { return .Some("Only $count buttons have the name ${text_json(name)}.") }
         }
@@ -168,6 +188,9 @@ fn shown(r: control.Request) -> str {
         "type" => "type in $name",
         "submit" => "press Return in $name",
         "choose" => "choose ${std.text.join((r.path ?? []).map({ n => text_json(n) }), " > ")}",
+        "select" => "select $name",
+        "visit" => "go to ${text_json(r.url ?? "")}",
+        "keys" => "scroll ${if (r.keys ?? []) == ["pageup"] { "up" } else { "down" }}",
         "set" => "turn $name ${if r.on ?? false { "on" } else { "off" }}",
         _ => "wait for $name",
     }

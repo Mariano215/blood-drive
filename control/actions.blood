@@ -25,6 +25,14 @@ pub shareable service Actions {
     fn unpin(pin: Pin)
     /// Does the act, unless the target is not the one in `pin`. False if there was nothing to change.
     fn act(pid: i32, act: Act, pin: Option<Pin>, ticket: Ticket) -> bool fails { Fault }
+    /// What can be clicked now, with `number` and `place`.
+    fn marks(pid: i32, ticket: Ticket) -> Vec<Item> fails { Fault }
+    /// The user's own browser.
+    fn default_browser() -> App fails { Fault }
+    /// True if macOS lets this app open web addresses. `bundle` is its folder.
+    fn is_browser(bundle: str) -> bool
+    /// Opens a web address in this browser and gives its process once the page is there, or after a while.
+    fn visit(app: App, url: str, ms: u64, ticket: Ticket) -> i32 fails { Fault }
     fn wait(pid: i32, sight: Sight, ms: u64, ticket: Ticket) fails { Fault }
     /// Finds the only installed app with this name. It starts nothing.
     fn find_app(name: str) -> App fails { Fault }
@@ -32,6 +40,8 @@ pub shareable service Actions {
     fn open(app: App, ms: u64, ticket: Ticket) -> i32 fails { Fault }
     /// The process that runs this app now.
     fn running(app: App) -> Option<i32>
+    /// Does something of the Mac itself, and gives what to tell the user.
+    fn mac(name: str, ticket: Ticket) -> str fails { Fault }
     /// Asks the process to quit, as Quit in its menu does, and waits for its end. It never forces it.
     fn close(pid: i32, ms: u64, ticket: Ticket) fails { Fault }
 }
@@ -46,7 +56,13 @@ const CLOSE_TIME: u64 = 5000
 fn subject_of(action: Action, mut note: usage.Deed) -> (Subject, Option<App>) needs { Actions } fails { Fault } {
     match action {
         .List { pid } => (Subject.Process { pid: match pid { .Some(p) => p, .None => Actions.front()? } }, .None),
-        .Menus { pid } | .Wait { pid, .. } | .Do { pid, .. } => (Subject.Process { pid: pid }, .None),
+        .Front | .Mac { .. } => (Subject.Process { pid: Actions.front()? }, .None),
+        .Visit { app, .. } => {
+            let found = match app { .Some(name) => Actions.find_app(name)?, .None => Actions.default_browser()? }
+            if !Actions.is_browser(found.bundle) { fail Fault { code: "not_possible", message: "${app_name(found.program)} does not open web addresses." } }
+            (Subject.Program { path: found.program.clone() }, .Some(found))
+        }
+        .Menus { pid } | .Marks { pid } | .Wait { pid, .. } | .Do { pid, .. } => (Subject.Process { pid: pid }, .None),
         .Open { app } => {
             if std.text.eq_fold(app, "Blood Drive") { fail Fault { code: "own_window", message: "Blood Drive does not open itself." } }
             let found = Actions.find_app(app)?
@@ -65,6 +81,8 @@ fn subject_of(action: Action, mut note: usage.Deed) -> (Subject, Option<App>) ne
 
 /// Does one request and makes its reply. `note` gets what the action log needs.
 pub fn perform(folder: str, id: u64, action: Action, ticket: Ticket, mut note: usage.Deed) -> Reply needs { Actions, Guard, std.sys.Fs } {
+    if action is .Front { return front_now(folder, id, ticket, mut note) }
+    if action is .Mac { name } { return mac_now(name, id, ticket, mut note) }
     let done: u64 = 0
     let changed = false
     // The names that are in the app for sure. The others can be anything that a model made up.
@@ -87,6 +105,20 @@ pub fn perform(folder: str, id: u64, action: Action, ticket: Ticket, mut note: u
                 let items = Actions.menus(pid, ticket)?
                 entry.still()?
                 r.controls = .Some(move items)
+            }
+            .Marks { pid } => {
+                let items = Actions.marks(pid, ticket)?
+                entry.still()?
+                r.controls = .Some(move items)
+            }
+            // They have their own way above.
+            .Front | .Mac { .. } => {}
+            .Visit { url, said, .. } => {
+                let .Some(a) = app else { fail app_changed() }
+                check(entry, [Act.Visit { url: url.clone(), said: said }], ticket, mut note)?
+                if ticket.stopped() { fail stopped_fault() }
+                r.pid = .Some(checked(Actions.visit(a, url, OPEN_TIME, ticket)?, a)?.to_i64())
+                done = 1
             }
             .Open { app: name } => {
                 let .Some(a) = app else { fail app_changed() }
@@ -140,7 +172,7 @@ pub fn perform(folder: str, id: u64, action: Action, ticket: Ticket, mut note: u
 
 /// Only buttons and menu items have a name in the log.
 fn Act.log_name(a: Act) -> Option<str> {
-    match a { .Press { name, .. } => .Some(name.clone()), .Choose { path } => .Some(std.text.join(path, " > ")), .Type { .. } | .Submit { .. } | .Set { .. } | .Open { .. } | .Close { .. } => .None }
+    match a { .Press { name, .. } => .Some(name.clone()), .Choose { path } => .Some(std.text.join(path, " > ")), .Type { .. } | .Submit { .. } | .Set { .. } | .Open { .. } | .Close { .. } | .Visit { .. } | .Select { .. } | .Hit { .. } | .Keys { .. } | .Insert { .. } => .None }
 }
 
 fn open_app(name: str, app: App, entry: Entry, ticket: Ticket, mut note: usage.Deed) -> i32 needs { Actions, Guard } fails { Fault } {
@@ -148,7 +180,33 @@ fn open_app(name: str, app: App, entry: Entry, ticket: Ticket, mut note: usage.D
     // A question can have been open, so look again, as for every other kind.
     if Actions.find_app(name)? != app { fail Fault { code: "changed", message: "The app changed, so it was not opened." } }
     if ticket.stopped() { fail stopped_fault() }
-    let pid = Actions.open(app, OPEN_TIME, ticket)?
+    checked(Actions.open(app, OPEN_TIME, ticket)?, app)?
+}
+
+/// Which app is in front, for the user's own programs and for the model. It has the name only.
+fn front_now(folder: str, id: u64, ticket: Ticket, mut note: usage.Deed) -> Reply needs { Actions, Guard, std.sys.Fs } {
+    try {
+        let pid = Actions.front()?
+        let program = Guard.program(pid)
+        if program.is_empty() { fail Fault { code: "no_app", message: "macOS does not say which app is in front." } }
+        note.app = .Some(plain_app_name(program))
+        let bundles = bundles_of(program)
+        let browser = !bundles.is_empty() && Actions.is_browser(bundles[0])
+        Reply { front: .Some(Front { pid: pid.to_i64(), app: plain_app_name(program), allowed: may_use(folder, pid, ticket.voice(), note.caller), browser: browser }), ..Reply.done(id) }
+    } catch { Fault { code, message } => { note.code = code.clone(); Reply.failed(.Some(id), code, message) } }
+}
+
+fn mac_now(name: str, id: u64, ticket: Ticket, mut note: usage.Deed) -> Reply needs { Actions } {
+    try {
+        if ticket.stopped() { fail stopped_fault() }
+        let answer = Actions.mac(name, ticket)?
+        note.done = 1
+        Reply { answer: .Some(move answer), ..Reply.done(id) }
+    } catch { Fault { code, message } => { note.code = code.clone(); Reply.failed(.Some(id), code, message) } }
+}
+
+/// Fails if this process is not the app that was checked.
+fn checked(pid: i32, app: App) -> i32 needs { Guard } fails { Fault } {
     // `enter` refused an empty path, so an unknown program never matches here.
     let now = Guard.program(pid)
     if now != app.program && !is_same_code(pid, now, app.program) { fail Fault { code: "wrong_app", message: "Another app opened than the one that was checked." } }
