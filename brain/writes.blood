@@ -5,10 +5,30 @@ namespace brain
 const NOT_THERE: str = "The document does not hold the new text. If text must be written, type it into the document's own field."
 const NOT_SEEN: str = "WINDOW does not show the document, so nobody can see if it holds the new text. Bring it to the front."
 
+const NOT_CLICKED: str = "Nothing was pressed yet. REQUEST asks to press something. Press it, or use fail and say what is missing in WINDOW."
+
+/// If the request begins with a word such as "click", so that an answer alone can't be the end.
+const NOT_DONE: str = "Nothing was done yet, so that is not true. Do the step, or use fail and say what is missing in WINDOW."
+const CLAIMS: str = "selected,opened,clicked,pressed,sent,closed,added,removed,changed,deleted,saved,typed,entered,moved,started,played,paused,created,turned,submitted,completed,done"
+
+/// True if the answer says that something was done, and the request does not ask about it. An app can have been opened or closed: `tried`.
+fn claims(answer: str, request: str, tried: bool) -> bool {
+    let (told, asked) = (plain_words(answer), plain_words(request))
+    CLAIMS.split(",").any({ v => !asked.contains(" $v ") && !(tried && is_one_of(v, "opened,closed,started")) && [" has been $v ", " have been $v ", " has now been $v ", " i $v ", " i have $v ", " i ve $v ", " successfully $v "].any({ c => told.contains(c) }) })
+}
+
+fn asks_to_click(request: str) -> bool {
+    let w = without_polite(split_words(request))
+    let n = starts_any(w, CLICKS)
+    (n > 0 && n < w.len()) || starts_any(w, "log in,sign in,log me in,sign me in,continue as") > 0
+}
+
 /// The end of a task that said "done" twice with one of these problems.
 fn unconfirmed(problem: str) -> Option<str> {
     if problem == NOT_THERE { return .Some("Blood Drive could not confirm the change: the document does not hold the new text.") }
     if problem == NOT_SEEN { return .Some("Blood Drive could not confirm the change: the document can't be read now.") }
+    if problem == NOT_CLICKED { return .Some("I did nothing, because I could not find that in the window. Say show numbers, and then click and the number.") }
+    if problem == NOT_DONE { return .Some("I couldn't do that. Nothing was clicked or changed.") }
     if problem == NOT_ENTERED { return .Some("No number was entered in Calculator, so there is no result.") }
     .None
 }

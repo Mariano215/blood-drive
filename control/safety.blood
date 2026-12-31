@@ -17,6 +17,16 @@ pub enum Act {
     /// field. Before anybody looked, it is false, and then it asks.
     Submit { field: str, search: bool }
     Set { name: str, on: bool }
+    /// A web address in a browser. `said` is true if the user said it.
+    Visit { url: str, said: bool }
+    /// One row of a list.
+    Select { name: str, position: Option<u64> }
+    /// What a click on the control with this number does. `list` with `marks` gives the numbers.
+    Hit { number: u64, name: str, role: str }
+    /// Keys such as command and t. `said` is true if the user said exactly these keys.
+    Keys { keys: Vec<str>, said: bool }
+    /// Text at the cursor.
+    Insert { text: str }
     /// Never looks risky. `enter` has asked about the app.
     Open { app: str }
     /// Always asks, because work that is not saved can be lost.
@@ -46,10 +56,13 @@ pub shareable service Guard {
     /// Shows the question and waits. True only for Yes: a window that can't be shown is a No.
     /// Ends with false soon after `ticket.stopped()`.
     fn ask(question: str, detail: str, ticket: Ticket) -> bool
+    /// True if the program at the other end of this socket is the voice app that belongs to this Blood Drive. With `child`, also
+    /// if the voice app started it.
+    fn is_voice(fd: i32, child: bool) -> bool
 }
 
 @derive(Copy)
-enum Risk { Send, Pay, Delete, Publish, Move, Overwrite, End, Service, Close }
+enum Risk { Visit, Keys, Send, Pay, Delete, Publish, Move, Overwrite, End, System, Service, Close }
 
 // Whole words, in small letters. A phrase has spaces.
 const SEND: str = "send,resend,submit,reply"
@@ -65,6 +78,8 @@ const OVERWRITE: str = "replace,revert,reset,restore,reformat"
 /// The Services menu inside an app's own menu starts other apps, with what is selected here, and also the user's own scripts. So everything
 /// in it asks. These are its names in every language, from Services.loctable in AppKit on macOS 27.3.
 const SERVICES: str = "Dienste,Dịch vụ,Layanan,Palvelut,Perkhidmatan,Serveis,Services,Servicii,Servicios,Servisler,Servizi,Serviços,Služby,Storitve,Szolgáltatások,Tjenester,Tjänster,Usluge,Usługi,Voorzieningen,Υπηρεσίες,Служби,Службы,שירותים,خدمات,सेवाएँ,บริการ,サービス,服务,服務,서비스"
+/// They change how the Mac works or give rights to an app or a page.
+const SYSTEM: str = "default browser,default web browser,default app,default application,default mail,default email,default calendar,as default,as the default,your default,the default,set default,make default,allow,always allow,grant,authorize,authorise,trust,install"
 /// They end what runs, or a session.
 const END: str = "restart,shut down,log out,logout,sign out"
 
@@ -104,6 +119,8 @@ pub fn check(entry: Entry, acts: Vec<Act>, ticket: Ticket, mut note: usage.Deed)
         asked = true
     } else { for i in 0..acts.len() {
         let .Some(risk) = acts[i].risk(program) else { continue }
+        // The clear words of the user are their Yes. A misheard word is the only danger, so what is hard to undo still asks.
+        if ticket.said() && note.caller.is_none() && !acts[i].is_hard() && !(acts[i] is .Keys { .. }) && (risk is .Close || risk is .Send || risk is .Publish || risk is .Move) { continue }
         // The same button many times in one request is one question.
         let times: u64 = 0
         let first = i
@@ -155,6 +172,18 @@ fn all_shown(acts: Vec<Act>, warning: Option<str>) -> str fails { Fault } {
 /// The press of each name, for `check`.
 pub fn presses(names: Vec<str>) -> Vec<Act> { names.map({ n => Act.Press { name: n.clone(), position: .None } }) }
 
+/// The same without the claim that the user said it.
+fn Act.unsaid(a: Act) -> Act { if a is .Keys { keys, .. } { Act.Keys { keys: keys.clone(), said: false } } else { a.clone() } }
+
+/// True if a name in it is hard to undo, also beside another risk: "Submit and Install", or Replace in Finder, which counts as a move there.
+fn Act.is_hard(a: Act) -> bool {
+    match a {
+        .Hit { name, .. } => act_risk(name).is_some(),
+        .Choose { path } => path.any({ n => act_risk(n).is_some() }),
+        _ => false,
+    }
+}
+
 fn Act.risk(a: Act, program: str) -> Option<Risk> {
     match a {
         .Press { name, .. } => {
@@ -182,9 +211,30 @@ fn Act.risk(a: Act, program: str) -> Option<Risk> {
         // Return can send a message or a form. The field's name can lie, so it can only add a question.
         .Submit { field, search } => if search { risk_in(program, field) } else { .Some(risk_of(field) ?? Risk.Send) },
         .Set { name, .. } => risk_in(program, name),
+        .Visit { said, .. } => if said { .None } else { .Some(Risk.Visit) },
+        .Select { .. } => .None,
+        // Its role is not known here, so the words for buttons count too.
+        .Hit { name, .. } => Act.Press { name: name.clone(), position: .None }.risk(program),
+        .Keys { keys, said } => keys_risk(program, keys, said),
+        .Insert { text } => if has_control(text) { .Some(Risk.Send) } else if program == FINDER_PROGRAM { .Some(Risk.Move) } else { .None },
         .Open { .. } => .None,
         .Close { .. } => .Some(Risk.Close),
     }
+}
+
+/// These only move, look or edit text, and an edit can be undone.
+const CALM_KEYS: str = "tab,shift tab,escape,up,down,left,right,home,end,pageup,pagedown,shift up,shift down,shift left,shift right,shift command left,shift command right,option shift left,option shift right,option left,option right,command left,command right,command up,command down,command a,command c,command x,command z,shift command z,command f,command g,command l,command t,command n,command r,command s,command [,command ],command =,command -,command 0,command 1,command 2,command 3,command 4,command 5,command 6,command 7,command 8,command 9,shift command t,control tab,shift control tab,command m,command h"
+/// They act only if the user said them. A model may not choose them without a question. Paste can bring anything, Return can send, and
+/// Space presses the button that has the focus.
+const SAID_KEYS: str = "return,shift return,option shift command v,space,delete,forwarddelete,option delete,command v,command w,shift command w,command b,command i,command u,command k,command p,command o,command d,command e,command j,shift command n,control command f"
+
+fn keys_risk(program: str, keys: Vec<str>, said: bool) -> Option<Risk> {
+    let all = std.text.join(keys, " ")
+    // In Finder, these move, rename or open files.
+    if program == FINDER_PROGRAM && "return,delete,command z,shift command z,command v,option shift command v,command d".split(",").contains(all) { return .Some(Risk.Move) }
+    if CALM_KEYS.split(",").contains(all) || (said && SAID_KEYS.split(",").contains(all)) { return .None }
+    if all == "return" { return .Some(Risk.Send) }
+    .Some(if all == "command q" { Risk.Close } else { Risk.Keys })
 }
 
 fn risk_in(program: str, name: str) -> Option<Risk> {
@@ -210,6 +260,8 @@ fn act_risk(name: str) -> Option<Risk> {
     // "Format Cells…" is about how a text looks.
     if has_any(words, OVERWRITE) || words == " format " { return .Some(Risk.Overwrite) }
     if has_any(words, END) { return .Some(Risk.End) }
+    // macOS asks "Use “Safari”" and "Keep “Chrome”" after a wish for another default browser.
+    if has_any(words, SYSTEM) || ((words.starts_with(" use ") || words.starts_with(" keep ")) && (name.contains("“") || name.contains("\""))) { return .Some(Risk.System) }
     .None
 }
 
@@ -244,6 +296,8 @@ fn has_control(text: str) -> bool {
 
 fn Risk.shown(r: Risk) -> str {
     match r {
+        .Visit => "open a web address",
+        .Keys => "press keys",
         .Send => "send something",
         .Pay => "spend money",
         .Delete => "delete something",
@@ -251,6 +305,7 @@ fn Risk.shown(r: Risk) -> str {
         .Move => "move or change files",
         .Overwrite => "replace or reset something",
         .End => "end a session or restart something",
+        .System => "change a setting of this Mac or give a permission",
         .Service => "use a service of another app",
         .Close => "close the app",
     }
@@ -266,6 +321,11 @@ fn Act.shown(a: Act) -> str {
         .Type { field, text } => "type ${quoted(text)} in ${field_shown(field)}",
         .Submit { field, .. } => "press Return in ${field_shown(field)}",
         .Set { name, on } => "turn ${quoted(name)} ${if on { "on" } else { "off" }}",
+        .Visit { url, .. } => "open the address ${quoted(url)}",
+        .Select { name, .. } => "select ${quoted(name)}",
+        .Hit { name, number, .. } => if name.is_empty() { "click the control without a name, number $number" } else { "click ${quoted(name)}" },
+        .Keys { keys, .. } => "press the keys ${quoted(std.text.join(keys, " "))}",
+        .Insert { text } => "type ${quoted(text)} at the cursor",
         .Open { app } => "open ${quoted(app)}",
         .Close { app } => "close ${quoted(app)}. Work that is not saved can be lost",
     }

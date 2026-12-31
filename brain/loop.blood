@@ -15,6 +15,20 @@ pub enum Event {
     Step { number: u64, action: Option<str>, ok: bool, result: str, thinking_ms: u64, doing_ms: u64 }
     /// The safety question is on the screen. The user must answer it there.
     Waiting
+    /// Controls with numbers that the user can choose from. An empty list takes them away.
+    Marks { pid: i64, items: Vec<control.Item> }
+    /// The words have nothing to do with the window in front. Nothing was done. Only with `loose`.
+    Talk
+    /// Only in a test copy, for its log. See control/debug.blood.
+    Trace { line: control.DebugLine }
+}
+
+fn trace(what: str, text: str, show: (Event) -> bool) {
+    if control.DEBUG_LOG { let _ = show(Event.Trace { line: control.DebugLine { from: "client", what: what.clone(), text: .Some(text.clone()) } }) }
+}
+
+fn trace_reply(r: control.Request, reply: control.Reply, show: (Event) -> bool) {
+    if control.DEBUG_LOG { let _ = show(Event.Trace { line: control.DebugLine { from: "client", what: "request", request: .Some(r.clone()), reply: .Some(reply.clone()) } }) }
 }
 
 /// A step may fail this often. The next time, the task ends.
@@ -32,6 +46,30 @@ fn meant_apps(request: str, apps: Vec<str>) -> Vec<str> {
     apps.filter({ a => plain_words(a).split(" ").any({ w => w.len() >= 4 && said.contains(" $w ") }) }).map({ a => a.clone() })
 }
 
+/// Names that are no words of normal talk.
+const CLEAR_NAMES: str = "calculator,safari,finder,textedit,facetime,xcode,chrome,firefox,photoshop,excel,powerpoint,onenote,figma,discord,whatsapp,telegram,spotify,youtube"
+
+/// Those of `meant` that the user really named. "The mail from Ann" is no word about the app Mail, and an app that the user named is used
+/// without a question. So one word counts only if it is clear by itself, or by the word next to it, or by a capital in the middle of a sentence.
+fn named_apps(request: str, meant: Vec<str>) -> Vec<str> {
+    let w = split_words(request)
+    meant.filter({ a => {
+        let name = split_words(a).low
+        let found = false
+        for i in 0..w.len() {
+            if name.len() > 1 && i + name.len() <= w.len() && w.low.slice(i, i + name.len()) == name { found = true }
+            if !name.contains(w.low[i]) || (name.len() > 1 && w.low[i].len() < 4) { continue }
+            let before = if i > 0 { w.low[i - 1].clone() } else { "" }
+            let first = std.bytes.of_str(std.text.trim_matches(w.raw[i], "\"“'("))
+            let capital = first.len() > 0 && first[0] >= 'A' && first[0] <= 'Z'
+            let starts = i == 0 || w.raw[i - 1].ends_with(".") || w.raw[i - 1].ends_with("?") || w.raw[i - 1].ends_with("!") || w.raw[i - 1].ends_with(":")
+            if is_one_of(w.low[i], CLEAR_NAMES) || is_one_of(before, "in,into,inside,using,use,open,launch,start,close,quit,activate") || (before == "to" && i > 1 && is_one_of(w.low[i - 2], "switch,go"))
+                || (i + 1 < w.len() && is_one_of(w.low[i + 1], "app,application")) || (capital && !starts) || (i == 0 && (w.raw[0].ends_with(":") || w.raw[0].ends_with(","))) { found = true }
+        }
+        found
+    } }).map({ a => a.clone() })
+}
+
 /// What the model hears if it gives up before it tried. A small model says that an app it doesn't know is not there.
 fn try_first(meant: Vec<str>) -> str {
     if meant.is_empty() { return LOOK_FIRST }
@@ -41,6 +79,12 @@ fn try_first(meant: Vec<str>) -> str {
 struct Task {
     /// The installed apps that the request can mean.
     meant: Vec<str>
+    /// Where the commands before the model ended.
+    landed: Option<Here>
+    /// Those that they named for sure. They need no question.
+    named: Vec<str>
+    /// The processes of those, and the one in front at the start.
+    may: Vec<i64>
     /// True after the first open or close, also if it failed.
     tried: bool
     wires: Wires
@@ -68,28 +112,38 @@ struct Task {
     typed: Option<str>
     /// True after an action that can have changed something, also if it failed halfway.
     acted: bool
+    pressed: Vec<Pressed>
+    /// If something in an app was done and worked.
+    did: bool
     /// True if the document held the word that REQUEST wants to replace.
     had_old: bool
     /// Each Replace All that ran or can have run. A second one would change "northern" to "northernern".
     swaps: Vec<Swap>
     /// The window's only search field has no name, so the model knows it as "Search".
     unnamed: bool
+    /// See `Heard`.
+    reworded: bool
+    /// True if the user wants to send a mail although something is missing.
+    anyway: bool
+    /// The mail address that the user said last, or "".
+    last_to: str
 }
 
-/// Does what `request` asks. `app` is a connection to the control socket, which the caller closes. `apps` has the names of the installed apps.
+/// Does what `request` asks. An everyday command needs no model. `heard` is what came before. `app` is a connection to the control socket, which the caller closes. `apps` has the names of the installed apps.
 /// `show` gets every event. If it returns false, nobody listens any more, and the task ends. The request and the screen go to the model only.
-pub fn run(app: std.os.Fd, move settings: Settings, request: str, apps: Vec<str>, show: (Event) -> bool) -> End
+pub fn run(app: std.os.Fd, move settings: Settings, request: str, heard: Heard, apps: Vec<str>, show: (Event) -> bool) -> End
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process } {
     if took_back(request) { return End.Stopped }
     try {
         let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
         defer std.sys.Signals.close(move signals) ?? ()
         let t = Task {
-            meant: meant_apps(request, apps), tried: false,
+            meant: meant_apps(request, apps), named: named_apps(request, meant_apps(request, apps)), may: [], tried: false, landed: .None,
             wires: Wires { poll: std.sys.Poll.open()?, app: app.borrow().raw_fd(), inbox: std.bytes.Bytes.new(), next: 0, asking: false },
             settings: move settings, id: std.enc.hex_str(std.sys.Random.bytes(8)?),
             screen: Screen { pid: .None, items: [], menus: [] }, window: "No app is open yet. Open the app that REQUEST needs.", menus: "", steps: [], failed: [],
-            idle: [], must_end: .None, app: .None, closed: false, sum: new_sum(), entered: false, typed: .None, acted: false, had_old: false, swaps: [], unnamed: false,
+            idle: [], must_end: .None, app: .None, closed: false, sum: new_sum(), entered: false, typed: .None, acted: false, pressed: [], did: false, had_old: false, swaps: [], unnamed: false, reworded: heard.reworded,
+            anyway: sends_anyway(request, heard.before), last_to: last_address(heard),
         }
         defer std.sys.Poll.close(mut t.wires.poll) ?? ()
         let readable = std.sys.Interest.of(.Readable)
@@ -100,7 +154,39 @@ pub fn run(app: std.os.Fd, move settings: Settings, request: str, apps: Vec<str>
         // An app that does not know `task` says so before it answers this. So no model is called.
         let pong = t.wires.ask(control.new_request("ping"))?
         if t.settings.is_cloud() && !(pong.features ?? []).contains("caller") { fail Ended.TooOld }
-        t.work(request, show)?
+        let wanted = request.clone()
+        if heard.look { return if t.filling(request, heard.before, false, show)?.is_some() { End.Done { answer: "" } } else { End.Failed { message: "" } } }
+        if (pong.features ?? []).contains("everyday") {
+            if t.filling(request, heard.before, heard.loose, show)? is .Some(all) { return t.fill_all(all, show)? }
+            let known = commands_for(request, heard, apps)
+            if heard.loose && (known.is_none() || (known is .Some(k) && k.any({ c => c.what is .Click { .. } }))) {
+                if read_loosely(request, t.here(show)?.browser, apps) is .Some(l) { known = .Some(l.clone()) }
+            }
+            // An address is clearer than a thing on the page with that name.
+            if heard.loose && (known.is_none() || (known is .Some(k) && k.all({ c => c.what is .Click { .. } }))) {
+                if loose_address(request, apps) is .Some(l) { known = .Some(l.clone()) }
+            }
+            if known is .Some(commands) {
+                match t.quick(request, commands, heard, show)? { .Over { end } => return end.clone(), .Rest { request: r } => { wanted = r.clone(); t.about(wanted, apps) } }
+            } else if read_lead(request, heard.before, apps) is .Some(lead) {
+                // "Go to example.com and tell me what is new": the way there needs no model.
+                match t.quick(request, lead.0, heard, show)? {
+                    .Over { end: .Done { .. } } => { wanted = lead.1.clone() }
+                    .Over { end } => return end.clone(),
+                    .Rest { request: r } => { wanted = "$r and ${lead.1}" }
+                }
+                t.about(wanted, apps)
+            } else {
+                wanted = with_before(request, heard.before)
+                // A cloud model would get the screen, and that needs a Yes of its own.
+                if heard.loose {
+                    match if t.settings.is_cloud() || t.settings.off.is_some() { Meant.Talk } else { t.guess(request, heard, show)? } { .Over { end } => return end.clone(), .Talk => { let _ = show(Event.Talk); return End.Failed { message: "That does not fit the window in front, so nothing was done." } }, .More => {} }
+                }
+            }
+            if t.settings.off.is_none() { t.start_here(wanted, show)? }
+        }
+        if t.settings.off is .Some(why) { return End.Failed { message: why.clone() } }
+        t.work(wanted, show)?
     } catch {
         Ended.Stopped => End.Stopped
         Ended.Interrupted => End.Interrupted
@@ -111,15 +197,22 @@ pub fn run(app: std.os.Fd, move settings: Settings, request: str, apps: Vec<str>
     }
 }
 
+/// The request is another one now.
+fn Task.about(mut t: Task, request: str, apps: Vec<str>) {
+    t.meant = meant_apps(request, apps)
+    t.named = named_apps(request, t.meant)
+}
+
 fn Task.work(mut t: Task, request: str, show: (Event) -> bool) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Ended, NoModel } {
     for n in 1..t.settings.steps + 1 {
         let start = std.sys.Clock.now()
         if t.over_limit()? is .Some(message) { return End.Failed { message: message.clone() } }
         let said = t.think(request)?
+        trace("model", "REQUEST: $request\nBEFORE: ${std.text.join(t.steps, " | ")}\nANSWER: $said", show)
         let thought = std.sys.Clock.now()
         let step = try {
             let s = read_step(said, t.screen)?
-            if t.problem(s, request) is .Some(p) { fail Wrong { message: p.clone() } }
+            if t.problem(s, request) is .Some(p) { trace("refused step", p, show); fail Wrong { message: p.clone() } }
             Result<Step, str>.Ok(move s)
         } catch { Wrong { message } => Result<Step, str>.Err(message.clone()) }
         // Set if code can see for sure that the task is done.
@@ -129,14 +222,17 @@ fn Task.work(mut t: Task, request: str, show: (Event) -> bool) -> End needs { st
             .Ok(.Done { answer }) => return End.Done { answer: answer.clone() },
             // The model can't know that, so its reason is not told as a fact.
             .Ok(.Fail { .. }) if !t.tried && !t.meant.is_empty() => return End.Failed { message: "Nothing was done. The model gave up before it tried ${std.text.join(t.meant, " or ")}. Please say it in another way." },
-            .Ok(.Fail { answer }) => return End.Failed { message: answer.clone() },
+            .Ok(.Fail { answer }) => return End.Failed { message: std.text.trim("${t.clicked()} $answer") },
+            .Err(message) if message == PRESSED_ALREADY && t.tries(message) > 0 => return End.Failed { message: "${t.clicked()} I did not click it a second time, and I can't tell if that is all you wanted." },
             // One more try after the first such answer, then the truth.
             .Err(message) if unconfirmed(message).is_some() && (t.must_end.is_some() || t.tries(message) > 0) => return End.Failed { message: unconfirmed(message) ?? "" },
             _ if t.must_end.is_some() => return gave_up(t.must_end ?? ""),
-            .Ok(.Do { request: wanted }) => {
+            .Ok(.Do { request: made }) => {
+                let wanted = as_visit(made, t.app ?? "")
                 if t.tries(shown(wanted)) >= MAX_TRIES { t.must_end = .Some(shown(wanted)); continue }
                 let swap = if replaces_all(wanted, t.screen.items) > 0 { Option<Swap>.Some(swap_in(t.screen)) } else { Option<Swap>.None }
-                if wanted.op == "open" || wanted.op == "close" { t.tried = true }
+                if wanted.op == "open" || wanted.op == "close" || wanted.op == "visit" { t.tried = true }
+                if wanted.op == "visit" { wanted.said = .Some(names_site(request, wanted.url ?? "")) }
                 let r = t.ask(if t.unnamed { by_role(wanted) } else { wanted.clone() }, show)?
                 if swap is .Some(w) && may_have_replaced(wanted, r, t.screen.items) { t.swaps.push(w.clone()) }
                 let result = if r.ok { "ok" } else { "It failed." }
@@ -151,6 +247,11 @@ fn Task.work(mut t: Task, request: str, show: (Event) -> bool) -> End needs { st
                     if r.pressed is .Some(p) && p > 0 { result.push(" The first $p were pressed.") }
                 }
                 if !r.ok { t.failed.push(shown(wanted)) }
+                if wanted.op == "press" {
+                    let names = wanted.names ?? []
+                    let done = if r.ok { names.len() } else { r.pressed ?? 0 }
+                    if done > 0 { t.pressed.push(Pressed { names: names.slice(0, std.num.min(done, names.len())).map({ n => n.clone() }), position: wanted.position ?? 1, page: t.screen.items.map({ i => i.name.clone() }) }) }
+                }
                 if wanted.op == "close" && r.ok {
                     t.closed = true
                     // Without a window of its own, the task can end or open another app.
@@ -180,13 +281,13 @@ fn Task.work(mut t: Task, request: str, show: (Event) -> bool) -> End needs { st
                 if r.ok && (wanted.op == "type" || (wanted.op == "open" && !t.acted)) && exact_text(request, app) is .Some(text) && document(t.screen.items) == .Some(text) {
                     sure = .Some(if t.acted || wanted.op == "type" { "The document now has exactly this text." } else { "The document had exactly this text already. Nothing was changed." })
                 }
-                if wanted.op != "open" && wanted.op != "wait" && wanted.op != "close" { t.acted = true }
+                if wanted.op != "open" && wanted.op != "wait" && wanted.op != "close" { t.acted = true; if r.ok { t.did = true } }
                 let fact = if r.ok { replaced(request, t.had_old, t.screen.items) } else { "" }
                 if holds_old(request, t.screen.items) { t.had_old = true }
                 let again = same && wanted.op == "open" && was.is_some() && was == t.screen.pid
                 // The selection can't be read, so this makes no claim about it.
                 let hint = if r.ok && wanted.op == "choose" && plain_words((wanted.path ?? [])[(wanted.path ?? []).len() - 1]) == " select all " { ". Blood Drive can't see what is selected. If text must be written, use type now. It replaces the whole content of a field" } else { "" }
-                t.steps.push("${shown(wanted)}: ${if !r.ok { "failed: $result" } else if again { open_already(app, t.screen) } else if same { "ok, but WINDOW did not change$hint" } else if wanted.op == "open" || wanted.op == "close" { "ok" } else { "ok. ${changes(before, t.window)}" }}$fact")
+                t.steps.push("${shown(wanted)}: ${if !r.ok { "failed: $result" } else if again { open_already(app, t.screen) } else if same { "ok, but WINDOW did not change$hint" } else if wanted.op == "open" || wanted.op == "close" || wanted.op == "visit" { "ok" } else { "ok. ${changes(before, t.window)}" }}$fact")
                 (Option<str>.Some(shown(wanted)), r.ok, move result)
             }
             .Err(message) => {
@@ -219,11 +320,35 @@ fn Task.work(mut t: Task, request: str, show: (Event) -> bool) -> End needs { st
 
 /// Sends a request about an app. The first one for an app can ask the user, also to read a window.
 fn Task.ask(mut t: Task, move r: control.Request, show: (Event) -> bool) -> control.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
-    let id = t.wires.send(control.Request { caller: t.settings.caller(), ..r })?
+    // The app in front when the user spoke, and one that they named, need no question of their own. A cloud model has rules of its own.
+    let meant = !t.settings.is_cloud() && r.op != "close" && (if r.app is .Some(a) { t.named.any({ m => std.text.eq_fold(m, a) }) } else { r.pid.is_some() && t.may.contains(r.pid ?? 0) })
+    let sent = control.Request { caller: t.settings.caller(), said: if r.op == "visit" { r.said } else { .None }, meant: if meant { .Some(true) } else { .None }, ..r }
+    let id = t.wires.send(sent.clone())?
     loop {
-        if t.wires.reply(id)? is .Some(reply) { return reply }
+        if t.wires.reply(id)? is .Some(reply) {
+            trace_reply(sent, reply, show)
+            if meant && reply.pid is .Some(pid) && !t.may.contains(pid) { t.may.push(pid) }
+            return reply
+        }
         if !show(Event.Waiting) { fail Ended.Interrupted }
     }
+}
+
+/// Begins in the window in front, unless the request names another app. "Reply to this" has no other place to start.
+fn Task.start_here(mut t: Task, request: str, show: (Event) -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    // After a page was opened, that is the place, also if macOS is slow to say so.
+    let here = if t.landed is .Some(l) { l.clone() } else { t.here(show)? }
+    let .Some(pid) = here.pid else { return }
+    if !t.named.is_empty() && !t.named.any({ m => std.text.eq_fold(m, here.app) }) { return }
+    // This must not become a question. The app knows if the request came by voice, and then the one in front is allowed.
+    if !here.allowed { return }
+    t.may.push(pid)
+    let look = t.ask(control.Request { pid: .Some(pid), ..control.new_request("list") }, show)?
+    if look.error.is_some() { t.may.clear(); return }
+    t.app = .Some(here.app.clone())
+    t.screen = Screen { pid: .Some(pid), items: [], menus: [] }
+    if t.look_again(request, false, "wait", show)?.is_some() { t.screen = Screen { pid: .None, items: [], menus: [] }; t.app = .None; return }
+    t.tried = true
 }
 
 /// Errors that no other step can solve. A No to reading the window ends the task too.
@@ -232,10 +357,12 @@ fn is_final(code: str) -> bool { code == "declined" || code == "not_trusted" || 
 /// What is wrong with a step that looks right by itself.
 fn Task.problem(t: Task, step: Step, request: str) -> Option<str> {
     match step {
-        .Done { .. } => if t.screen.pid.is_none() { if t.closed { .None } else { .Some(LOOK_FIRST) } } else if !t.entered && std.text.eq_fold(t.app ?? "", "Calculator") && is_sum(request) { .Some(NOT_ENTERED) } else { write_problem(request, t.typed, t.screen.items) },
+        .Done { answer } => if t.screen.pid.is_none() { if t.closed { .None } else { .Some(LOOK_FIRST) } } else if !t.entered && std.text.eq_fold(t.app ?? "", "Calculator") && is_sum(request) { .Some(NOT_ENTERED) } else if !t.did && asks_to_click(request) { .Some(NOT_CLICKED) } else if !t.did && claims(answer, request, t.tried) { .Some(NOT_DONE) } else { write_problem(request, t.typed, t.screen.items) },
         // A model that insists may fail, because that does no harm.
         .Fail { .. } => { let first = try_first(t.meant); if !t.tried && t.tries(first) < MAX_TRIES { .Some(first) } else { .None } },
         .Do { request: r } => {
+            if t.second_press(r, request) is .Some(p) { return .Some(p.clone()) }
+            if page_problem(r, request, t.screen.items) is .Some(p) { return .Some(p.clone()) }
             if clipboard_problem(r, request, t.app ?? "", t.screen.items) is .Some(p) { return .Some(p.clone()) }
             if detour(r, request, t.screen.items) is .Some(p) { return .Some(p.clone()) }
             if finds_itself(r, t.screen) { return .Some(REPLACE_FINDS_ITSELF) }
@@ -249,6 +376,53 @@ fn Task.problem(t: Task, step: Step, request: str) -> Option<str> {
             if next.enter(names, numbers_for(request, t.screen.items)) is .Some(p) { .Some("$p${t.sum.advice()}") } else { .None }
         }
     }
+}
+
+const PRESSED_ALREADY: str = "That was pressed already in this task. REQUEST does not ask for a second press, also if WINDOW did not change. Do the next step, or use done."
+const NAMED_TWICE: str = "Name each button only once, because REQUEST does not ask for a second press."
+
+/// The buttons that one step pressed, and the names in the window at that time.
+struct Pressed { names: Vec<str>, position: u64, page: Vec<str> }
+
+/// A second press of the same button can buy or send twice, and a page does not always show that the first one worked. So there is none unless
+/// the user asks for it. The next page of an assistant can have another button with the same name, such as Continue, so most of the window
+/// must be the same. Keys of Calculator and keys with one character are normal to press again.
+fn Task.second_press(t: Task, r: control.Request, request: str) -> Option<str> {
+    if r.op != "press" || std.text.eq_fold(t.app ?? "", "Calculator") { return .None }
+    let words = split_words(request)
+    if words.low.any({ w => is_one_of(w, "twice,times,again,all,every,each,until,more") || number_in(split_words(w)).is_some() }) { return .None }
+    let names = (r.names ?? []).filter({ n => n.char_count() > 1 }).map({ n => n.clone() })
+    for i in 0..names.len() { for j in 0..i { if names[i] == names[j] { return .Some(NAMED_TWICE) } } }
+    let now = t.screen.items.map({ i => i.name.clone() })
+    if t.pressed.any({ p => p.position == (r.position ?? 1) && names.any({ n => p.names.contains(n) }) && now.filter({ n => p.page.contains(n) }).len() * 2 > now.len() }) { .Some(PRESSED_ALREADY) } else { .None }
+}
+
+/// What this task pressed, in plain words for the user. Empty if nothing.
+fn Task.clicked(t: Task) -> str {
+    let all: Vec<str> = []
+    for p in t.pressed { for n in p.names { if !all.contains(n) { all.push(n.clone()) } } }
+    if all.is_empty() { "" } else { "I clicked ${std.text.join(all.map({ n => text_json(n) }), ", ")}." }
+}
+
+/// A web page can be written to mislead a model. So the model may press there only what the user's words name, and may search only for
+/// their words. Otherwise a page could make it send away what is on the screen.
+fn page_problem(r: control.Request, request: str, items: Vec<control.Item>) -> Option<str> {
+    if !items.any({ i => i.role == "AXWebArea" }) { return .None }
+    let said = plain_words(request)
+    // The model likes to start over at the first page.
+    if r.op == "visit" && r.url is .Some(url) && !names_site(request, url) {
+        let host = host_of(url)
+        if items.any({ i => is_field(i.role) && (i.name.contains(host) || (i.value ?? "").contains(host)) }) { return .Some("$host is open already. Press a link or use the search field in WINDOW.") }
+    }
+    if r.names is .Some(names) {
+        for n in names {
+            let words = plain_words(n).split(" ").filter({ w => w.len() >= 3 }).map({ w => w.clone() })
+            if !words.is_empty() && !words.any({ w => said.contains(" $w ") || said.split(" ").any({ s => is_form(s, w) }) }) { return .Some("${text_json(n)} was not pressed. In a web page, you may press only what REQUEST names. If nothing fits, use fail and say which button the user should name.") }
+        }
+    }
+    let finds = items.any({ i => (i.search ?? false) && (i.target ?? i.name) == (r.name ?? "") }) || is_search(r.name ?? "")
+    if r.op == "type" && finds && !plain_words(r.text ?? "").split(" ").all({ w => w.is_empty() || said.contains(" $w ") }) { return .Some("In a web page, you may search only for words of REQUEST. Nothing was typed.") }
+    .None
 }
 
 /// Text that is there already may only give way to text from the request. A small model otherwise
@@ -292,6 +466,38 @@ fn says_replace(request: str) -> bool {
     is_whole(request) && ["replace", "swap", "change", "overwrite", "rewrite", "set", "say", "contain", "erase", "clear", "empty", "delete", "instead", "place", "whole", "everything", "only"].any({ w => words.contains(" $w ") })
 }
 
+/// "Order" and "Orders". Short words have too many others that start like them.
+fn is_form(a: str, b: str) -> bool { a.len() >= 4 && b.len() >= 4 && (a.starts_with(b) || b.starts_with(a)) && a.len() < b.len() + 4 && b.len() < a.len() + 4 }
+
+/// A model likes to write an address into the address bar of a browser, and nothing opens then. So this opens it.
+fn as_visit(r: control.Request, app: str) -> control.Request {
+    if r.op != "type" || !is_browser_name(app) || !std.text.lower(r.name ?? "").contains("address") { return r.clone() }
+    let .Some(url) = address(split_words(r.text ?? "")) else { return r.clone() }
+    control.Request { app: .Some(app.clone()), url: .Some(url), ..control.new_request("visit") }
+}
+
+/// True if the user said this address: the whole host, or its name with the end, as in "gmail dot com", and nothing that they did not say after it.
+fn names_site(request: str, url: str) -> bool {
+    let rest = url.split("://")
+    if rest.len() != 2 { return false }
+    let host = std.text.lower(rest[1].split("/")[0])
+    let short = if host.starts_with("www.") { host[4..host.len()].clone() } else { host.clone() }
+    let tail = rest[1][host.len()..rest[1].len()].clone()
+    let path = std.text.trim_matches(tail, "/").clone()
+    let said = " ${split_words(request).text().replace(" dot ", ".")} "
+    if !path.is_empty() { return said.contains("$short/${std.text.lower(path)}") }
+    said.contains(" $short ") || said.contains(" $host ") || said.contains("//$host ") || site_names(url, said)
+}
+
+/// True if the user said the name of a known site with exactly this address.
+fn site_names(url: str, said: str) -> bool {
+    for line in SITES.split("\n") {
+        let parts = line.split("|")
+        if parts[1] == url || parts[1] == "$url/" { return parts[0].split(",").any({ n => said.contains(" $n ") }) }
+    }
+    false
+}
+
 /// The words in small letters, with one space before and after each.
 fn plain_words(request: str) -> str {
     let words = " "
@@ -324,9 +530,13 @@ fn Task.over_limit(mut t: Task) -> Option<str> needs { std.sys.Net, std.sys.Poll
 
 /// One model call and its record, whatever happens.
 fn Task.think(mut t: Task, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Ended, NoModel } {
+    t.think_with(model_request(t.settings, SYSTEM, prompt(request, t.menus, t.steps, t.window, t.must_end.is_some()), t.must_end.is_some()))?
+}
+
+/// Sends this request to the model, gives its words, and records the use.
+fn Task.think_with(mut t: Task, bytes: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Ended, NoModel } {
     let start = std.sys.Clock.now()
     let call = t.settings.call(t.id)
-    let bytes = model_request(t.settings, SYSTEM, prompt(request, t.menus, t.steps, t.window, t.must_end.is_some()), t.must_end.is_some())
     if t.settings.provider == .Anthropic && bytes.len() > MAX_INPUT { fail NoModel { message: "The window and the steps so far are too long for one call to Claude. It was not called.", sent: false } }
     let result = "failed"
     let sent = true
@@ -371,7 +581,7 @@ fn Task.look_again(mut t: Task, request: str, worked: bool, op: str, show: (Even
         } else {
             t.screen.items = (r.controls ?? []).clone()
             t.unnamed = name_search(mut t.screen.items)
-            t.window = window_text(t.screen.items)
+            t.window = window_text(box_first(t.screen.items))
         }
         if t.window != before || !worked || op == "wait" { break }
     }

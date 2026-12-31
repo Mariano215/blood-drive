@@ -110,6 +110,10 @@ licenses() {
 
 build() {
   grep -q "OWN_IDS.*[\",]$id[\",]" control/permission.blood || fail "control/permission.blood does not know the name $id. Blood Drive could then act in its own windows."
+  # The log of everything that was heard and done is for test copies only.
+  case "$id" in local.blood-drive*) ;; *)
+    ! grep -q 'DEBUG_LOG: bool = true' control/debug.blood && ! grep -q 'static let on = true' voice/Sources/BloodVoice/DebugLog.swift || fail "The debug log is on. A public app must never have it." ;;
+  esac
   update_key=${UPDATE_KEY:-}
   [ -n "$update_key" ] || [ "$sign" = - ] || fail "UPDATE_KEY is missing. People could never update this app."
   ./build.sh
@@ -117,7 +121,7 @@ build() {
   rm -rf "$out"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
   cp voice/.build/release/Launcher "$app/Contents/MacOS/Blood Drive"
-  cp "build/Blood Drive.app/Contents/MacOS/blood_drive" "build/Blood Drive.app/Contents/MacOS/blood-drive-claude" "build/Blood Drive.app/Contents/MacOS/blood-drive-question" build/blood-drive "$app/Contents/Helpers/"
+  cp "build/Blood Drive.app/Contents/MacOS/blood_drive" "build/Blood Drive.app/Contents/MacOS/blood-drive-claude" "build/Blood Drive.app/Contents/MacOS/blood-drive-question" "build/Blood Drive.app/Contents/MacOS/blood-drive-mac" build/blood-drive "$app/Contents/Helpers/"
   cp design/brand/AppIcon.icns "$app/Contents/Resources/"
   ditto "build/Blood Drive Voice.app" "$voice"
   # The words that the voices for French, Hindi and Portuguese know.
@@ -189,6 +193,7 @@ P
   seal --preserve-metadata=entitlements "$voice"
   seal --identifier "$id.claude" "$app/Contents/Helpers/blood-drive-claude"
   seal --identifier "$id.question" "$app/Contents/Helpers/blood-drive-question"
+  seal --identifier "$id.mac" "$app/Contents/Helpers/blood-drive-mac"
   seal --identifier "$id.command" "$app/Contents/Helpers/blood-drive"
   seal --identifier "$id.background" "$app/Contents/Helpers/blood_drive"
   # macOS counts the voice app as a part of this one. Without the same right here, it refuses the microphone and never asks.

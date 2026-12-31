@@ -7,18 +7,43 @@ protocol Control: AnyObject {
     func open(_ app: String) -> String
     /// Asks an app to quit. Blood Drive's own window always asks the user first.
     func close(_ app: String) -> String
+    /// The same after clear words of the user, such as "close Notes". That needs no question.
+    func closeAsSaid(_ app: String) -> String
     /// A new sound. It ends a press at once, but not a task or an open question: a cough would then count as a No.
     func stop()
     /// The user said something, or the talk is over. It ends a task too.
     func stopAll()
     /// Waits for the end of the task. `say` is for what the user must know before that.
     func task(_ request: String, say: (String) -> Void) -> TaskEnd
-    /// A question of Blood Drive is on the screen. Only a click there can answer it.
+    /// The same for a request that can correct the one before it, such as "no, in Chrome".
+    func task(_ request: String, before: String, say: (String) -> Void) -> TaskEnd
+    /// The same for words that a model can have changed. They are no Yes to a risky action.
+    func rewordedTask(_ request: String, before: String, say: (String) -> Void) -> TaskEnd
+    /// The same for a sentence that is for the Mac for sure, so its words may be loose. See `Heard`.
+    func looseTask(_ request: Heard, say: (String) -> Void) -> TaskEnd
+    /// If the request is an everyday command, such as "scroll down" or "click 12". Those need no model.
+    func understands(_ request: String, before: String) -> Bool
+    /// A question of Blood Drive is on the screen. The user answers it there, or by voice while they hold the talk key.
     var isAsking: Bool { get }
+    /// Answers the open question for the user. The background app takes this only from the voice app, and only for its own requests.
+    func answer(_ yes: Bool)
+    /// What to say when a question opens.
+    var question: String { get }
     /// Runs when such a question opens.
     var asks: (() -> Void)? { get set }
     /// The talk that asks, as the cost meter knows it, so that a report can put both together.
     var session: String? { get set }
+}
+
+extension Control {
+    func task(_ request: String, before: String, say: (String) -> Void) -> TaskEnd { task(request, say: say) }
+    func rewordedTask(_ request: String, before: String, say: (String) -> Void) -> TaskEnd { task(request, before: before, say: say) }
+    /// Without the background app nobody sees the window, so it stays a talk.
+    func looseTask(_ request: Heard, say: (String) -> Void) -> TaskEnd { .talk }
+    func closeAsSaid(_ app: String) -> String { close(app) }
+    func understands(_ request: String, before: String) -> Bool { false }
+    func answer(_ yes: Bool) {}
+    var question: String { questionText }
 }
 
 let pressTool: [String: Any] = [
@@ -60,7 +85,7 @@ let allTools = tools + [taskTool]
 /// Runs a tool that the model chose, but only if the user's own words ask for it.
 func runTool(_ name: String, _ arguments: Any?, said: String, control: Control, say: @escaping (String) -> Void = { _ in }) -> String {
     if tookItBack(said) { return "refused: the user took it back. Do nothing." }
-    control.asks = { say(questionText) }
+    control.asks = { say(control.question) }
     defer { control.asks = nil }
     switch name {
     case "press_buttons":
@@ -105,10 +130,16 @@ func runTool(_ name: String, _ arguments: Any?, said: String, control: Control, 
             if !asksToOpen(said), let text = misheard(app, said, "close") { return text }
             return "refused: the user did not ask to close an app. Answer without it."
         }
-        return inApp(app, said) { control.close($0) }
+        let clear = toolArguments(arguments)["reworded"] as? Bool == true ? nil : directRequest(said, installed: Apps.installed)
+        return inApp(app, said) { clear?.tool == "close_app" && clear?.app == $0 ? control.closeAsSaid($0) : control.close($0) }
     case taskName:
         guard asksForTask(said, installed: Apps.installed()) else { return "refused: the user did not ask for a task. Answer without it." }
-        return runTask(taskRequest(arguments, said: said), control, say)
+        return runTask(taskRequest(arguments, said: said), before: toolArguments(arguments)["before"] as? String ?? "", control, say)
+    // Only Blood Drive itself calls this, after it understood the words.
+    case everydayName:
+        let more = toolArguments(arguments)
+        return runEveryday(Heard(request: said, before: more["before"] as? String ?? "", marks: [], reworded: more["reworded"] as? Bool ?? false,
+                                 loose: more["loose"] as? Bool ?? false, history: more["history"] as? [String] ?? []), control, say)
     default: return "error: no such tool"
     }
 }
@@ -153,11 +184,27 @@ func withPercentInPlace(_ names: [String], said: String) -> [String]? {
 }
 
 let questionText = "Please answer the question on your screen."
+/// With a talk key. It has no "yes" in it, or its echo could be one.
+let questionByVoice = "Please answer the question on your screen, or hold the talk key and tell me."
 
-private func runTask(_ request: String, _ control: Control, _ say: (String) -> Void) -> String {
+private func runTask(_ request: String, before: String = "", _ control: Control, _ say: (String) -> Void) -> String {
     log("Task: \(request)")
     say("On it.")
-    return spoken(control.task(request, say: say))
+    return spoken(control.rewordedTask(request, before: before, say: say))
+}
+
+let everydayName = "everyday"
+/// The result of a command that the user can see on the screen. Nothing is said then, and the voice plays a short sound.
+let quietly = "\u{7}"
+
+private func runEveryday(_ heard: Heard, _ control: Control, _ say: @escaping (String) -> Void) -> String {
+    log("Command: \(heard.request)")
+    // Some go on with the model, which takes longer.
+    let long = DispatchWorkItem { if !control.isAsking { say("On it.") } }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: long)
+    let end = heard.loose ? control.looseTask(heard, say: say) : control.task(heard.request, before: heard.before, say: say)
+    long.cancel()
+    return end == .done("Done.") || end == .done("") ? quietly : spoken(end)
 }
 
 private func inApp(_ app: String, _ said: String, _ act: (String) -> String) -> String {
@@ -416,8 +463,11 @@ final class SocketControl: Control {
     }
 
     /// The app can still ask about work that is not saved. Then the error says so.
-    func close(_ app: String) -> String {
-        let reply = send(["op": "close", "app": app])
+    func close(_ app: String) -> String { close(app, said: false) }
+    func closeAsSaid(_ app: String) -> String { close(app, said: true) }
+
+    private func close(_ app: String, said: Bool) -> String {
+        let reply = send(["op": "close", "app": app].merging(said ? ["said": true] : [:]) { a, _ in a })
         guard reply["ok"] as? Bool == true else { return failure(reply, app) }
         worked?()
         return "\(app) is closed"
@@ -455,6 +505,8 @@ final class SocketControl: Control {
                 if features == nil { features = try Reports.features(requests) }
                 if let session, features?.contains("session") == true { request["session"] = session }
                 if features?.contains("questions") == true { request["questions"] = true }
+                // `runTool` opens only what the user named, and that needs no question.
+                if request["op"] as? String == "open", features?.contains("everyday") == true { request["meant"] = true }
             }
             defer { setAsking(false) }
             return try requests.ask(request.merging(["id": id()]) { a, _ in a }) { [self] state in
@@ -464,15 +516,41 @@ final class SocketControl: Control {
         } catch { return ["error": ["message": "\(error)"]] }
     }
 
-    func task(_ request: String, say: (String) -> Void) -> TaskEnd {
+    func task(_ request: String, say: (String) -> Void) -> TaskEnd { task(request, before: "", say: say) }
+
+    /// What this program says when a question opens.
+    var question = questionText
+
+    func understands(_ request: String, before: String) -> Bool { runner?.understands(Heard(request: request, before: before, marks: Marks.shared.current())) ?? false }
+
+    func answer(_ yes: Bool) {
+        let message: [String: Any] = ["id": id(), "op": "answer", "on": yes]
+        stopQueue.async { [stops] in
+            do {
+                let reply = try stops.ask(message)
+                if reply["ok"] as? Bool != true { log("Blood Drive did not take the answer: \((reply["error"] as? [String: Any])?["message"] ?? "no reason")") }
+            } catch { log("The answer did not reach Blood Drive: \(error)") }
+        }
+    }
+
+    func task(_ request: String, before: String, say: (String) -> Void) -> TaskEnd { task(Heard(request: request, before: before, marks: []), say: say) }
+    func rewordedTask(_ request: String, before: String, say: (String) -> Void) -> TaskEnd { task(Heard(request: request, before: before, marks: [], reworded: true), say: say) }
+    func looseTask(_ request: Heard, say: (String) -> Void) -> TaskEnd { runner == nil ? .talk : task(request, say: say) }
+
+    private func task(_ heard: Heard, say: (String) -> Void) -> TaskEnd {
         guard let runner else { return .failed("The program for longer tasks is not installed.") }
         var told = false
         defer { setAsking(false) }
-        let end = runner.run(request, waiting: { [self] in
+        let numbers = Marks.shared.version
+        var heard = heard
+        heard.marks = Marks.shared.current()
+        let end = runner.run(heard, waiting: { [self] in
             setAsking(true)
             // Once is enough, because the question itself is on the screen.
-            if !told { told = true; say(questionText) }
+            if !told { told = true; say(question) }
         }, goesOn: { [self] in setAsking(false) })
+        // The window has changed. If it did not work, the user can try another number.
+        if case .done = end { Marks.shared.hide(ifStill: numbers) }
         // The background app says this about an app on its never-touch list.
         if case .failed(let why) = end, why.contains("never touches") { blocked?("") }
         return end

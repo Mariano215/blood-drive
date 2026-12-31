@@ -69,14 +69,24 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         item.menu = menu
         hotKey.pressed = { [weak self] key in
             guard let self else { return }
-            key == .stop ? stop() : act(talkKey.down(at: now(), state.key, asking: control?.isAsking == true || QuestionWindow.isOpen))
+            guard key == .talk else { return stop() }
+            keyIsDown = true
+            (engine as? LocalEngine)?.holdKey(true)
+            // Google decides when a talk with Gemini has an end, so there only the window answers.
+            let mine = control?.isAsking == true && engine is LocalEngine
+            act(talkKey.down(at: now(), state.key, question: mine ? .mine : control?.isAsking == true || QuestionWindow.isOpen ? .other : .none))
         }
         hotKey.released = { [weak self] key in
             guard let self, key == .talk else { return }
+            keyIsDown = false
+            (engine as? LocalEngine)?.holdKey(false)
             act(talkKey.up(at: now(), state.key))
         }
+        Marks.shared.changed = { [weak self] marks in DispatchQueue.main.async { MainActor.assumeIsolated { self?.numbers.show(marks) } } }
         show()
     }
+
+    private let numbers = NumbersOverlay()
 
     /// Opening the app always shows this window. The notch or a setting of macOS can hide the icon, and then
     /// nobody could see that the app runs, or start a talk.
@@ -136,6 +146,7 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
 
     private func control(_ settings: Settings) -> Control {
         let control = makeControl(settings)
+        if talkShortcut != nil, settings.mode == .local { (control as? SocketControl)?.question = questionByVoice }
         if inTerminal == nil, permission != nil, let real = control as? SocketControl {
             real.refused = { [weak self] app in DispatchQueue.main.async { MainActor.assumeIsolated {
                 // As long as the old one does the work, a permission for the new one changes nothing.
@@ -267,13 +278,13 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
     private var loading = false
 
     private func show() {
-        let state = self.state == .on && deafened ? State.starting : self.state
+        let state = self.state == .on && deafened ? State.starting : hearsAnswer ? .on : self.state
         let words = Self.words(state, used ?? inTerminal ?? Settings.load(), loading: loading, key: talkShortcut, hint: hint)
         note.title = notice == nil || state == .answering ? words.note : "\(words.note), but off while it talks (echo)"
         note.toolTip = notice
         startStop.title = words.button
         startStop.isEnabled = words.canPress
-        if inTerminal == nil { front.show(note.title, words.button, words.canPress, listens: self.state == .on, update: Updates.available(), old: offersOld) }
+        if inTerminal == nil { front.show(note.title, words.button, words.canPress, listens: self.state == .on || hearsAnswer, update: Updates.available(), old: offersOld) }
         let image = NSImage(systemSymbolName: state == .on ? "mic.fill" : state == .starting ? "hourglass" : state == .answering ? "ellipsis.bubble.fill" : "drop.fill",
                             accessibilityDescription: "Blood Drive: \(words.note)")
         image?.isTemplate = true
@@ -300,6 +311,9 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
     }
 
     private var talkKey = TalkKey()
+    private var keyIsDown = false
+    /// The microphone is on again for the answer to a question.
+    private var hearsAnswer = false
     /// The talk shortcut that works now.
     private var talkShortcut: Shortcut?
     private var wantedShortcut: Shortcut?
@@ -330,6 +344,8 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         guard wanted != wantedShortcut else { return }
         wantedShortcut = wanted
         // The old key never goes up for this app any more.
+        keyIsDown = false
+        (engine as? LocalEngine)?.holdKey(false)
         act(talkKey.up(at: now(), state.key))
         hotKey.unregister(.talk)
         talkShortcut = nil
@@ -358,7 +374,37 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         case .fresh:
             last.forget()
             (engine as? LocalEngine)?.startFresh()
+        case .hearAnswer: hearAnswer()
+        case .endAnswer:
+            audio?.endAnswer()
+            engine?.finishHearing()
+            endAnswer()
         }
+    }
+
+    /// The user holds the key over a question of their own request, after the microphone went off.
+    private func hearAnswer() {
+        guard state == .answering, let audio, let engine = engine as? LocalEngine else { return }
+        let mine = session
+        audio.expectAnswer()
+        engine.hearAnswer()
+        Task {
+            do {
+                // Off the main thread, because it takes macOS a moment, and the key can go up before that.
+                let isOn = try await Task.detached { try audio.hearAnswer { engine.hear($0) } }.value
+                guard isOn, session == mine, keyIsDown else { return }
+                hearsAnswer = true
+                show()
+                if Settings.load().micSounds { audio.playChime() }
+            } catch { log("The microphone did not start for the answer, so please click it: \(error)") }
+        }
+    }
+
+    private func endAnswer() {
+        guard hearsAnswer else { return }
+        hearsAnswer = false
+        if Settings.load().micSounds { Chime.playOff() }
+        show()
     }
 
     /// The key of a long press went up: the microphone goes off, and the talk ends after the answer.
@@ -446,6 +492,8 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
                 audio.devicesChanged = { [weak engine] in DispatchQueue.global(qos: .userInitiated).async { engine?.devicesChanged() } }
                 self.audio = audio
                 self.engine = engine
+                (engine as? LocalEngine)?.holdKey(keyIsDown)
+                (engine as? LocalEngine)?.keyStarted = withKey
                 try await engine.start()
                 try Task.checkCancellation()
                 // Off the main thread, so that the app sees at once when the key goes up.
@@ -516,7 +564,8 @@ final class VoiceApp: NSObject, NSMenuDelegate, NSApplicationDelegate {
         audio?.stop()
         audio = nil
         // Also when a talk ends by itself. Before the first sound from the microphone there was no "on" either.
-        if state == .on, Settings.load().micSounds { Chime.playOff() }
+        if state == .on || hearsAnswer, Settings.load().micSounds { Chime.playOff() }
+        hearsAnswer = false
         fang?.end()
         fang = nil
         session += 1

@@ -434,3 +434,17 @@ test "the apps that a request can mean" {
     let with = [("Close the Comfy Desktop, please", "Comfy Desktop"), ("shut comfy", "Comfy Desktop"), ("write in notes about chrome", "Notes"), ("bring up chrome", "Google Chrome"), ("close the window", ""), ("let it run", "")]
     for w in with { assert std.text.join(meant_apps(w.0, apps), ",") == w.1 }
 }
+
+test "a word of normal talk names no app" {
+    let apps: Vec<str> = ["Comfy Desktop", "Notes", "Google Chrome", "Mail", "Calculator", "Music"]
+    let with = [("read the mail from Ann", ""), ("the notes on this page", ""), ("I like the music here", ""), ("write in notes about the mail", "Notes"), ("open Mail and read the first one", "Mail"), ("What does Mail show?", "Mail"), ("Mail from Ann came", ""),
+        ("Notes: write tea", "Notes"), ("what does calculator show", "Calculator"), ("use the mail app", "Mail"), ("write about comfy desktop", "Comfy Desktop"), ("find it in chrome", "Google Chrome"), ("clean my desktop", "")]
+    for w in with { assert std.text.join(named_apps(w.0, meant_apps(w.0, apps)), ",") == w.1 }
+}
+
+test "an address goes to the browser and not into its field" {
+    let r = control.Request { name: .Some("Address and search bar"), text: .Some("teashop.example"), ..control.new_request("type") }
+    assert as_visit(r, "Google Chrome").url == .Some("https://teashop.example") && as_visit(r, "Notes").op == "type"
+    assert as_visit(control.Request { text: .Some("green tea"), ..r.clone() }, "Google Chrome").op == "type"
+    assert is_form("order", "orders") && !is_form("tea", "team") && !is_form("cart", "cartoons on tv")
+}

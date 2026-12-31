@@ -51,7 +51,7 @@ the voice app or its window runs. The background app does not clean that file, s
 ## The action log
 
 `actions.jsonl` has one line for each request in an app: time, session, app, kind of action, how many were
-done, your answers and the result. `names` has the buttons and menu items that were in the app, at most
+done, how long it took with your answers (`ms`), your answers and the result. `names` has the buttons and menu items that were in the app, at most
 80 characters each. It never has typed text, or the name or content of a field, or a name that was not found.
 A button's name can still hold private words, for example the name of a person or a file.
 

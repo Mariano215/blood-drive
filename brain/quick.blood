@@ -1,0 +1,480 @@
+/// Does the everyday commands that `everyday.blood` read. Each target must be in the window now, and one that is not clear is never
+/// guessed: the user gets numbers to choose from.
+namespace brain
+
+/// The app that the next command is for.
+struct Here { pid: Option<i64>, app: str, browser: bool, allowed: bool }
+
+enum Quick {
+    Over { end: End }
+    /// The rest is for the model.
+    Rest { request: str }
+}
+
+/// What a search among the controls found.
+@derive(Eq)
+enum Pick { One { index: u64 }, Several { all: Vec<u64> }, None }
+
+/// What the request says without a model. A number alone counts while numbers are on the screen.
+fn commands_for(request: str, heard: Heard, apps: Vec<str>) -> Option<Vec<Command>> {
+    if !heard.marks.is_empty() {
+        let w = without_thanks(without_polite(split_words(request)))
+        if number_in(w.after(w.starts("number"))) is .Some(n) { return .Some([Command { app: .None, what: What.Number { number: n }, text: w.text() }]) }
+    }
+    read_commands(request, heard.before, apps)
+}
+
+/// True if this request needs no model and is for the Mac for sure. The voice app asks this before it lets a model decide.
+pub fn understands(request: str, heard: Heard, apps: Vec<str>) -> bool {
+    let .Some(all) = commands_for(request, heard, apps) else { return heard.loose && loose_address(request, apps).is_some() }
+    all.all({ c => !(c.what is .Click { clear, .. } && !clear) })
+}
+
+/// True if the request can fill in a field, such as "subject lunch". Only the window can say if it does.
+pub fn may_fill(request: str, before: str) -> bool { !read_fills(request, before).is_empty() }
+
+/// The same for a model that must read a correction. It can't know what was said before.
+fn with_before(request: str, before: str) -> str {
+    let w = without_polite(split_words(request))
+    let n = starts_any(w, CORRECTS)
+    if before.is_empty() || n == 0 || n >= w.len() { request.clone() } else { "$before. The user then corrected this: $request" }
+}
+
+/// Sends a request that no model made. The app in front and an app that the user named need no question of their own.
+fn Task.tell(mut t: Task, move r: control.Request, show: (Event) -> bool) -> control.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let sent = control.Request { meant: if r.op == "front" || r.op == "close" { .None } else { .Some(true) }, said: if t.reworded && r.op != "visit" { .None } else { r.said }, ..r }
+    let id = t.wires.send(sent.clone())?
+    loop {
+        if t.wires.reply(id)? is .Some(reply) {
+            trace_reply(sent, reply, show)
+            if reply.error is .Some(e) && e.code == "stopped" { fail Ended.Stopped }
+            return reply
+        }
+        if !show(Event.Waiting) { fail Ended.Interrupted }
+    }
+}
+
+fn Task.here(mut t: Task, show: (Event) -> bool) -> Here needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let r = t.tell(control.new_request("front"), show)?
+    if r.front is .Some(f) { Here { pid: .Some(f.pid), app: f.app.clone(), browser: f.browser, allowed: f.allowed } } else { Here { pid: .None, app: "", browser: false, allowed: false } }
+}
+
+fn Task.quick(mut t: Task, request: str, commands: Vec<Command>, heard: Heard, show: (Event) -> bool) -> Quick
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Ended, NoModel } {
+    let here = t.here(show)?
+    let said = "Done."
+    for i in 0..commands.len() {
+        let c = commands[i]
+        if control.DEBUG_LOG { trace("command", "${c.app ?? "(front)"}: ${sort_of(c.what)}: ${c.text}", show) }
+        let start = std.sys.Clock.now()
+        let done = t.do_one(c, mut here, heard, show)?
+        let (action, result) = match done {
+            .Did { action, answer } => { said = answer.clone(); (action.clone(), "") }
+            .Failed { action, message } => (action.clone(), message.clone()),
+            .NotMine => {
+                // "Select my account": nothing has that name, so what is on the screen decides.
+                if i + 1 == commands.len() && c.what is .Click { .. } && heard.loose && !t.settings.is_cloud() && t.settings.off.is_none() {
+                    t.landed = .Some(here.clone())
+                    if t.guess(if commands.len() == 1 { request.clone() } else { c.text.clone() }, heard, show)? is .Over { end } { return Quick.Over { end: end.clone() } }
+                }
+                let rest = commands.slice(i, commands.len()).map({ x => "${x.text}${if x.app is .Some(a) && a != BROWSER && !plain_words(x.text).contains(plain_words(a)) { " in $a" } else { "" }}" })
+                return Quick.Rest { request: if i == 0 { with_before(request, heard.before) } else { std.text.join(rest, " and ") } }
+            }
+        }
+        let ok = result.is_empty()
+        if !show(Event.Step { number: i + 1, action: .Some(action), ok: ok, result: if ok { "ok" } else { result.clone() }, thinking_ms: 0, doing_ms: (std.sys.Clock.now() - start) / 1000000 }) { fail Ended.Interrupted }
+        if !ok { return Quick.Over { end: End.Failed { message: result } } }
+    }
+    t.landed = .Some(here.clone())
+    Quick.Over { end: End.Done { answer: said } }
+}
+
+/// For the log of a test copy.
+fn sort_of(w: What) -> str {
+    match w {
+        .Click { name, kind, at, sure, clear } => "click name='$name' kind='$kind' at=${if at is .Some(n) { "$n" } else { "-" }} sure=$sure clear=$clear"
+        .Number { number } => "number $number"
+        .Go { url, .. } => "go $url"
+        .Keys { keys, times } => "keys $keys x$times"
+        .Menu { names } => "menu $names"
+        .Mac { name } => "mac $name"
+        .Open { app } => "open $app"
+        .Close { app } => "close ${app ?? "front"}"
+        .Search { site, .. } => "search $site"
+        _ => "other"
+    }
+}
+
+enum Did { Did { action: str, answer: str }, Failed { action: str, message: str }, NotMine }
+
+/// What to tell after a reply.
+fn did(r: control.Reply, action: str, answer: str) -> Did {
+    let .Some(e) = r.error else { return Did.Did { action: action.clone(), answer: answer.clone() } }
+    Did.Failed { action: action.clone(), message: if e.code == "declined" { "You did not allow this: $action." } else { e.message.clone() } }
+}
+
+/// The site in an address, for the ears.
+fn host_of(url: str) -> str {
+    let host = url.split("/")[2].clone()
+    if host.starts_with("www.") { host[4..host.len()].clone() } else { host }
+}
+
+fn Task.do_one(mut t: Task, c: Command, mut here: Here, heard: Heard, show: (Event) -> bool) -> Did needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    match c.what {
+        .Open { app } => return t.go_to(app, mut here, show)?,
+        .Close { app } => {
+            let name = (app ?? here.app).clone()
+            if name.is_empty() { return .NotMine }
+            let r = t.tell(control.Request { app: .Some(name.clone()), said: .Some(app.is_some()), ..control.new_request("close") }, show)?
+            return did(r, "close ${text_json(name)}", "$name is closed.")
+        }
+        .Mac { name } => {
+            let r = t.tell(control.Request { name: .Some(name.clone()), ..control.new_request("mac") }, show)?
+            // Another app can be in front now.
+            if r.error.is_none() && (name == "browser" || name == "app-before") { here = t.here(show)? }
+            return did(r, name.replace("-", " "), r.answer ?? "Done.")
+        }
+        .Go { url, .. } => return t.visit(url, "Opened ${host_of(url)}", c.app, mut here, show)?,
+        .Search { words, site: place } => {
+            if place.is_empty() && c.app.is_none() && !here.browser { return .NotMine }
+            // "Search for tea in Notes" is about the notes.
+            if c.app is .Some(a) && a != BROWSER && !is_browser_name(a) { return .NotMine }
+            // In Gmail, "search for the invoice" is about the mail.
+            if place.is_empty() && c.app.is_none() && heard.loose && here.allowed && here.pid is .Some(pid) && !plain_words(c.text).contains(" online ") && !plain_words(c.text).contains(" web ") {
+                let r = t.tell(control.Request { pid: .Some(pid), ..control.new_request("marks") }, show)?
+                if t.search_here(pid, words, r.controls ?? [], show)? is .Some(d) { return d.clone() }
+            }
+            let .Some(url) = search_url(words, place) else { return .NotMine }
+            return t.visit(url, "Searched for $words", c.app, mut here, show)?
+        }
+        // The sums in Calculator have checks of their own.
+        .Type { .. } if std.text.eq_fold(c.app ?? here.app, "Calculator") => return .NotMine,
+        _ => {}
+    }
+    if c.app is .Some(a) && !std.text.eq_fold(a, here.app) {
+        if a == BROWSER { if !here.browser { return Did.Failed { action: c.text.clone(), message: "No browser is in front. Say its name, for example: in Chrome." } } }
+        else if t.go_to(a, mut here, show)? is .Failed { action, message } { return Did.Failed { action: action.clone(), message: message.clone() } }
+    }
+    // The model can open one.
+    let .Some(pid) = here.pid else { return .NotMine }
+    match c.what {
+        .Keys { keys, times } => t.press(pid, keys, times, show)?,
+        .CloseWindow => t.press(pid, if here.browser { "shift command w" } else { "command w" }, 1, show)?,
+        .Menu { names } => {
+            let r = t.tell(control.Request { pid: .Some(pid), ..control.new_request("menus") }, show)?
+            if r.error.is_some() { return did(r, "read the menus", "") }
+            let all = paths(r.controls ?? [])
+            for name in names.split(",") {
+                let .Some(path) = menu_path(all, name) else { continue }
+                let chosen = t.tell(control.Request { pid: .Some(pid), path: .Some(path.clone()), said: .Some(true), ..control.new_request("choose") }, show)?
+                return did(chosen, "choose ${std.text.join(path, " > ")}", "Done.")
+            }
+            let what = names.split(",")[0].replace(">", " > ")
+            if !names.contains(">") {
+                let r = t.tell(control.Request { pid: .Some(pid), ..control.new_request("marks") }, show)?
+                if r.error.is_some() { return did(r, "click $what", "") }
+                let items = r.controls ?? []
+                for name in names.split(",") {
+                    let same = items.filter({ i => compact(i.name) == compact(name) })
+                    if same.len() == 1 { return t.hit(pid, same[0], true, show)? }
+                }
+            }
+            Did.Failed { action: "choose $what", message: "${here.app} has no $what now." }
+        }
+        .Numbers { on } => {
+            if !on { let _ = show(Event.Marks { pid: pid, items: [] }); return Did.Did { action: "hide the numbers", answer: "The numbers are gone." } }
+            let r = t.tell(control.Request { pid: .Some(pid), ..control.new_request("marks") }, show)?
+            if r.error.is_some() { return did(r, "show numbers", "") }
+            let items = r.controls ?? []
+            if items.is_empty() { return Did.Failed { action: "show numbers", message: "There is nothing to click in this window of ${here.app}." } }
+            if !show(Event.Marks { pid: pid, items: items.clone() }) { fail Ended.Interrupted }
+            Did.Did { action: "show numbers", answer: "Say click and a number." }
+        }
+        .Number { number } => {
+            let r = t.tell(control.Request { pid: .Some(pid), ..control.new_request("marks") }, show)?
+            if r.error.is_some() { return did(r, "click $number", "") }
+            let items = r.controls ?? []
+            let at = again(number, heard.marks, items)
+            let .Some(i) = at else { return Did.Failed { action: "click $number", message: if heard.marks.is_empty() || heard.marks.any({ m => m.number == .Some(number) }) { "Number $number is not in the window now. Say show numbers." } else { "There is no number $number." } } }
+            t.hit(pid, items[i], false, show)?
+        }
+        .Click { name, kind, at, sure, .. } => {
+            let r = t.tell(control.Request { pid: .Some(pid), ..control.new_request("marks") }, show)?
+            if r.error.is_some() { return did(r, "click ${text_json(name)}", "") }
+            let items = r.controls ?? []
+            // "My account" is not "Use another account", although the word is in it.
+            let account = pick_account("$name $kind", at, items)
+            if account.is_none() && heard.loose && at.is_none() && is_vague(name, kind, c.text) && !items.any({ i => is_said(i.name, name, kind) }) { return .NotMine }
+            match account ?? pick(name, kind, at, items) {
+                .One { index } => t.hit(pid, items[index], is_said(items[index].name, name, kind), show)?,
+                .Several { all } => {
+                    let some = all.map({ i => items[i].clone() })
+                    if !show(Event.Marks { pid: pid, items: some }) { fail Ended.Interrupted }
+                    Did.Did { action: "show numbers", answer: "I see ${all.len()} of those. Say click and the number." }
+                }
+                .None => {
+                    if at.is_none() && t.menu_item(pid, "$name $kind", show)? is .Some(path) {
+                        let chosen = t.tell(control.Request { pid: .Some(pid), path: .Some(path.clone()), said: .Some(true), ..control.new_request("choose") }, show)?
+                        return did(chosen, "choose ${std.text.join(path, " > ")}", "Done.")
+                    }
+                    if !sure || heard.loose || (at.is_some() && name.is_empty() && roles_of(kind).is_empty()) { return .NotMine }
+                    let what = std.text.trim("$name $kind")
+                    Did.Failed { action: "click ${text_json(what)}", message: "I see nothing called $what in ${here.app}. Say show numbers to see what I can click." }
+                }
+            }
+        }
+        .Type { text, field } => {
+            let r = t.tell(control.Request { pid: .Some(pid), ..control.new_request("list") }, show)?
+            if r.error.is_some() { return did(r, "type", "") }
+            let items = r.controls ?? []
+            let fields = items.filter({ i => is_field(i.role) }).map({ i => i.clone() })
+            if field is .Some(f) {
+                let found = match pick(f, "", .None, fields.map({ i => control.Item { name: (i.target ?? i.name).clone(), ..i.clone() } })) { .One { index } => Option<u64>.Some(index), _ => Option<u64>.None }
+                let search = fields.filter({ i => i.search ?? false })
+                let request = control.Request { pid: .Some(pid), text: .Some(text.clone()), ..control.new_request("type") }
+                if found is .Some(i) { request.name = .Some((fields[i].target ?? fields[i].name).clone()) }
+                else if is_one_of(f, "search,find") && search.len() == 1 { request.search = .Some(true) }
+                else { return Did.Failed { action: "type in ${text_json(f)}", message: "I see no field called $f in ${here.app}." } }
+                return did(t.tell(request, show)?, "type in ${text_json(f)}", "Done.")
+            }
+            let insert = control.Request { pid: .Some(pid), text: .Some(text.clone()), ..control.new_request("insert") }
+            let first = t.tell(insert.clone(), show)?
+            // The only field of the window is the one that the user means, although it has no cursor yet.
+            if first.error is .Some(e) && e.code == "no_field" {
+                let seen = t.tell(control.Request { pid: .Some(pid), ..control.new_request("marks") }, show)?
+                let places = (seen.controls ?? []).filter({ i => is_field(i.role) })
+                if places.len() == 1 && t.hit(pid, places[0], false, show)? is .Did { .. } { first = t.tell(insert.clone(), show)? }
+            }
+            did(first, "type", "Done.")
+        }
+        .Open { .. } | .Mac { .. } | .Close { .. } | .Go { .. } | .Search { .. } => .NotMine,
+    }
+}
+
+const BROWSERS: str = "Safari,Google Chrome,Firefox,Microsoft Edge,Brave Browser,Arc,Opera,Vivaldi,Chromium,Orion,Zen,Dia,Comet,ChatGPT Atlas,DuckDuckGo"
+
+fn is_browser_name(app: str) -> bool { is_one_of(app, BROWSERS) }
+
+/// Opens an app or brings it forward.
+fn Task.go_to(mut t: Task, app: str, mut here: Here, show: (Event) -> bool) -> Did needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let r = t.tell(control.Request { app: .Some(app.clone()), ..control.new_request("open") }, show)?
+    if r.error.is_none() { here = Here { pid: r.pid, app: app.clone(), browser: is_browser_name(app), allowed: true } }
+    did(r, "open ${text_json(app)}", "$app is open.")
+}
+
+fn Task.visit(mut t: Task, url: str, answer: str, app: Option<str>, mut here: Here, show: (Event) -> bool) -> Did needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let where: Option<str> = match app { .Some(a) if a != BROWSER => .Some(a.clone()), _ => if here.browser { .Some(here.app.clone()) } else { .None } }
+    let r = t.tell(control.Request { app: where.clone(), url: .Some(url.clone()), said: .Some(true), ..control.new_request("visit") }, show)?
+    if r.error.is_none() {
+        // The user's own browser says its name here.
+        let now = if where.is_none() { t.here(show)? } else { Here { pid: .None, app: "", browser: false, allowed: false } }
+        here = if now.pid == r.pid && r.pid.is_some() { now } else { Here { pid: r.pid, app: (where ?? "the browser").clone(), browser: true, allowed: true } }
+    }
+    did(r, "go to $url", "$answer${if where is .Some(a) { " in $a" } else { "" }}.")
+}
+
+fn Task.press(mut t: Task, pid: i64, keys: str, times: u64, show: (Event) -> bool) -> Did needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let r = control.Request { pid: .Some(pid), keys: .Some(keys.split(" ")), said: .Some(true), ..control.new_request("keys") }
+    let last = t.tell(r.clone(), show)?
+    for _i in 1..times { if last.error.is_none() { last = t.tell(r.clone(), show)? } }
+    did(last, "press ${keys.replace(" ", " ")}", "Done.")
+}
+
+/// Words for a sort of thing, which say little about which one is meant.
+const SORTS: str = "account,profile,card,user,email,mail,message,conversation,link,button,video,clip,result,suggestion,one,ones,item,file,photo,picture,image,song,track,option,thing,page,article,post,product,event,meeting,website,site"
+
+fn is_vague(name: str, kind: str, request: str) -> bool {
+    if plain_words(request).contains(" my ") { return true }
+    let words = std.text.trim(plain_words("$name $kind")).split(" ")
+    words.all({ w => is_one_of(w, SORTS) || is_one_of(w, "other,new,right,same,next,latest,newest,oldest,top") })
+}
+
+/// True if the user said the whole name of this control. A part of it is not enough to skip a question.
+fn is_said(own: str, name: str, kind: str) -> bool { let n = compact(short_name(own)); !n.is_empty() && (n == compact(name) || n == compact("$name $kind")) }
+
+fn Task.hit(mut t: Task, pid: i64, item: control.Item, said: bool, show: (Event) -> bool) -> Did needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let what = if item.name.is_empty() { "number ${item.number ?? 0}" } else { text_json(item.name) }
+    if item.off ?? false { return Did.Failed { action: "click $what", message: "$what is turned off now, so it can't be clicked." } }
+    // A mail that nobody gets is not sent, and the user hears who gets it.
+    let sends = item.presses() && std.text.trim(plain_words(short_name(item.name))) == "send"
+    let who = if sends { t.goes_to(pid, show)? } else { Option<Parcel>.None }
+    if who is .Some(p) && p.problem(t.anyway, t.last_to) is .Some(message) { return Did.Failed { action: "click $what", message: message.clone() } }
+    let answer = if who is .Some(p) { p.answer() } else { "Done." }
+    let r = t.tell(control.Request { pid: .Some(pid), number: item.number, name: .Some(item.name.clone()), role: .Some(item.role.clone()), said: .Some(said), ..control.new_request("hit") }, show)?
+    did(r, "click $what", answer)
+}
+
+/// The place of a menu item with this name, if there is only one. "Window>Left" has the name of the first menu too, because Left can also be a
+/// place for a text.
+fn menu_path(all: Vec<Vec<str>>, name: str) -> Option<Vec<str>> {
+    let parts = name.split(">")
+    let wanted = compact(parts[parts.len() - 1])
+    let found: Vec<Vec<str>> = []
+    for i in 0..all.len() {
+        let p = all[i]
+        if p.len() < 2 || (i + 1 < all.len() && all[i + 1].len() > p.len()) { continue }
+        if parts.len() > 1 && !std.text.eq_fold(p[0], parts[0]) { continue }
+        if compact(p[p.len() - 1].replace("…", "").replace("...", "")) == wanted { found.push(p.clone()) }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// The menu item with exactly this name, if there is only one.
+fn Task.menu_item(mut t: Task, pid: i64, name: str, show: (Event) -> bool) -> Option<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Ended } {
+    let r = t.tell(control.Request { pid: .Some(pid), ..control.new_request("menus") }, show)?
+    let all = paths(r.controls ?? [])
+    let wanted = compact(name)
+    let short = compact(name.replace("menu item", "").replace(" item", "").replace(" option", ""))
+    let found: Vec<Vec<str>> = []
+    for i in 0..all.len() {
+        // An item right before a longer path opens a menu.
+        if all[i].len() < 2 || (i + 1 < all.len() && all[i + 1].len() > all[i].len()) { continue }
+        let own = compact(all[i][all[i].len() - 1].replace("…", ""))
+        if own == wanted || own == short { found.push(all[i].clone()) }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Where the control with this number is now. The window can have changed since the numbers came up.
+fn again(number: u64, old: Vec<control.Item>, now: Vec<control.Item>) -> Option<u64> {
+    if old.is_empty() { return if number >= 1 && number <= now.len() { .Some(number - 1) } else { .None } }
+    let wanted = old.filter({ m => m.number == .Some(number) })
+    if wanted.len() != 1 { return .None }
+    let w = wanted[0]
+    let best: Option<u64> = .None
+    let least = 40.0
+    for i in 0..now.len() {
+        if now[i].name != w.name || now[i].role != w.role { continue }
+        let far = apart(w, now[i])
+        if far < least { least = far; best = .Some(i) }
+    }
+    best
+}
+
+fn apart(a: control.Item, b: control.Item) -> f64 {
+    let .Some(p) = a.place else { return 0.0 }
+    let .Some(q) = b.place else { return 0.0 }
+    let x = if p.x > q.x { p.x - q.x } else { q.x - p.x }
+    let y = if p.y > q.y { p.y - q.y } else { q.y - p.y }
+    x + y
+}
+
+fn roles_of(kind: str) -> str {
+    for entry in KINDS.split(",") { let k = entry.split(":"); if k[0] == kind { return k[1].clone() } }
+    ""
+}
+
+/// These act on the thing with the name, and are not the thing: "More actions for Ann", "Close tab".
+const BESIDE: str = "more,close,remove,delete,edit,options,dismiss,menu,hide,unpin,pin,mute"
+
+/// Finds the control that the user means. The first of these ways that finds anything decides: the same name, all words in the name,
+/// the starts of the words, and words with one wrong letter, because speech to text spells names in its own way.
+fn pick(name: str, kind: str, at: Option<u64>, items: Vec<control.Item>) -> Pick {
+    let roles = roles_of(kind)
+    let asked = std.text.trim(plain_words(name))
+    if asked.is_empty() {
+        let .Some(n) = at else { return Pick.None }
+        if roles.is_empty() { return Pick.None }
+        let all = indices(items, { i => roles.split(" ").contains(i.role) && !i.name.is_empty() })
+        return nth(all, n)
+    }
+    let words = asked.split(" ")
+    let found: Vec<u64> = []
+    for way in 0..4 {
+        // The name can have the word for the kind in it, as in "Open menu" and "Add to card".
+        if way == 0 && !kind.is_empty() { found = indices(items, { i => compact(i.name) == compact("$name $kind") }) }
+        if found.is_empty() { found = indices(items, { i => fits(way, words, i.name) }) }
+        if !found.is_empty() { break }
+    }
+    if found.is_empty() { return Pick.None }
+    if !roles.is_empty() { found = narrowed(found, { i => roles.split(" ").contains(items[i].role) }) }
+    if at is .Some(n) { return nth(found, n) }
+    found = narrowed(found, { i => { let first = std.text.trim(plain_words(items[i].name)).split(" ")[0]; !is_one_of(first, BESIDE) || words.contains(first) } })
+    found = narrowed(found, { i => !(items[i].off ?? false) })
+    // A row and the link in it are the same for a person, and so are two controls at one place.
+    found = narrowed(found, { i => items[i].role != "AXRow" })
+    if words.contains("search") { found = narrowed(found, { i => is_field(items[i].role) }) }
+    let apart_now: Vec<u64> = []
+    for i in found { if !apart_now.any({ j => items[j].name == items[i].name && inside(items[i], items[j]) }) { apart_now.push(i) } }
+    found = apart_now
+    if found.len() > 1 { found = narrowed(found, { i => plain_words(items[i].name).starts_with(" $asked ") }) }
+    if found.len() == 1 { Pick.One { index: found[0] } } else { Pick.Several { all: found } }
+}
+
+/// True for a thing with a mail address in its name. A tab of the browser is no account, also if the title of its page has an address.
+fn is_account(i: control.Item) -> bool {
+    if is_field(i.role) || is_one_of(i.role, "AXRadioButton,AXTab,AXMenuItem,AXWindow") { return false }
+    i.name.replace("\n", " ").replace(",", " ").split(" ").any({ w => let p = w.split("@"); p.len() == 2 && !p[0].is_empty() && p[1].contains(".") })
+}
+
+/// "My account" is no name on the screen. A page shows accounts by their mail addresses. None if this is about something else.
+fn pick_account(name: str, at: Option<u64>, items: Vec<control.Item>) -> Option<Pick> {
+    if !is_one_of(std.text.trim(plain_words(name)), "account,accounts,google account,gmail account,email account,mail account") { return .None }
+    let all = indices(items, { i => is_account(i) && !is_one_of(std.text.trim(plain_words(i.name)).split(" ")[0], BESIDE) })
+    let found: Vec<u64> = []
+    for i in all { if !found.any({ j => items[j].name == items[i].name && inside(items[i], items[j]) }) { found.push(i) } }
+    if found.is_empty() { return .None }
+    if at is .Some(n) { return .Some(nth(found, n)) }
+    .Some(if found.len() == 1 { Pick.One { index: found[0] } } else { Pick.Several { all: found } })
+}
+
+fn indices(items: Vec<control.Item>, fit: (control.Item) -> bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() { if fit(items[i]) { out.push(i) } }
+    out
+}
+
+/// Those that pass, or all if none does.
+fn narrowed(found: Vec<u64>, fit: (u64) -> bool) -> Vec<u64> {
+    let out = found.filter({ i => fit(i) }).map({ i => i })
+    if out.is_empty() { found.clone() } else { out }
+}
+
+fn nth(found: Vec<u64>, n: u64) -> Pick {
+    if found.is_empty() || n > found.len() { Pick.None } else { Pick.One { index: if n == 0 { found[found.len() - 1] } else { found[n - 1] } } }
+}
+
+fn inside(a: control.Item, b: control.Item) -> bool {
+    let .Some(p) = a.place else { return false }
+    let .Some(q) = b.place else { return false }
+    let x = p.x + p.width / 2.0
+    let y = p.y + p.height / 2.0
+    x >= q.x && x <= q.x + q.width && y >= q.y && y <= q.y + q.height
+}
+
+fn fits(way: u64, words: Vec<str>, name: str) -> bool {
+    let own = std.text.trim(plain_words(name)).split(" ").filter({ w => !w.is_empty() }).map({ w => w.clone() })
+    if own.is_empty() { return false }
+    match way {
+        0 => std.text.join(own, "") == std.text.join(words, ""),
+        1 => words.all({ w => own.contains(w) }),
+        2 => words.all({ w => own.any({ o => o == w || (w.len() >= 3 && o.starts_with(w)) }) }) || (words.len() > 1 && std.text.join(own, "").contains(std.text.join(words, ""))),
+        _ => words.all({ w => own.any({ o => o == w || (w.len() >= 4 && o.len() >= 4 && is_near(w, o)) }) }),
+    }
+}
+
+/// True if one letter is wrong, missing, too many or in the wrong place, or two in a long word.
+fn is_near(a: str, b: str) -> bool {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let most: u64 = if a.len() >= 8 { 2 } else { 1 }
+    if x.len() > y.len() + most || y.len() > x.len() + most { return false }
+    // "Sing" for "sign".
+    if x.len() == y.len() {
+        let wrong: Vec<u64> = []
+        for i in 0..x.len() { if x[i] != y[i] { wrong.push(i) } }
+        if wrong.len() == 2 && wrong[1] == wrong[0] + 1 && x[wrong[0]] == y[wrong[1]] && x[wrong[1]] == y[wrong[0]] { return true }
+    }
+    let row: Vec<u64> = []
+    for j in 0..y.len() + 1 { row.push(j) }
+    for i in 0..x.len() {
+        let before = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let here = row[j + 1]
+            row[j + 1] = std.num.min(std.num.min(row[j], here) + 1, before + if x[i] == y[j] { 0 } else { 1 })
+            before = here
+        }
+    }
+    row[y.len()] <= most
+}

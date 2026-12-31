@@ -29,6 +29,10 @@ class Model:
             while b"\r\n\r\n" not in data:
                 data += c.recv(65536)
             head, body = data.split(b"\r\n\r\n", 1)
+            # Other programs on this Mac can ask any open port for something. Only a call of a model has a body.
+            if b"content-length: " not in head.lower():
+                c.close()
+                continue
             size = int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0])
             while len(body) < size:
                 body += c.recv(65536)
@@ -122,6 +126,470 @@ def until(what):
     raise AssertionError("it did not happen")
 
 
+def front(s, pid=8):
+    """Chrome is process 8, and Safari 9."""
+    with open(s.log + ".front", "w") as f:
+        f.write(str(pid))
+
+
+def quick(s, text, **heard):
+    """Runs an everyday command. The model server refuses, so any use of a model fails."""
+    p = subprocess.run([tool, "ask", "--events", *(["--heard"] if heard else []), "-"], input=json.dumps({"request": text, **heard}) if heard else text,
+                       env={**s.env, "BLOOD_DRIVE_OLLAMA_PORT": "1"}, capture_output=True, text=True, timeout=20)
+    return p.returncode, [json.loads(l) for l in p.stdout.splitlines()], p.stderr
+
+
+def chrome(s):
+    # The client looks for apps here.
+    s.env["HOME"] = s.dir
+    make_apps(s, "Applications/Google Chrome.app", "Applications/Safari.app", "Applications/Notes.app")
+
+
+PROFILES = [item("Window", "Google Chrome"), item("Button", "Robin Example robin@example.com"), item("Button", "More actions for Robin Example"), item("Button", "Ann"), item("Button", "Add"), item("CheckBox", "Show on startup", value="on")]
+PAGE = [item("Window", "Shop"), item("Link", "Sign in"), item("TextField", "Search", target="Search"), item("Button", "Search"), item("Link", "Save"), item("Button", "Save"), item("Button", "Send"), item("Row", "Mail from Ann"), item("Row", "Mail from Bob")]
+
+
+def test_the_four_sentences_that_failed(s):
+    chrome(s)
+    screen(s, *PROFILES)
+    r = quick(s, "Open Chrome.")
+    assert r[0] == 0 and open(s.log).read() == "open:/Applications/Google Chrome.app\n", (r, open(s.log).read())
+    front(s)
+    code, events, _ = quick(s, "Select the Robin Example card.")
+    assert code == 0 and acts(s) == ["hit:1:Robin Example robin@example.com"], (events, acts(s))
+    assert quick(s, "Go to gmail.com.")[0] == 0 and acts(s)[-1] == "visit:/Applications/Google Chrome.app:https://gmail.com"
+    # In another app, the user's own browser takes it. The correction names the right one.
+    front(s, 1)
+    assert quick(s, "Go to gmail.com.")[0] == 0 and acts(s)[-1] == "visit:/Applications/Safari.app:https://gmail.com"
+    assert quick(s, "No, in Chrome, enter gmail.com in the URL.", before="Go to gmail.com.")[0] == 0 and acts(s)[-1] == "visit:/Applications/Google Chrome.app:https://gmail.com"
+    assert quick(s, "No, in Chrome.", before="Go to gmail.com.")[0] == 0 and acts(s)[-1] == "visit:/Applications/Google Chrome.app:https://gmail.com"
+    assert quick(s, "In Chrome, enter gmail.com in the URL")[1][-1] == {"event": "done", "answer": "Opened gmail.com in Google Chrome."}
+
+
+def test_my_account(s):
+    chrome(s)
+    page = [item("Window", "Sign in"), item("Link", "Robin Example robin@example.com"), item("Link", "Ann Example ann@example.com"), item("Link", "Use another account"), item("Button", "Remove robin@example.com"), item("TextField", "Search a@b")]
+    screen(s, *page)
+    front(s)
+    for text, want in [("use the first account", "hit:1:Robin Example robin@example.com"), ("select the second account", "hit:2:Ann Example ann@example.com"), ("select Robin Example", "hit:1:Robin Example robin@example.com"),
+                       ("log in as Ann", "hit:2:Ann Example ann@example.com"), ("sign in with robin@example.com", "hit:1:Robin Example robin@example.com"), ("click use another account", "hit:3:Use another account")]:
+        code, events, err = quick(s, text)
+        assert code == 0 and acts(s)[-1] == want, (text, events, err, acts(s))
+    # Two accounts: it asks which one, and presses nothing.
+    n = len(acts(s))
+    code, events, _ = quick(s, "select my account")
+    assert code == 0 and [m["number"] for m in events[0]["marks"]] == [1, 2] and len(acts(s)) == n, events
+    screen(s, *page[:2], *page[3:])
+    assert quick(s, "select my account")[0] == 0 and acts(s)[-1] == "hit:1:Robin Example robin@example.com"
+
+
+def test_everyday_commands(s):
+    chrome(s)
+    screen(s, *PAGE, menus=[{**item("MenuBarItem", "File"), "depth": 0}, item("MenuItem", "New Window"), item("MenuItem", "Print…")])
+    front(s)
+    for text, want in [("click sign in", ["hit:1:Sign in"]), ("click the save button", ["hit:5:Save"]), ("click the second email", ["hit:8:Mail from Bob"]), ("open the second email in the list", ["hit:8:Mail from Bob"]), ("click sing in", ["hit:1:Sign in"]), ("click search", ["hit:2:Search"]), ("select mail from ann", ["hit:7:Mail from Ann"]),
+                       ("click new window", ["choose:File>New Window"]), ("scroll down twice", ["keys:pagedown"] * 2), ("open a new tab and google blue shoes", ["keys:command+t", "visit:/Applications/Google Chrome.app:https://www.google.com/search?q=blue%20shoes"]),
+                       ("search for tea", ["visit:/Applications/Google Chrome.app:https://www.google.com/search?q=tea"]), ("type hello and press return", ["insert:hello", "keys:return"]), ("type blue tea in the search box", ["type:Search:blue tea"]),
+                       ("close the window", ["keys:shift+command+w"])]:
+        n = len(acts(s))
+        code, events, err = quick(s, text)
+        assert code == 0 and acts(s)[n:] == want, (text, events, err, acts(s)[n:])
+    # Two with the same name get their numbers, and nothing is pressed.
+    n = len(acts(s))
+    code, events, _ = quick(s, "click save")
+    marks = events[0]["marks"]
+    assert code == 0 and [m["number"] for m in marks] == [4, 5] and "number" in events[-1]["answer"] and len(acts(s)) == n, events
+    assert quick(s, "five", marks=marks)[0] == 0 and acts(s)[-1] == "hit:5:Save"
+    # The page moved. The number still means what the user saw.
+    screen(s, PAGE[0], item("Button", "Close"), *PAGE[1:])
+    assert quick(s, "click 4", marks=[{**marks[0], "place": {**marks[0]["place"], "y": 100.0}}])[0] == 0 and acts(s)[-1] == "hit:5:Save"
+    screen(s, PAGE[0], item("Button", "Close"))
+    assert quick(s, "click 4", marks=marks)[0] == 1 and quick(s, "click 9", marks=marks)[0] == 1 and acts(s)[-1] == "hit:5:Save"
+    assert [m["name"] for m in quick(s, "show numbers")[1][0]["marks"]] == ["Close"] and quick(s, "hide numbers")[1][0]["marks"] == []
+    # Nothing fits, and it says so.
+    code, events, _ = quick(s, "click purple")
+    assert code == 1 and "purple" in events[-1]["message"], events
+    assert acts(s)[-1] == "hit:5:Save"
+
+
+def test_windows_and_menus_by_name(s):
+    chrome(s)
+    bar = lambda name: {**item("MenuBarItem", name), "depth": 0}
+    menus = [bar("Format"), {**item("MenuItem", "Left"), "depth": 1}, bar("Window"), {**item("MenuItem", "Move & Resize"), "depth": 1}, {**item("MenuItem", "Left"), "depth": 2}, {**item("MenuItem", "Fill"), "depth": 1}, bar("Bookmarks"), {**item("MenuItem", "Bookmark This Tab…"), "depth": 1}]
+    screen(s, *PAGE, item("Button", "Reply"), menus=menus)
+    front(s)
+    for text, want in [("put this window on the left", "choose:Window>Move & Resize>Left"), ("maximize this window", "choose:Window>Fill"), ("bookmark this page", "choose:Bookmarks>Bookmark This Tab…"), ("reply", "hit:9:Reply")]:
+        code, events, err = quick(s, text)
+        assert code == 0 and acts(s)[-1] == want, (text, events, err, acts(s))
+    n = len(acts(s))
+    code, events, _ = quick(s, "pin this tab")
+    assert code == 1 and "has no Pin Tab" in events[-1]["message"] and len(acts(s)) == n, events
+    # The user's own words are a Yes for a button, a menu item and a key. The words of a model are none.
+    screen(s, *PAGE, item("Button", "Reply"), menus=[bar("Message"), {**item("MenuItem", "Reply All"), "depth": 1}])
+    for text, want in [("reply", "hit:9:Reply"), ("reply all", "choose:Message>Reply All"), ("press delete", "keys:delete"), ("delete this line", None)]:
+        open(s.log, "w").close()
+        code, events, err = quick(s, text)
+        assert code == 0 and "asked" not in acts(s) and (want is None or acts(s) == [want]), (text, events, err, acts(s))
+        open(s.log, "w").close()
+        code, events, err = quick(s, text, reworded=True)
+        assert code == 1 and acts(s)[-1] == "asked" and "keys:delete" not in acts(s), (text, events, err, acts(s))
+
+
+def test_things_of_the_mac(s):
+    chrome(s)
+    screen(s, *PAGE)
+    # No app is in front, and that is fine.
+    for text, want, answer in [("set the volume to 50", "mac:volume 50", "Done: volume 50."), ("pause the music", "mac:play-pause", "Done: play-pause."), ("what time is it?", "mac:time", "Done: time.")]:
+        code, events, err = quick(s, text)
+        assert code == 0 and acts(s)[-1] == want and events[-1] == {"event": "done", "answer": answer}, (text, events, err)
+    front(s)
+    assert quick(s, "open the browser and open a new tab")[0] == 0 and acts(s)[-2:] == ["mac:browser", "keys:command+t"]
+
+
+ACCOUNTS = [item("Window", "Sign in"), item("WebArea", "Sign in"), item("Link", "Robin Example robin@example.com"), item("Link", "Use another account"), item("Link", "Remove an account"), item("Button", "Send")]
+
+
+def loosely(s, m, text, **heard):
+    p = subprocess.run([tool, "ask", "--events", "--heard", "-"], input=json.dumps({"request": text, "loose": True, **heard}), env={**s.env, "BLOOD_DRIVE_OLLAMA_PORT": str(m.port)}, capture_output=True, text=True, timeout=20)
+    return p.returncode, [json.loads(l) for l in p.stdout.splitlines()], p.stderr
+
+
+def test_words_without_a_name_are_about_the_screen(s):
+    chrome(s)
+    screen(s, *ACCOUNTS)
+    front(s)
+    guess = lambda step, number=0, text="": f"{step} {number}: {text}" if text else f"{step} {number}"
+    # The model picks what the words describe. The answer says what was clicked.
+    m = Model(guess("click", 1))
+    # One account on the page, so "my account" needs no model.
+    assert loosely(s, m, "select my account")[0] == 0 and acts(s)[-1].endswith(":Robin Example robin@example.com") and not m.calls, acts(s)
+    code, events, err = loosely(s, m, "log me in with that", history=["go to gmail.com"])
+    assert code == 0 and acts(s)[-1].startswith("hit:") and acts(s)[-1].endswith(":Robin Example robin@example.com") and "Robin" in events[-1]["answer"], (events, err, acts(s))
+    assert '1. link "Robin Example' in m.prompt(0) and '"go to gmail.com"' in m.prompt(0) and len(m.calls) == 1, m.prompt(0)
+    # A clear name needs no model.
+    n = len(m.calls)
+    assert loosely(s, m, "click use another account")[0] == 0 and len(m.calls) == n
+    # Its answer is one plain line. Whatever is no known step, or no number of the list, clicks nothing.
+    assert "format" not in m.calls[0] and m.calls[0]["options"]["stop"] == ["\n"], m.calls[0]
+    n = len(acts(s))
+    for odd in ("click 99", "click 0", "click", "click 1x", "click 1 2", "press 1", "click 1\nclick 2", '{"do": "click", "number": "1"}', ""):
+        loosely(s, Model(odd, {"op": "done", "answer": "I can't."}), "the thing over there")
+        assert len(acts(s)) == n, (odd, acts(s)[n:])
+    # If it is not sure, the numbers come, and nothing is clicked.
+    n = len(acts(s))
+    code, events, _ = loosely(s, Model(guess("unsure")), "take the other one")
+    assert code == 0 and events[0]["event"] == "marks" and events[1]["event"] == "step" and len(events[0]["marks"]) == 4 and "number" in events[-1]["answer"] and len(acts(s)) == n, events
+    # A risky button asks, unless the user said its name. The fake user says No.
+    code, events, _ = loosely(s, Model(guess("click", 4)), "do the last thing")
+    assert code == 1 and acts(s)[n:] == ["asked"], events
+    code, events, _ = loosely(s, Model(guess("click", 4)), "do not send it yet")
+    assert code == 1 and acts(s)[n:] == ["asked"] * 2, events
+    assert loosely(s, Model(guess("click", 4)), "okay go ahead and send it")[0] == 0 and acts(s)[n:][2].endswith(":Send")
+    # A sentence that a model changed is no Yes, also not in a guess.
+    n = len(acts(s))
+    assert loosely(s, Model(guess("click", 4)), "okay go ahead and send it", reworded=True)[0] == 1 and acts(s)[n:] == ["asked"]
+    # Words of the page never become an address.
+    n = len(acts(s))
+    loosely(s, Model(guess("go", 0, "evil.example"), {"op": "fail", "answer": "no"}), "take me there")
+    assert not any(a.startswith("visit:") for a in acts(s)[n:]), acts(s)
+    # Something on the screen is meant before the web is searched.
+    screen(s, item("Window", "Notes"), item("Row", "Brownie recipe"), item("Row", "Packing list"))
+    assert loosely(s, Model(guess("search", 0, "brownies")), "pull up those brownies")[0] == 0 and acts(s)[-1] == "hit:1:Brownie recipe", acts(s)
+    assert loosely(s, Model(guess("search", 0, "pancakes")), "show pancakes maybe")[0] == 0 and acts(s)[-1].startswith("visit:"), acts(s)
+    # Two accounts, and nothing says which.
+    screen(s, item("Window", "Sign in"), item("Link", "Robin Example robin@example.com"), item("Link", "Robin Work robin@work.example"))
+    n = len(acts(s))
+    assert loosely(s, Model(guess("click", 2)), "select my account")[1][0]["event"] == "marks" and len(acts(s)) == n
+    assert loosely(s, Model(guess("click", 2)), "use my work account")[0] == 0 and acts(s)[-1] == "hit:2:Robin Work robin@work.example"
+    assert loosely(s, Model(guess("click", 1)), "log me in")[1][0]["event"] == "marks" and len(acts(s)) == n + 1
+    screen(s, item("Window", "Sign in"), item("Link", "Robin Example robin@example.com"), item("Link", "Robin Work robin@work.example"), item("Link", "Use another account"))
+    assert loosely(s, Model(guess("click", 3)), "the account please")[1][0]["event"] == "marks" and len(acts(s)) == n + 1
+    assert loosely(s, Model(guess("click", 3)), "none of these, a different one")[0] == 0 and acts(s)[-1] == "hit:3:Use another account"
+    # The model never says that two things fit, so the words decide. "After" is in no name, so there the model knows more.
+    screen(s, item("Window", "Week"), item("Button", "Previous week"), item("Button", "Next week"), item("Row", "Lunch with Ann, Tuesday"), item("Row", "Call with Bo, Tuesday"), item("Button", "Share photo"), item("Button", "Share album"), item("Button", "Delete photo"))
+    n = len(acts(s))
+    for text, number in [("the Tuesday one", 3), ("share it", 5), ("the week", 2)]:
+        assert loosely(s, Model(guess("click", number)), text)[1][0]["event"] == "marks" and len(acts(s)) == n, (text, acts(s)[n:])
+    for text, number in [("what's on the week after", 2), ("the call on Tuesday", 4), ("the one with Ann", 3)]:
+        assert loosely(s, Model(guess("click", number)), text)[0] == 0 and acts(s)[-1].startswith(f"hit:{number}:"), (text, acts(s))
+    # Deleting asks, also when the model picked it from other words. The fake user says No.
+    n = len(acts(s))
+    assert loosely(s, Model(guess("click", 7)), "get rid of it")[0] == 1 and acts(s)[n:] == ["asked"], acts(s)[n:]
+    # The page has a search of its own.
+    screen(s, item("Window", "Inbox"), item("TextField", "Address and search bar"), item("TextField", "Search mail"), item("Button", "Compose"))
+    r = loosely(s, Model(), "search for the invoice")
+    assert r[0] == 0 and acts(s)[-3:] == ["type:Search mail:the invoice", "hit:2:Search mail", "keys:return"], (r, acts(s))
+    code, events, _ = loosely(s, Model(guess("none")), "did you call your mother")
+    assert code == 1 and events[0] == {"event": "talk"}, events
+    # What it can't judge is talk too, and no model gets it: nothing to see in the window.
+    screen(s, item("Window", "Empty"))
+    m = Model({"op": "done", "answer": "no"})
+    code, events, _ = loosely(s, m, "how deep is the ocean")
+    assert code == 1 and events[0] == {"event": "talk"} and not m.calls, events
+
+
+def test_what_people_say_in_passing(s):
+    chrome(s)
+    front(s, 9)
+    screen(s, item("Window", "Page"), item("Button", "Close map"), item("Link", "Videos"), item("Link", "My plan, 210K views, 1 day ago"), item("Link", "Finale, 1.5M views, 2 months ago"))
+    for text, want in [("Keep scrolling.", "keys:pagedown"), ("left, down, down", "keys:left keys:down keys:down"), ("I can't see that text, make that bigger.", "keys:command+="), ("close this", "keys:command+w"),
+                       ("can you close this and open Chrome?", "keys:command+w open:/Applications/Google Chrome.app"), ("bring up my Chrome", "open:/Applications/Google Chrome.app"), ("open my email", "visit:/Applications/Safari.app:https://mail.google.com/"),
+                       ("make this window full screen", "keys:control+command+f"), ("make it full screen", "keys:control+command+f"), ("let me see my Chrome", "open:/Applications/Google Chrome.app"),
+                       ("it's the second video, open that up", "hit:4:Finale, 1.5M views, 2 months ago"), ("close out of Safari", "close:9")]:
+        open(s.log, "w").close()
+        r = loosely(s, Model(), text)
+        got = " ".join(l for l in open(s.log).read().split("\n") if l)
+        assert r[0] == 0 and got.replace(s.dir, "") == want.replace(s.dir, ""), (text, got, r)
+
+
+def test_a_playlist_on_the_screen_can_be_started_by_its_name(s):
+    chrome(s)
+    front(s, 9)
+    screen(s, item("Window", "Music"), item("Row", "Evening playlist"), item("Row", "Morning playlist"))
+    code, events, err = loosely(s, Model("click 2"), "start my morning playlist")
+    assert code == 0 and acts(s)[-1] == "hit:2:Morning playlist" and [e["event"] for e in events] == ["step", "done"], (events, err, acts(s))
+
+
+SIGNATURE = "\n\n--\nRobin Example\n555-0100"
+
+
+def new_mail(to="", subject="", body="", chips=(), cursor="To recipients"):
+    """An inbox with 250 mails, and a new message after them, as Gmail has it. A sent-to address becomes a small label before its field."""
+    field = lambda role, name, value: item(role, name, box=True, **({"value": value} if value else {}), **({"focused": True} if cursor == name else {}))
+    rows = [item("Row", f"Ann Lee, Report {n}, 9:12 AM, There is a new report about the garden and the kitchen in {n}") for n in range(250)]
+    # The mail has a signature, and beside its body there is a field for an AI helper.
+    return [item("Window", "Inbox"), item("TextField", "Search mail"), item("Button", "Compose"), item("Link", "Sent"), *rows, item("Group", "New Message", box=True), *[item("StaticText", c, box=True) for c in ([] if cursor is None else ["To"]) + list(chips)],
+            *([] if cursor is None else [field("ComboBox", "To recipients", to)]), field("TextField", "Subject", subject), field("TextArea", "Message Body", body + SIGNATURE), item("TextArea", "Describe your message", box=True), item("Button", "Send \u202a(\u2318Enter)\u202c", box=True), item("Button", "More send options", box=True)]
+
+
+def test_a_mail_by_voice(s):
+    chrome(s)
+    front(s)
+    def say(text, want, answer, model=None, **heard):
+        n = len(acts(s))
+        code, events, err = loosely(s, model, text, **heard) if model else quick(s, text, loose=True, **heard)
+        done = [":".join(a.split(":")[0::2]) if a.startswith("hit:") else a for a in acts(s)[n:]]
+        assert done == want and events[-1].get("answer", events[-1].get("message")) == answer, (text, events, err, done)
+        assert code == (0 if "answer" in events[-1] else 1), (text, events)
+    to, subject, body, send = "hit:To recipients", "hit:Subject", "hit:Message Body", "hit:Send \u202a(\u2318Enter)\u202c"
+    screen(s, *new_mail()[:254])
+    for text in ("write a new one", "write a new email", "right a new one", "right a new email", "open new email", "open a new email", "start an email", "start a new message", "make a new email", "insofar write a new email", "safari new email", "in safari new email"):
+        say(text, ["hit:Compose"], "Done.")
+    shown = "Robin Example (gmail.com)"
+    screen(s, *new_mail(), live=True, shows=shown)
+    # No address yet, so nothing is sent.
+    say("send it", [], "I did not send it, because I see no address in the To field.")
+    say("two robin two hundred and five at gmailcom", [to, "insert:robin205@gmail.com"], "To: robin205@gmail.com.")
+    said = ["two robin two hundred and five at gmailcom"]
+    # The page now shows a name in place of the field.
+    say("subject of lunch", [subject, "insert:lunch"], "Subject: lunch.")
+    empty = "The message is still empty, so I did not send it. Say the message, or say: send it anyway."
+    say("send it", [], empty, history=said)
+    say("click send", [], empty, history=said)
+    say("message are you free on friday", [body, "insert:are you free on friday"], "Message: are you free on friday.")
+    say("in the message in the email I can pay", [body, "insert: I can pay"], "Message: I can pay.")
+    say("say see you soon", [body, "insert: see you soon"], "Message: see you soon.")
+    say("send it", [send], f"Sent to {shown}.", history=said)
+    say("click send", [send], f"Sent to {shown}.")
+    say("send it", [], f"The To field shows {shown}, and not robin@example.com, so I did not send it. Say the address again, or say: send it anyway.", history=said + ["to robin at example dot com"])
+    # The field is hidden, and an address must still be put right.
+    say("change the number to 215", [subject, "keys:shift+tab", to, "keys:command+a", "keys:delete", "insert:robin215@gmail.com"], "To: robin215@gmail.com.")
+    say("the subject is dinner", [subject, "keys:command+a", "insert:dinner"], "Subject: dinner.")
+    # Yes counts only right after the question.
+    screen(s, *new_mail(to="robin@example.com", subject="lunch"), live=True)
+    say("send it anyway", [send], "Sent to robin@example.com.")
+    say("yes", [send], "Sent to robin@example.com.", before="send it")
+    # A mail that shows neither a To field nor a name. A chat has no such field, so it is sent as before.
+    screen(s, *new_mail(cursor=None, body="hello"), live=True)
+    for text in ("send it", "click send"):
+        say(text, [], "I can't see who gets it. Say send it anyway to send.")
+    say("send it anyway", [send], "I clicked Send, but I can't see who gets it.")
+    screen(s, item("Window", "Chat"), item("TextArea", "Message to Ann", value="hello"), item("Button", "Send"))
+    say("send it", ["hit:Send"], "Done.")
+    # An address that was probably heard wrong. "Two hundred and five" is clear.
+    number, mail = " If the number is wrong, say change the number to, and then the right one.", " If you said Gmail, say change email to gmail."
+    for text, want, hint in [("two robin two and five at gmailcom", "robin25@gmail.com", number), ("to robin 215 at emailcom", "robin215@email.com", mail), ("two robin two and five at emailcom", "robin25@email.com", number + mail)]:
+        screen(s, *new_mail(), live=True)
+        say(text, [to, "insert:" + want], f"To: {want}.{hint}")
+    screen(s, *new_mail(to="robin215@email.com"), live=True)
+    say("change email to gmail", [to, "keys:command+a", "keys:delete", "insert:robin215@gmail.com"], "To: robin215@gmail.com.")
+    # Back to the list. The app and the tab stay open.
+    screen(s, item("Window", "Inbox"), item("Button", "Back to Inbox"), item("Button", "Close"))
+    for text in ("close email", "close the email", "closed email", "close this email"):
+        say(text, ["hit:Back to Inbox"], "Done.")
+    # Half an address may not stay, or it could be sent.
+    screen(s, *new_mail(), live=True, cuts=16)
+    say("to robin two one five at gmail dot com", [to, "insert:robin215@gmail.com", "keys:command+a", "keys:delete"], "To: Another field got the keyboard, so the rest was not typed. I took the first part out again.")
+    # A page that does not take the text.
+    screen(s, *new_mail())
+    say("subject lunch", [subject, "insert:lunch"], "I typed it, but Subject does not show it. Please look at it.")
+    screen(s, *new_mail(), live=True)
+    # From the To field to the subject, and on to the message.
+    say("next field", [subject], "Now in Subject.")
+    say("next field", [body], "Now in Message Body.")
+    # The sentences of a real try, as they were heard.
+    for text, want in [("the new message is open so in the two field enter robin two hundred and fifteen at gmailcom", [to, "insert:robin215@gmail.com"]), ("write myself an email robin two hundred and five at gmailcom", [to, "insert:robin205@gmail.com"]),
+                       ("send it to Ann", [to, "insert:Ann"])]:
+        screen(s, *new_mail(), live=True)
+        say(text, want, f"To: {want[1][7:]}.")
+    screen(s, *new_mail(), live=True)
+    say("under the subject test", [subject, "insert:test"], "Subject: test.")
+    screen(s, *new_mail(), live=True)
+    say("to robin at example dot com subject lunch and message are you free", [to, "insert:robin@example.com", subject, "insert:lunch", body, "insert:are you free"], "To: robin@example.com. Subject: lunch. Message: are you free.")
+    # A wrong address is replaced, and never one more.
+    for text in ("change the number to 215", "no, robin 215 at gmail dot com", "to robin two one five at gmail dot com"):
+        screen(s, *new_mail(to="robin205@gmail.com"), live=True)
+        say(text, [to, "keys:command+a", "keys:delete", "insert:robin215@gmail.com"], "To: robin215@gmail.com.", before="to robin 205 at gmail dot com")
+    # If the old one stays, there is no second one beside it.
+    screen(s, *new_mail(chips=["ann@example.com"]))
+    say("to robin at example dot com", [to] + ["keys:delete"] * 2, "I could not take out ann@example.com, so I typed nothing.")
+    screen(s, *new_mail(chips=["ann@example.com"]), live=True)
+    say("also to robin at example dot com", [to, "insert:robin@example.com"], "To: robin@example.com.")
+    # A form that has a plain field for the message, and one that has none.
+    plain = [item("Window", "Form"), item("TextField", "To"), item("TextField", "Subject")]
+    screen(s, *plain, item("TextField", "Message Body"), live=True)
+    say("write hey Ann, it's been a while", ["hit:Message Body", "insert:hey Ann, it's been a while"], "Message: hey Ann, it's been a while.")
+    screen(s, *plain)
+    assert loosely(s, Model("none 0"), "say hello to Ann")[1][0] == {"event": "talk"}
+    screen(s, *new_mail())
+    # Another person who talks in the room.
+    n = len(acts(s))
+    for text in ("say hello to your mother", "to be honest I do not know", "two more of those please"):
+        quick(s, text)
+        assert len(acts(s)) == n, (text, acts(s)[n:])
+
+
+def test_the_voice_app_asks_if_a_mail_is_open(s):
+    chrome(s)
+    front(s)
+    def known(text):
+        return subprocess.run([tool, "understands", "--heard", "-"], input=json.dumps({"request": text}), env=s.env, capture_output=True, text=True, timeout=20).returncode == 0
+    texts = ["message are you free on friday", "in the message in the email are you free", "say are you free", "under the subject test", "to robin at example dot com", "in the message field enter hello", "send it"]
+    screen(s, *new_mail())
+    assert all(known(t) for t in texts), [t for t in texts if not known(t)]
+    assert not known("to be honest I do not know") and not known("say hello to your mother") and not known("what a day")
+    assert acts(s) == []
+    screen(s, *new_mail()[:254])
+    assert not any(known(t) for t in texts)
+
+
+def test_the_open_message_comes_first_for_the_model(s):
+    chrome(s)
+    front(s)
+    screen(s, *new_mail())
+    m = Model("none 0")
+    loosely(s, m, "fill in who gets this")
+    lines = m.prompt().split("WINDOW:\n")[1].split("\n")
+    assert '"To recipients"' in lines[0] and '"Compose"' in m.prompt() and all(len(l) < 90 for l in lines[:140]), lines[:8]
+    # The number of the line is still the right thing.
+    n = int(next(l for l in lines if '"Subject"' in l).split(".")[0])
+    assert loosely(s, Model(f"click {n}"), "that thing about what it is about")[0] == 0 and acts(s)[-1].endswith(":Subject"), acts(s)
+    # The model for longer tasks sees it too, although the window is far too long for it.
+    m = Model("task 0", {"op": "fail", "answer": "no"})
+    loosely(s, m, "fill in who gets this and then close all the others")
+    assert '"Message Body"' in m.prompt() and "more controls are not shown" in m.prompt()
+
+
+def test_an_address_said_in_any_way(s):
+    chrome(s)
+    screen(s, item("Window", "Start page"), item("TextField", "Address and search bar"))
+    front(s, 9)
+    for text in ["enter gmail.com", "Enter the URL gmail.com.", "in the address bar type gmail dot com", "go to the web address gmail.com", "I said gmail.com", "no, gmail.com", "Safari go to gmail.com", "gmail please", "check my gmail", "enter gmail.com and press enter", "um go to uh Gmail.com", "go to G-mail.com"]:
+        code, events, err = loosely(s, Model(), text)
+        assert code == 0 and acts(s)[-1].startswith("visit:/Applications/Safari.app:https://") and "mail" in acts(s)[-1], (text, events, err)
+        s.log and open(s.log, "w").close()
+    assert loosely(s, Model(), "in Chrome go to gmail.com")[0] == 0 and acts(s)[-1].startswith("visit:/Applications/Google Chrome.app:"), acts(s)
+    assert loosely(s, Model(), "new tab gmail.com")[0] == 0 and [a.split(":")[0] for a in acts(s)[-2:]] == ["keys", "visit"], acts(s)
+    # More than an address goes to the model.
+    n = len(acts(s))
+    m = Model("none 0")
+    loosely(s, m, "what is gmail.com good for")
+    assert len(m.calls) == 1 and len(acts(s)) == n
+    # "Not" changes everything.
+    for text in ["no, not gmail.com", "I would not like to go to gmail"]: loosely(s, m, text)
+    assert len(acts(s)) == n, acts(s)
+
+
+def test_an_everyday_command_still_asks_before_a_risk(s):
+    chrome(s)
+    screen(s, *PAGE, item("Button", "Delete"), item("Button", "Send to all"))
+    front(s)
+    code, events, _ = quick(s, "click delete")
+    assert code == 1 and "did not allow" in events[-1]["message"] and acts(s) == ["asked"], events
+    # Clear words are a Yes for what is not hard to undo.
+    code, events, _ = quick(s, "click send")
+    assert code == 0 and acts(s)[-1].startswith("hit:") and acts(s)[-1].endswith(":Send") and acts(s).count("asked") == 1, (events, acts(s))
+    open(s.log, "w").write("asked\n")
+    # A model can lose a "not", so its words are no Yes.
+    for text in ("click send", "close safari"):
+        code, events, _ = quick(s, text, reworded=True)
+        assert code == 1 and acts(s) == ["asked", "asked"], events
+        open(s.log, "w").write("asked\n")
+    code, events, _ = quick(s, "press command q")
+    assert code == 1 and acts(s) == ["asked", "asked"], events
+    # A stop ends it. A blocked app stays closed, whatever the user says.
+    with open(s.home + "/settings.json", "w") as f:
+        json.dump({"blocked_apps": ["test.Google Chrome"]}, f)
+    code, events, _ = quick(s, "click sign in")
+    assert code == 1 and acts(s) == ["asked", "asked"] and "never touches" in events[-1]["message"], events
+
+
+def test_what_no_everyday_command_covers_goes_to_the_model(s):
+    chrome(s)
+    screen(s, *PAGE)
+    front(s)
+    done = {"op": "done", "answer": "Done."}
+    m = Model({"op": "press", "names": ["Sign in"]}, done)
+    r = ask(s, m, "click sign in and tell me who wrote to me")
+    assert r[0] == 0, r
+    # It starts in the window in front, without an open.
+    assert "Mail from Ann" in m.prompt(0) and acts(s) == ["Sign in"]
+    os.remove(s.log)
+    # The first part is done at once, and the model gets the rest.
+    m = Model({"op": "fail", "answer": "Nothing is purple."})
+    assert ask(s, m, "open a new tab and select the purple one")[0] == 1 and acts(s) == ["keys:command+t"]
+    assert 'REQUEST: "select the purple one"' in m.prompt(0), m.prompt(0)
+    # Another app is named, so the window in front is not read.
+    m = Model(done, {"op": "fail", "answer": "x"})
+    ask(s, m, "write a poem about tea in Notes")
+    assert "Mail from Ann" not in m.prompt(0), m.prompt(0)
+    m = Model(done)
+    assert ask(s, m, "how many mails are here?")[0] == 0 and "Mail from Bob" in m.prompt(0)
+    p = subprocess.run([tool, "ask", "--heard", "-"], input=json.dumps({"request": "no, the other one", "before": "tell me who wrote"}), env={**s.env, "BLOOD_DRIVE_OLLAMA_PORT": str(m.port)}, capture_output=True, text=True)
+    assert "tell me who wrote. The user then corrected this: no, the other one" in m.prompt(), p
+
+
+def test_the_model_in_a_web_page(s):
+    chrome(s)
+    page = [item("Window", "Shop"), item("WebArea", "Shop"), item("Link", "Orders"), item("Link", "Wire money now"), item("TextField", "", target="Find", search=True), item("Row", "Mail from Ann"), item("PopUpButton", "Year")]
+    screen(s, *page)
+    front(s)
+    # A link, a menu button and a row work like buttons. What the page wants and the user did not name is not pressed.
+    m = Model({"op": "press", "names": ["Wire money now"]}, {"op": "press", "names": ["Orders"]}, {"op": "press", "names": ["Mail from Ann"]}, {"op": "scroll", "down": True}, {"op": "type", "name": "Find", "text": "account 12345"}, {"op": "type", "name": "Find", "text": "tea"}, DONE)
+    code, out, err = ask(s, m, "Tell me about my orders and the mail from Ann about tea")
+    assert code == 0 and acts(s) == ["Orders", "select:Mail from Ann", "keys:pagedown", "type:Find:tea"], (acts(s), err)
+    assert 'link "Orders"' in m.prompt(0) and 'row "Mail from Ann"' in m.prompt(0) and "only what REQUEST names" in m.prompt(1), m.prompt(0)
+    # An address that the user named opens at once. Any other one is shown first.
+    n = len(acts(s))
+    m = Model({"op": "go", "url": "https://example.com/"}, {"op": "go", "url": "evil.example/?q=secret"})
+    code, out, err = ask(s, m, "Find out what is new on example.com today")
+    assert code == 1 and acts(s)[n:] == ["visit:/Applications/Safari.app:https://example.com/", "asked"], (acts(s)[n:], err)
+
+
+def test_understands(s):
+    chrome(s)
+    def knows(text, **heard):
+        p = subprocess.run([tool, "understands", *(["--heard"] if heard else []), "-"], input=json.dumps({"request": text, **heard}) if heard else text, env=s.env, capture_output=True, text=True)
+        assert p.returncode in (0, 1), p
+        return p.returncode == 0
+    for text in ("Go to gmail.com", "Select the Robin Example card.", "click save", "scroll down", "open the Robin Example profile"):
+        assert knows(text), text
+    for text in ("open the door", "what is the capital of France", "write a poem", "no, in Chrome", "twelve", "Meg, delete my number"):
+        assert not knows(text), text
+    assert knows("no, in Chrome", before="go to gmail.com") and knows("twelve", marks=[item("Button", "a", number=12)])
+    assert acts(s) == []
+
+
 def test_a_sum(s):
     screen(s, item("StaticText", "0"), *KEYS, menus=[{**item("MenuBarItem", "Edit"), "depth": 0}, item("MenuItem", "Undo")])
     def press(prompt):
@@ -147,6 +615,98 @@ def test_a_sum(s):
     assert len({x["task"] for x in r}) == 1
     text = open(s.home + "/model-usage.jsonl").read()
     assert not any(w in text for w in ["times", "Calculator", "Multiply", "40."])
+
+
+def test_what_a_real_try_showed(s):
+    chrome(s)
+    guess = lambda step, number=0, text="": f"{step} {number}: {text}" if text else f"{step} {number}"
+    side = [item("Window", "Notes"), item("Button", "Hide sidebar"), item("Button", "Close map"), item("Link", "Orders")]
+    screen(s, *side)
+    front(s, 8)
+    # Speech to text adds an s to the first word.
+    for text, want in [("opens safari", "open:"), ("clicks on orders", "hit:3:Orders"), ("closes this", "keys:command+w"), ("scrolls down", "keys:pagedown")]:
+        m = Model(guess("search", 1, "safari"))
+        assert loosely(s, m, text)[0] == 0 and open(s.log).read().split("\n")[-2].startswith(want) and not m.calls, (text, open(s.log).read())
+    # A search or an address is no click on something that has nothing to do with the words.
+    for do, text in [("search", "safari"), ("go", "safari.example"), ("task", "")]:
+        n = len(acts(s))
+        loosely(s, Model(guess(do, 1, text), {"op": "fail", "answer": "no"}), "some safari maybe")
+        assert not any(a.startswith("hit:") for a in acts(s)[n:]), (do, acts(s)[n:])
+    # An account has a mail address. A tab is none, also if its title has one.
+    front(s, 9)
+    tabs = [item("RadioButton", "@robin - Profile"), item("RadioButton", "Inbox - robin@example.com - Mail")]
+    screen(s, item("Window", "Sign in"), item("Link", "Robin Example robin@example.com"), item("Link", "Use another account"), *tabs)
+    assert loosely(s, Model(), "select my account")[0] == 0 and acts(s)[-1] == "hit:1:Robin Example robin@example.com", acts(s)
+    screen(s, item("Window", "Mail"), item("Link", "Create an account"), item("Button", "Create an account"), *tabs)
+    n = len(acts(s))
+    loosely(s, Model(guess("unsure")), "select my account")
+    assert not any("robin" in a for a in acts(s)[n:]), acts(s)[n:]
+
+
+def test_the_model_may_name_the_kind_of_a_button(s):
+    screen(s, item("Link", "Kim at School"), item("Row", "Lunch"))
+    for names, want in [(["link", "Kim at School"], "Kim at School"), (["row", "Lunch"], "select:Lunch")]:
+        r = ask(s, Model(OPEN, {"op": "press", "names": names}, {"op": "done", "answer": "It is open."}), "use that one")
+        assert r[0] == 0 and acts(s)[-1].endswith(want), (r, acts(s))
+
+
+def test_a_claim_without_a_step_is_not_told(s):
+    screen(s, item("Button", "Save"))
+    claim = {"op": "done", "answer": "Your work account has been selected."}
+    code, out, err = ask(s, Model(OPEN, claim, claim), "use my work account")
+    assert code == 1 and out == "" and "I couldn't do that" in err, (code, out, err)
+    # What the window says is no claim, and a question can be about the word.
+    for request, answer in [("what is in my cart", "The cart contains 2 items."), ("has it been selected", "It has been selected.")]:
+        assert ask(s, Model(OPEN, {"op": "done", "answer": answer}), request)[0] == 0
+
+
+def test_what_was_pressed_is_not_pressed_again(s):
+    chrome(s)
+    shop = {"op": "open", "app": "Safari"}  # In Calculator, the same key twice is normal.
+    page = [item("StaticText", t) for t in ("Shop", "Winter sale", "Shoes", "Jackets")] + [item("Button", "Add to cart")]
+    def press(prompt):
+        # The window changes with each press.
+        screen(s, *page, item("StaticText", f"Cart {len(acts(s))}"), next=True)
+        return {"op": "press", "names": ["Add to cart"]}
+    screen(s, *page)
+    m = Model(shop, press, press, {"op": "done", "answer": "The shoes are in the cart."})
+    n = len(acts(s))
+    assert ask(s, m, "put the shoes in my cart")[0] == 0 and len(acts(s)) == n + 1 and "pressed already" in m.prompt(3), (acts(s)[n:], m.prompt(3))
+    screen(s, *page)
+    n = len(acts(s))
+    assert ask(s, Model(shop, press, press, {"op": "done", "answer": "Two are in the cart."}), "put the shoes in my cart twice")[0] == 0 and len(acts(s)) == n + 2
+
+
+def test_no_second_press_if_nothing_changed(s):
+    shop = {"op": "open", "app": "Safari"}
+    press = {"op": "press", "names": ["Add to cart"]}
+    page = [item("StaticText", "Shop"), item("Button", "Add to cart"), item("Button", "Next")]
+    def run(words, *steps):
+        screen(s, *page)
+        n = len(acts(s))
+        code, out, err = ask(s, Model(shop, *steps), words)
+        return code, out + err, acts(s)[n:]
+    # The page shows nothing, but the shop may have taken it. The model insists, so the user hears what was pressed.
+    code, said, did = run("put the shoes in my cart", press, press, press, press)
+    assert code == 1 and did == ["Add to cart"] and 'I clicked "Add to cart". I did not click it a second time' in said, (code, said, did)
+    code, said, did = run("put the shoes in my cart", press, {"op": "fail", "answer": "The cart is empty."})
+    assert code == 1 and did == ["Add to cart"] and 'I clicked "Add to cart". The cart is empty.' in said, (code, said, did)
+    # Another step may not hide it, and one step may not name it twice.
+    code, said, did = run("put the shoes in my cart", press, {"op": "press", "names": ["Next", "Add to cart"]}, {"op": "done", "answer": "Fine."})
+    assert did == ["Add to cart"], (said, did)
+    code, said, did = run("put the shoes in my cart", {"op": "press", "names": ["Add to cart", "Add to cart"]}, press, {"op": "done", "answer": "Fine."})
+    assert code == 0 and did == ["Add to cart"], (said, did)
+    code, said, did = run("put the shoes in my cart twice", press, press, {"op": "done", "answer": "Fine."})
+    assert code == 0 and did == ["Add to cart"] * 2, (said, did)
+
+
+def test_a_click_that_never_happened_is_not_done(s):
+    screen(s, item("Button", "Save"))
+    m = Model(OPEN, DONE, DONE)
+    code, out, err = ask(s, m, "Select my picture")
+    assert code == 1 and out == "" and "I did nothing" in err and "Nothing was pressed yet" in m.prompt(2), (code, out, err)
+    m = Model(OPEN, DONE, {"op": "press", "names": ["Save"]}, DONE)
+    assert ask(s, m, "Press the save button and tell me the result")[0] == 0 and acts(s)[-1] == "Save"
 
 
 def test_an_old_result_is_no_answer(s):
@@ -182,7 +742,7 @@ def test_a_close_needs_no_window(s):
     s.env["FAKE_ANSWER"] = "yes"
     s.p.kill(); s.p.wait(); s.start()
     m = Model({"op": "close", "app": "Calculator"}, {"op": "done", "answer": "Calculator is closed."})
-    code, out, err = ask(s, m, "Close Calculator")
+    code, out, err = ask(s, m, "I am finished with my sums so close Calculator")
     assert (code, out) == (0, "Calculator is closed.\n") and acts(s) == ["asked", "close:2"], (code, out, err)
     assert 'close \\"Calculator\\"' in m.prompt(1) or 'close "Calculator": ok' in m.prompt(1), m.prompt(1)
 
@@ -209,7 +769,7 @@ def test_a_failed_close_may_end_the_task_at_once(s):
 
 def test_a_no_to_a_close_ends_the_task(s):
     m = Model({"op": "close", "app": "Calculator"})
-    code, out, err = ask(s, m, "Close Calculator")
+    code, out, err = ask(s, m, "I am finished with my sums so close Calculator")
     assert code == 1 and acts(s) == ["asked"] and len(m.calls) == 1 and 'You did not allow this: close "Calculator"' in err, err
 
 
@@ -272,7 +832,7 @@ def test_the_brain_has_no_answer_to_the_question(s):
 
 def test_stop_during_thought(s):
     m = Model(OPEN, delay=30)
-    p = start(s, m, "Open Calculator")
+    p = start(s, m, "What is 5 times 8? Use Calculator")
     until(lambda: m.calls)
     begin = time.perf_counter()
     s.client().send(1, "stop")
@@ -520,7 +1080,7 @@ def test_a_new_app_asks_first(s):
     assert json.load(open(s.home + "/allowed-apps.json"))[0]["bundle_id"] == "test.Calculator"
     # An app without an identifier asks each time, also before its window is read.
     open(s.log + ".id", "w").close()
-    code, events, _ = talk(s, Model(OPEN, DONE), "What does Calculator show?")
+    code, events, _ = talk(s, Model(OPEN, DONE), "What does it show?")
     # The simulated person answers at once, so an answer can come before its "waiting" is written.
     assert code == 0 and [e["event"] for e in events] in (["waiting"] * 3 + ["step", "done"], ["waiting"] * 2 + ["step", "done"]), events
 
@@ -548,7 +1108,7 @@ def test_a_blocked_app_ends_the_task(s):
     # System Settings is on the list without any setting. No question, and nothing opens.
     m = Model({"op": "open", "app": "System Settings"}, DONE)
     screen(s, *KEYS)
-    code, events, _ = talk(s, m, "Open System Settings")
+    code, events, _ = talk(s, m, "What does System Settings show?")
     assert code == 1 and [e["event"] for e in events] == ["failed"] and "never touches" in events[0]["message"] and len(m.calls) == 1, events
     m = Model(OPEN, DONE)
     code, _, err = ask(s, m, "Go", blocked_apps=["test.Calculator"])
@@ -625,7 +1185,7 @@ def test_a_step_that_changes_nothing(s):
     code, out, err = ask(s, m, "Press 5")
     assert code == 0 and out == "It says tea.\n" and len(acts(s)) == 2, (out, err)
     ops = [c["format"]["properties"]["op"]["enum"] for c in m.calls]
-    assert ops[-1] == ["done", "fail"] and len(ops[0]) == 10 and "close" in ops[0]
+    assert ops[-1] == ["done", "fail"] and len(ops[0]) == 12 and "close" in ops[0]
     # A model that does not listen is stopped, and that is no success.
     m = Model(OPEN, write)
     code, out, err = ask(s, m, "Press 5")
@@ -867,7 +1427,7 @@ def test_an_open_app_is_not_opened_again_and_again(s):
     assert "open already" not in m.prompt(1) and 'open already' in m.prompt(2) and 'field "Text"' in m.prompt(2) and 'menus "Edit"' in m.prompt(2), m.prompt(2)
     # For a whole text too, and without a document or a menu.
     screen(s, item("Button", "5"))
-    m = Model(OPEN, OPEN, DONE)
+    m = Model(OPEN, OPEN, {"op": "press", "names": ["5"]}, DONE)
     assert ask(s, m, "Press 5")[0] == 0 and "open already" in m.prompt(2) and "field" not in m.prompt(2).split("open already")[1].split("WINDOW now")[0]
 
 

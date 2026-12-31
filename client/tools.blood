@@ -87,21 +87,21 @@ fn screen_text(items: Vec<control.Item>) -> str {
     let left: u64 = 0
     // Buttons with the same name need a position. This counts them the way the server does.
     let total = Map.new<str, u64>()
-    for i in items { if i.role == "AXButton" { total.insert(i.name.clone(), (total.lookup(i.name) ?? 0) + 1) } }
+    for i in items { if i.presses() { total.insert(i.name.clone(), (total.lookup(i.name) ?? 0) + 1) } }
     let seen = Map.new<str, u64>()
     for i in items {
         let name = i.target ?? i.name
         let value = i.value ?? (if i.target.is_some() { i.name } else { "" })
         let search = i.search ?? false
-        if i.role == "AXButton" { seen.insert(i.name.clone(), (seen.lookup(i.name) ?? 0) + 1) }
+        if i.presses() { seen.insert(i.name.clone(), (seen.lookup(i.name) ?? 0) + 1) }
         if name.is_empty() && value.is_empty() && !search {
-            if acts(i.role) { unnamed = unnamed + 1 }
+            if i.presses() || acts(i.role) { unnamed = unnamed + 1 }
             continue
         }
-        let line = kind_of(i.role)
+        let line = if i.presses() && kind_of(i.role) != "link" { "button" } else { kind_of(i.role) }
         if search { line = "search field" }
         if name.is_empty() { if search { line.push(" without a name") } } else { line.push(" ${in_quotes(name, if i.role == "AXStaticText" { MAX_CONTENT } else { MAX_LABEL })}") }
-        if i.role == "AXButton" && (total.lookup(i.name) ?? 0) > 1 { line.push(", position ${seen.lookup(i.name) ?? 0} of ${total.lookup(i.name) ?? 0}") }
+        if i.presses() && (total.lookup(i.name) ?? 0) > 1 { line.push(", position ${seen.lookup(i.name) ?? 0} of ${total.lookup(i.name) ?? 0}") }
         if !value.is_empty() { line.push(if is_state(i.role) { ", ${in_quotes(value, 20)}" } else { ", content ${in_quotes(value, MAX_CONTENT)}" }) }
         if out.len() + line.len() > MAX_SCREEN { left = left + 1; continue }
         out.push("$line\n")
@@ -132,13 +132,16 @@ fn menu_text(items: Vec<control.Item>) -> str {
     out
 }
 
-fn acts(role: str) -> bool { role == "AXButton" || is_state(role) || role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" }
+fn acts(role: str) -> bool { is_state(role) || role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" }
 
 fn is_state(role: str) -> bool { role == "AXCheckBox" || role == "AXRadioButton" }
 
 fn kind_of(role: str) -> str {
     match role {
         "AXButton" => "button",
+        "AXLink" => "link",
+        "AXRow" => "row",
+        "AXWebArea" => "web page",
         "AXStaticText" => "text",
         "AXTextField" | "AXTextArea" | "AXComboBox" => "text field",
         "AXSecureTextField" => "password field (Blood Drive never uses it)",

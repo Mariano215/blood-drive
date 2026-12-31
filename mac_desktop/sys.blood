@@ -30,6 +30,11 @@ pub shareable service Ax {
     fn pair(value: std.ffi.Ptr<u8>, kind: u32, mut out: Pair) -> u8
     /// The error code that stands in place of one attribute's value, or 0.
     fn error_in(value: std.ffi.Ptr<u8>) -> i32
+    /// How long the app may take to answer about this element, in seconds.
+    fn patience(el: std.ffi.Ptr<u8>, seconds: f32)
+    /// Presses and lets go of one key, in this process only. `flags` are the modifiers, and `text` is what the key writes, if
+    /// that does not follow from the code. False if macOS made no event.
+    fn key(pid: i32, code: u16, flags: u64, text: Vec<u16>) -> bool
 }
 
 pub layer MacAx: Ax needs { Cf, std.sys.Fs } {
@@ -49,6 +54,21 @@ pub layer MacAx: Ax needs { Cf, std.sys.Fs } {
         if Cf.type_of(value) == Cf.value_type() { let _ = Cf.value_error(value, 5, mut code) }
         code
     }
+    fn patience(el: std.ffi.Ptr<u8>, seconds: f32) { let _ = Cf.set_timeout(el, seconds) }
+    fn key(pid: i32, code: u16, flags: u64, text: Vec<u16>) -> bool {
+        // Both first, so that a key never stays down.
+        let .Some(down) = Cf.key_event(.None, code, 1) else { return false }
+        defer Cf.release(down)
+        let .Some(up) = Cf.key_event(.None, code, 0) else { return false }
+        defer Cf.release(up)
+        for event in [down, up] {
+            // The user can hold keys now, such as those of the talk shortcut. They must not count here.
+            Cf.event_flags(event, flags)
+            if !text.is_empty() { Cf.event_text(event, text.len(), text) }
+            Cf.post_event(pid, event)
+        }
+        true
+    }
 }
 
 pub shareable extern service Cf {
@@ -65,6 +85,13 @@ pub shareable extern service Cf {
     // The same for an error, which is one whole number.
     fn value_error(v: std.ffi.Ptr<u8>, kind: u32, mut out: i32) -> u8 = "AXValueGetValue"
 
+    fn set_timeout(el: std.ffi.Ptr<u8>, seconds: f32) -> i32 = "AXUIElementSetMessagingTimeout"
+
+    fn key_event(source: Option<std.ffi.Ptr<u8>>, code: u16, down: u8) -> Option<std.ffi.Ptr<u8>> = "CGEventCreateKeyboardEvent"
+    fn event_flags(event: std.ffi.Ptr<u8>, flags: u64) = "CGEventSetFlags"
+    fn event_text(event: std.ffi.Ptr<u8>, count: u64, @ptr text: [u16]) = "CGEventKeyboardSetUnicodeString"
+    fn post_event(pid: i32, event: std.ffi.Ptr<u8>) = "CGEventPostToPid"
+
     fn window_list(options: u32, relative_to: u32) -> Option<std.ffi.Ptr<u8>> = "CGWindowListCopyWindowInfo"
 
     fn release(r: std.ffi.Ptr<u8>) = "CFRelease"
@@ -72,6 +99,8 @@ pub shareable extern service Cf {
     fn same(a: u64, b: u64) -> u8 = "CFEqual"
     fn release_raw(r: u64) = "CFRelease"
     fn retain(r: std.ffi.Ptr<u8>) -> std.ffi.Ptr<u8> = "CFRetain"
+    fn data_new(alloc: Option<std.ffi.Ptr<u8>>, bytes: [u8]) -> Option<std.ffi.Ptr<u8>> = "CFDataCreate"
+    fn list_new(alloc: Option<std.ffi.Ptr<u8>>, data: std.ffi.Ptr<u8>, options: u64, format: Option<std.ffi.Ptr<u8>>, error: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "CFPropertyListCreateWithData"
     fn boolean_type() -> u64 = "CFBooleanGetTypeID"
     fn boolean_get(b: std.ffi.Ptr<u8>) -> u8 = "CFBooleanGetValue"
     fn number_type() -> u64 = "CFNumberGetTypeID"

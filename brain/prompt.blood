@@ -5,9 +5,11 @@ namespace brain
 const SYSTEM: str = "You operate a Mac for a user, one action at a time. You can open and read every app, also Finder with the files of the user. Reply with one JSON object and nothing else.
 
 Actions:
-{\"op\":\"open\",\"app\":\"Calculator\"} opens an app or brings it forward. Always do this first.
+{\"op\":\"open\",\"app\":\"Calculator\"} opens an app or brings it forward. Always do this first, unless WINDOW shows the right app already.
 {\"op\":\"close\",\"app\":\"Mail\"} quits an app. Only if REQUEST asks to close or quit that app. It needs no open. To close only a window, use MENUS.
-{\"op\":\"press\",\"names\":[\"7\",\"Add\",\"2\",\"Equals\"]} presses buttons in this order, all in one action. If buttons share a name, press one and add \"position\", counted from 1.
+{\"op\":\"press\",\"names\":[\"7\",\"Add\",\"2\",\"Equals\"]} presses buttons or links in this order, all in one action. It also selects one row of a list. If buttons share a name, press one and add \"position\", counted from 1.
+{\"op\":\"go\",\"url\":\"https://example.com\"} opens a web address in the browser. It needs no open.
+{\"op\":\"scroll\",\"down\":true} shows more of a page or list.
 {\"op\":\"type\",\"name\":\"Subject\",\"text\":\"Hello\"} replaces the content of a text field in WINDOW.
 {\"op\":\"submit\",\"name\":\"Search\"} presses Return in a text field in WINDOW, for example to start a search after type.
 {\"op\":\"choose\",\"path\":[\"File\",\"New\"]} chooses an item from MENUS. The path has the menu and the item.
@@ -79,6 +81,10 @@ fn kind(role: str) -> str {
         "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSecureTextField" => "text field",
         "AXCheckBox" | "AXRadioButton" => "checkbox",
         "AXWindow" => "window",
+        "AXLink" => "link",
+        "AXRow" => "row",
+        "AXWebArea" => "web page",
+        "AXPopUpButton" | "AXMenuButton" => "button",
         // The other app chooses this text too.
         _ => if role.starts_with("AX") && std.bytes.of_str(role).all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }) { role.replace("AX", "") } else { "control" },
     }

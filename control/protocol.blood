@@ -9,7 +9,7 @@ pub const MAX_WAIT: u64 = 60000
 
 /// What this version can do beyond the first one. A client reads it from the reply to `ping`,
 /// because an older version refuses unknown fields and requests.
-const FEATURES: str = "apps,caller,close,questions,reports,session,submit,search,watch,quit_idle"
+const FEATURES: str = "apps,caller,close,everyday,questions,reports,session,submit,search,watch,quit_idle"
 
 @derive(std.Json) @std.Json(deny_unknown_fields)
 pub struct Request {
@@ -38,6 +38,18 @@ pub struct Request {
     /// What `report` is about: "actions", "session" or "sent".
     @std.Json(omit_empty) pub about: Option<str>
     @std.Json(omit_empty) pub last: Option<u64>
+    /// For `visit`.
+    @std.Json(omit_empty) pub url: Option<str>
+    /// For `keys`, such as ["command", "t"].
+    @std.Json(omit_empty) pub keys: Option<Vec<str>>
+    /// For `hit`.
+    @std.Json(omit_empty) pub number: Option<u64>
+    /// The role from the list, so that `hit` can find the item again if only the numbers changed.
+    @std.Json(omit_empty) pub role: Option<str>
+    /// True if the user named this app, or had it in front while they spoke. That is a Yes for this request. It never counts with a `caller`.
+    @std.Json(omit_empty) pub meant: Option<bool>
+    /// True if the user said exactly this: the address, the keys, the name of the button or of the app to close.
+    @std.Json(omit_empty) pub said: Option<bool>
 }
 
 /// A rectangle on the screen in points, from the top left corner of the main screen. It has no name and
@@ -60,6 +72,31 @@ pub struct Item {
     @std.Json(omit_empty) pub value: Option<str>
     /// True if the app says through Accessibility that this is a search field.
     @std.Json(omit_empty) pub search: Option<bool>
+    /// True for something that can be pressed although it is no button by its role.
+    @std.Json(omit_empty) pub press: Option<bool> = .None
+    /// From `marks` only: the number for `hit`, and where it is.
+    @std.Json(omit_empty) pub number: Option<u64> = .None
+    @std.Json(omit_empty) pub place: Option<Place> = .None
+    @std.Json(omit_empty) pub off: Option<bool> = .None
+    /// True for what is in the open message or dialog, and for the text field with the cursor.
+    @std.Json(omit_empty) pub box: Option<bool> = .None
+    @std.Json(omit_empty) pub focused: Option<bool> = .None
+}
+
+pub fn Item.new(depth: u64, role: str, name: str) -> Item { Item { depth: depth, role: role.clone(), name: name.clone(), target: .None, value: .None, search: .None } }
+
+/// True if `press` takes it.
+pub fn Item.presses(i: Item) -> bool { (i.press ?? false) || "AXButton,AXLink,AXPopUpButton,AXMenuButton,AXMenuItem,AXDisclosureTriangle".split(",").contains(i.role) }
+
+/// The app in front.
+@derive(std.Json)
+pub struct Front {
+    pub pid: i64
+    pub app: str
+    /// True if it may be used without a question.
+    pub allowed: bool
+    /// True if it can open web addresses.
+    pub browser: bool
 }
 
 /// `id` is null if the request had none that could be read.
@@ -73,6 +110,7 @@ pub struct Reply {
     /// The process of an app that `open` opened.
     @std.Json(omit_empty) pub pid: Option<i64>
     @std.Json(omit_empty) pub cancelled: Option<u64>
+    @std.Json(omit_empty) pub front: Option<Front> = .None
     @std.Json(omit_empty) pub meter: Option<usage.Meter>
     @std.Json(omit_empty) pub usage: Option<usage.Summary>
     @std.Json(omit_empty) pub report: Option<usage.Report>
@@ -81,6 +119,8 @@ pub struct Reply {
     @std.Json(omit_empty) pub question: Option<str>
     /// Where the next change happens, for a client with `watch`.
     @std.Json(omit_empty) pub place: Option<Place>
+    /// What `mac` tells the user.
+    @std.Json(omit_empty) pub answer: Option<str> = .None
     @std.Json(omit_empty) pub error: Option<Fault>
 }
 
@@ -88,6 +128,14 @@ pub enum Action {
     /// `None` is the app with the front window.
     List { pid: Option<i32> }
     Menus { pid: i32 }
+    /// What a person can click, with numbers and places.
+    Marks { pid: i32 }
+    /// Which app is in front. It reads nothing in it, so it asks nothing.
+    Front
+    /// Something of the Mac itself, such as its volume. See `MAC_THINGS`.
+    Mac { name: str }
+    /// Without an app, the user's own browser.
+    Visit { app: Option<str>, url: str, said: bool }
     /// One kind of act for one request. Only presses can be several.
     Do { pid: i32, acts: Vec<Act> }
     Wait { pid: i32, sight: Sight, ms: u64 }
@@ -101,6 +149,15 @@ pub enum Sight { Control { name: str }, Window { title: str } }
 pub fn Action.is_press(a: Action) -> bool { a is .Do { acts, .. } && acts[0] is .Press { .. } }
 
 /// The name of the request that makes this action.
+/// The same without the claim that the user said it.
+fn Action.unsaid(a: Action) -> Action {
+    match a {
+        .Visit { app, url, .. } => Action.Visit { app: app.clone(), url: url.clone(), said: false },
+        .Do { pid, acts } => Action.Do { pid: pid, acts: acts.map({ x => x.unsaid() }) },
+        _ => a.clone(),
+    }
+}
+
 pub fn Action.op(a: Action) -> str { request_for(a).op }
 
 pub enum Op {
@@ -111,6 +168,8 @@ pub enum Op {
     /// Stays open until the client leaves. It hears the place of every change.
     Watch
     Stop
+    /// The user answered the open question by voice.
+    Answer { yes: bool }
     Ping
     Quit
     /// Quits only if nothing runs or waits and no task is open.
@@ -147,14 +206,14 @@ pub fn valid_pid(pid: i64) -> Option<i32> {
 }
 
 /// Reads one request line. Anything that is not exactly a known request is refused.
-/// Also gives the session and the caller, if it has them, and if the client wants to hear of questions.
-pub fn parse(line: [u8]) -> (u64, Op, Option<str>, Option<str>, bool) fails { Refused } {
+/// Also gives the session and the caller, if it has them, if the client wants to hear of questions, and if the user meant this app and said this act.
+pub fn parse(line: [u8]) -> (u64, Op, Option<str>, Option<str>, bool, bool, bool) fails { Refused } {
     let r = try { std.json.decode_bytes<Request>(line)? } catch {
         std.json.Bad { .. } => fail Refused { id: .None, message: "The line is not a valid request." }
     }
     let id = r.id
     let op = try { read_op(r)? } catch { Wrong { message } => fail Refused { id: .Some(id), message: message.clone() } }
-    (id, move op, r.session.clone(), r.caller.clone(), r.questions ?? false)
+    (id, move op, r.session.clone(), r.caller.clone(), r.questions ?? false, r.caller.is_none() && (r.meant ?? false), r.caller.is_none() && (r.said ?? false))
 }
 
 const MAX_CALLER: u64 = 40
@@ -169,14 +228,23 @@ struct Wrong { message: str }
 
 fn read_op(r: Request) -> Op fails { Wrong } {
     let used = match r.op {
-        "list" | "menus" => "pid,session,caller,questions",
-        "press" => "pid,names,position,session,caller,questions",
-        "type" => "pid,name,search,text,session,caller,questions",
-        "choose" => "pid,path,session,caller,questions",
-        "submit" => "pid,name,search,session,caller,questions",
-        "set" => "pid,name,on,session,caller,questions",
-        "wait" => "pid,name,window,timeout_ms,session,caller,questions",
-        "open" | "close" => "app,session,caller,questions",
+        "list" | "menus" | "marks" => "pid,session,caller,questions,meant",
+        "front" => "session,caller",
+        "mac" => "name,session,questions,meant",
+        "visit" => "app,url,said,session,caller,questions,meant",
+        "select" => "pid,name,position,session,caller,questions,meant",
+        "hit" => "pid,name,number,role,said,session,caller,questions,meant",
+        "keys" => "pid,keys,said,session,caller,questions,meant",
+        "insert" => "pid,text,session,caller,questions,meant",
+        "press" => "pid,names,position,session,caller,questions,meant",
+        "type" => "pid,name,search,text,session,caller,questions,meant",
+        "choose" => "pid,path,said,session,caller,questions,meant",
+        "submit" => "pid,name,search,session,caller,questions,meant",
+        "set" => "pid,name,on,session,caller,questions,meant",
+        "wait" => "pid,name,window,timeout_ms,session,caller,questions,meant",
+        "open" => "app,session,caller,questions,meant",
+        "close" => "app,said,session,caller,questions",
+        "answer" => "on",
         "forget" => "app",
         "report" => "about,session,last",
         "record" | "allow" => "call",
@@ -189,6 +257,7 @@ fn read_op(r: Request) -> Op fails { Wrong } {
         ("name", r.name.is_some()), ("search", r.search.is_some()), ("text", r.text.is_some()), ("path", r.path.is_some()), ("on", r.on.is_some()),
         ("window", r.window.is_some()), ("timeout_ms", r.timeout_ms.is_some()), ("app", r.app.is_some()), ("call", r.call.is_some()),
         ("session", r.session.is_some()), ("caller", r.caller.is_some()), ("questions", r.questions.is_some()), ("about", r.about.is_some()), ("last", r.last.is_some()),
+        ("url", r.url.is_some()), ("keys", r.keys.is_some()), ("number", r.number.is_some()), ("meant", r.meant.is_some()), ("said", r.said.is_some()),
     ]
     for g in given {
         if g.1 && !used.split(",").contains(g.0) { fail Wrong { message: "${r.op} does not take ${g.0}." } }
@@ -199,6 +268,7 @@ fn read_op(r: Request) -> Op fails { Wrong } {
         "task" => return Op.Task,
         "watch" => return Op.Watch,
         "stop" => return Op.Stop,
+        "answer" => { let .Some(on) = r.on else { fail Wrong { message: "answer needs on." } }; return Op.Answer { yes: on } }
         "ping" => return Op.Ping,
         "quit" => return Op.Quit,
         "quit_idle" => return Op.QuitIdle,
@@ -206,6 +276,19 @@ fn read_op(r: Request) -> Op fails { Wrong } {
             let app = (r.app ?? "").clone()
             if app_name_problem(app) is .Some(p) { fail Wrong { message: p.clone() } }
             return Op.Run { action: if r.op == "open" { Action.Open { app: move app } } else { Action.Close { app: move app } } }
+        }
+        "front" => return Op.Run { action: Action.Front },
+        "mac" => {
+            let name = (r.name ?? "").clone()
+            if !is_mac_thing(name) { fail Wrong { message: "mac needs a known name, such as volume-up." } }
+            return Op.Run { action: Action.Mac { name: move name } }
+        }
+        "visit" => {
+            let url = (r.url ?? "").clone()
+            if url_problem(url) is .Some(p) { fail Wrong { message: p.clone() } }
+            if r.app is .Some(app) && app_name_problem(app) is .Some(p) { fail Wrong { message: p.clone() } }
+            // Only the user's own programs know what the user said.
+            return Op.Run { action: Action.Visit { app: r.app.clone(), url: move url, said: r.caller.is_none() && (r.said ?? false) } }
         }
         "forget" => {
             let .Some(app) = r.app else { fail Wrong { message: "forget needs an app." } }
@@ -224,12 +307,59 @@ fn read_op(r: Request) -> Op fails { Wrong } {
     }
     if r.op == "list" { return Op.Run { action: Action.List { pid: pid } } }
     let .Some(p) = pid else { fail Wrong { message: "${r.op} needs a pid." } }
+    if r.op == "marks" { return Op.Run { action: Action.Marks { pid: p } } }
     if r.op == "menus" { return Op.Run { action: Action.Menus { pid: p } } }
     if r.op == "wait" { return Op.Run { action: read_wait(r, p)? } }
     Op.Run { action: Action.Do { pid: p, acts: read_acts(r)? } }
 }
 
+/// What `mac` can do. Everything here can be taken back or does no harm, so it asks nothing. Only the voice app gets it, and it takes no `caller`.
+const MAC_THINGS: str = "volume-up,volume-down,mute,unmute,play-pause,next-track,previous-track,brightness-up,brightness-down,lock,screenshot,spotlight,mission-control,desktop,app-windows,app-before,browser,battery,time,date"
+
+fn is_mac_thing(name: str) -> bool {
+    if name.starts_with("volume ") { return (std.num.parse_u64(name[7..name.len()]) ?? 101) <= 100 }
+    MAC_THINGS.split(",").contains(name)
+}
+
+/// Why this can't be opened. Only plain web addresses, because others can start programs. A name before the host, as in
+/// "https://bank.com@evil.example", only misleads.
+pub fn url_problem(url: str) -> Option<str> {
+    let rest = if url.starts_with("https://") { url[8..url.len()].clone() } else if url.starts_with("http://") { url[7..url.len()].clone() } else { return .Some("url must start with http:// or https://.") }
+    if url.len() > 2048 || !std.bytes.of_str(url).all({ b => b > 32 && b < 127 && b != '\\' && b != '"' && b != '<' && b != '>' }) { return .Some("url must have 1 to 2048 plain signs without spaces.") }
+    let host = rest.replace("?", "/").replace("#", "/").split("/")[0].clone()
+    if host.is_empty() || host.contains("@") { return .Some("url needs a host, and no user name.") }
+    .None
+}
+
+const KEY_NAMES: str = "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,0,1,2,3,4,5,6,7,8,9,=,-,[,],return,tab,space,delete,forwarddelete,escape,home,end,pageup,pagedown,left,right,up,down"
+/// The order in which they come, so that every chord has one form.
+const HELD: Vec<str> = ["control", "option", "shift", "command"]
+
 fn read_acts(r: Request) -> Vec<Act> fails { Wrong } {
+    if r.op == "keys" {
+        let keys: Vec<str> = (r.keys ?? []).clone()
+        if keys.is_empty() || !KEY_NAMES.split(",").contains(keys[keys.len() - 1]) { fail Wrong { message: "keys needs the name of a known key at the end." } }
+        let held = HELD.filter({ h => keys[0..keys.len() - 1].any({ k => k == h }) }).map({ h => h.clone() })
+        if held.len() != keys.len() - 1 { fail Wrong { message: "Before the last key, keys takes command, option, control and shift, each once." } }
+        held.push(keys[keys.len() - 1].clone())
+        return [Act.Keys { keys: move held, said: r.caller.is_none() && (r.said ?? false) }]
+    }
+    if r.op == "insert" {
+        let text = (r.text ?? "").clone()
+        if text.is_empty() { fail Wrong { message: "insert needs a text." } }
+        return [Act.Insert { text: move text }]
+    }
+    if r.op == "hit" {
+        let .Some(n) = r.number else { fail Wrong { message: "hit needs a number." } }
+        let .Some(name) = r.name else { fail Wrong { message: "hit needs the name, also if it is empty." } }
+        if n == 0 { fail Wrong { message: "number counts from 1." } }
+        return [Act.Hit { number: n, name: name.clone(), role: (r.role ?? "").clone() }]
+    }
+    if r.op == "select" {
+        let name = (r.name ?? "").clone()
+        if name.is_empty() || (r.position ?? 1) == 0 { fail Wrong { message: "select needs a name, and position counts from 1." } }
+        return [Act.Select { name: move name, position: r.position }]
+    }
     if r.op == "press" {
         let names: Vec<str> = (r.names ?? []).clone()
         if names.len() == 0 || names.len() > MAX_NAMES { fail Wrong { message: "press needs 1 to $MAX_NAMES names." } }

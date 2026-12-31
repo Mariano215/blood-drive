@@ -40,6 +40,38 @@ other wish. Otherwise the model decides. When a word was replaced, the model hea
 
 If an app shows a result late, the brain looks again for up to 0.3 seconds.
 
+## Without the model
+
+Everyday commands need no model. `brain/everyday.blood` reads them, and `brain/quick.blood` does them in the app in front or in the app
+that you name:
+
+A loose request, as in "select my account", names nothing on the screen. `brain/guess.blood` then asks the local model once for one step. It gets the
+names in the window with numbers, and at most 150 of them. What is in the open message or dialog comes first, and long names are cut. The answer is only a hint: code checks that the number exists, that text for a field or an
+address was in the user's own words. With two accounts and no word that says which one, the numbers come and nothing is clicked. A risky control asks, unless
+the user said its whole name. A page can at most mislead the model into one click that is not risky.
+
+- "Go to gmail.com", "search for red shoes in Chrome"
+- "Click Send", "select the Robin card", "click the second link", "open the File menu"
+- "Show numbers", then "click 12". If several things fit, it shows numbers by itself.
+- "Scroll down", "go back", "new tab", "press Command S", "type hello"
+- "No, in Chrome" after one of these, which corrects it
+
+If a message or a form is open, `brain/mail.blood` fills it in. The window must have such a field now, because the same words can be talk:
+
+- "To robin at example dot com", "subject lunch", "message are you free on Friday", also in one sentence, and "next field"
+- "In the first name field enter Ann", for a field of any form
+- "Change the number to 215", or the whole address again, which replaces the old one
+- "Send it", which says who gets it
+
+After typing, the field is read again, and only what it shows counts as done. If the typing of an address was cut off, the first part is taken out.
+Send is not pressed if the To field shows no address, if the window does not show who gets the mail, or another one than the user said, or if the message is empty. "Send it anyway" sends it,
+but never with an empty To field.
+
+"Send it" asks no question, because the user named the button. If a model picks Send by itself, the question comes.
+
+It never guesses between two targets. If nothing fits and the sentence is not clearly a command, the model gets it. These rules know
+English only. The same safety questions apply.
+
 ## The model
 
 The defaults are Ollama on this Mac and `gemma4:e4b-mlx`, the same model as for voice, so that only
@@ -114,7 +146,7 @@ The request follows Anthropic's documentation of the
 
 ## What it can't do, whatever the model says
 
-- It has only these actions: open, close, press, type, submit, choose, set and wait. `submit` is Return
+- It has only these actions: open, close, go to a web address, press, scroll, type, submit, choose, set and wait. `submit` is Return
   in a text field that is in the latest list. Outside a real search field the user is asked first.
 - A button, field, checkbox or menu item must be in the latest list. Others are not sent.
   A menu path may leave out a level if only one item fits. The full path is what is checked and logged.
@@ -149,6 +181,8 @@ covers only names that look risky.
   "northern" to "northernern". Replace for one place is refused if the new word contains the old one, because it
   could find the new word again. So a request for only one such place can't be done this way. Nobody has checked how
   the real TextEdit goes on at the end of a text. These rules know English names only.
+- A signature is known by a line with two hyphens before it. Without that line, a message with only a signature does not count as empty.
+- Who gets a mail is read from the window. If an app shows only a name and no address, "send it" says that it sees no address. Click Send by hand then.
 - A search field without a name can be used if it is the only search field in the window. The model knows it as
   "Search". In Dictionary, a check without a model typed a word there and pressed Return. The word showed after the
   typing already, so what Return adds is not known. Other text fields without a name can't be used.

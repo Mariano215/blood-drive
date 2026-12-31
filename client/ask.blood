@@ -1,14 +1,23 @@
-/// blood-drive ask [--provider NAME] [--model NAME] [--steps N] [--events] REQUEST
+/// blood-drive ask [--provider NAME] [--model NAME] [--steps N] [--events] [--heard] REQUEST
+/// blood-drive understands [--heard] -
 ///
+/// `understands` changes nothing. Its exit status is 0 if the request is an everyday command, which needs no model.
+/// With --heard, REQUEST is a JSON object with what came before, for "no, in Chrome" and "click 12". See docs/protocol.md.
 /// If REQUEST is "-", it comes from standard input, where other programs can't see it. With --events,
 /// stdout gets one JSON object per line for another program. See docs/protocol.md.
 /// Does what a plain English request asks. The steps go to stderr and the answer to stdout. Exit
 /// status: 0 done, 1 not done, 2 wrong arguments or settings, 70 no app, 130 stopped.
 namespace client
 
-const ASK_USAGE: str = "usage: blood-drive ask [--provider ollama|anthropic] [--model NAME] [--steps N] [--events] (REQUEST | -)"
+/// What the voice app knows. `marks` are the numbers on the screen now, as the event "marks" gave them.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct HeardLine { request: str, @std.Json(omit_empty) before: Option<str>, @std.Json(omit_empty) marks: Option<Vec<control.Item>>, @std.Json(omit_empty) reworded: Option<bool>, @std.Json(omit_empty) history: Option<Vec<str>>, @std.Json(omit_empty) loose: Option<bool> }
+
+const ASK_USAGE: str = "usage: blood-drive ask [--provider ollama|anthropic] [--model NAME] [--steps N] [--events] [--heard] (REQUEST | -)"
 /// The longest request, in bytes.
 const MAX_REQUEST: u64 = 4000
+/// The same with the numbers on the screen.
+const MAX_HEARD: u64 = 400000
 
 @derive(std.Json)
 struct Line {
@@ -20,6 +29,8 @@ struct Line {
     @std.Json(omit_empty) doing_ms: Option<u64>
     @std.Json(omit_empty) answer: Option<str>
     @std.Json(omit_empty) message: Option<str>
+    @std.Json(omit_empty) pid: Option<i64> = .None
+    @std.Json(omit_empty) marks: Option<Vec<control.Item>> = .None
 }
 
 fn new_line(event: str) -> Line {
@@ -34,8 +45,10 @@ fn ask(args: Vec<str>) -> u8 needs {
     let steps = brain.DEFAULT_STEPS
     let at: u64 = 0
     let events = false
+    let knows = false
     while at + 1 < args.len() && args[at].starts_with("--") {
         if args[at] == "--events" { events = true; at = at + 1; continue }
+        if args[at] == "--heard" { knows = true; at = at + 1; continue }
         let value = args[at + 1]
         match args[at] {
             "--provider" => { provider = .Some(value.clone()) }
@@ -46,11 +59,8 @@ fn ask(args: Vec<str>) -> u8 needs {
         at = at + 2
     }
     if at + 1 != args.len() || args[at].starts_with("--") { return explain(ASK_USAGE, 2) }
-    let request = if args[at] != "-" { args[at].clone() } else {
-        try { std.sys.Stdio.read_all_bytes(MAX_REQUEST + 1)?.to_str()? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-    }
-    if std.text.trim(request).is_empty() { return explain(ASK_USAGE, 2) }
-    if request.len() > MAX_REQUEST { return explain("The request can have $MAX_REQUEST bytes.", 2) }
+    let (request, heard) = match read_request(args[at], knows) { .Ok(r) => r, .Err(message) => return explain(message, 2) }
+    let apps = control.app_names(control.app_folders(std.sys.Env.var("HOME") ?? ""), control.added_apps(control.folder()))
     let settings = try { brain.load(control.folder(), provider, model)? } catch { brain.BadSettings { message } => return explain(message, 2) }
     settings.steps = steps
     // For tests with a fake model server.
@@ -58,12 +68,18 @@ fn ask(args: Vec<str>) -> u8 needs {
     if settings.problem() is .Some(p) { return explain(p, 2) }
     let claude = settings.provider == .Anthropic
     if claude { settings.helper = helper_path() }
-    if settings.is_cloud() { if cloud_problem(claude, !events && args[at] != "-") is .Some(p) { return explain(p, 2) } }
+    if settings.is_cloud() { if cloud_problem(claude, !events && args[at] != "-") is .Some(p) {
+        // An everyday command needs no model.
+        if !brain.understands(request, heard, apps) { return explain(p, 2) }
+        settings.off = .Some(p.clone())
+    } }
     let path = control.socket_path()
     let found: Option<std.os.Fd> = match (try std.sys.Unix.connect(path)).ok() { .Some(fd) => .Some(move fd), .None => launch(path) }
     let .Some(fd) = found else { return explain("Blood Drive did not start.", 70) }
     defer std.sys.Net.close_quiet(move fd)
-    let end = brain.run(fd, move settings, request, control.app_names(control.app_folders(std.sys.Env.var("HOME") ?? ""), control.added_apps(control.folder()))) { e => if events { write_line(event_line(e)) } else { std.sys.Stdio.eprintln(plain(event_text(e))); true } }
+    let talk = std.sys.Env.var("BLOOD_DRIVE_TALK")
+    let folder = control.folder()
+    let end = brain.run(fd, move settings, request, heard, apps) { e => if e is .Trace { line } { control.debug_write(folder, control.DebugLine { talk: talk.clone(), ..line.clone() }); true } else if events { write_line(event_line(e)) } else { std.sys.Stdio.eprintln(plain(event_text(e))); true } }
     if events {
         let told = write_line(match end {
             .Done { answer } => Line { answer: .Some(answer.clone()), ..new_line("done") },
@@ -77,6 +93,45 @@ fn ask(args: Vec<str>) -> u8 needs {
         .Failed { message } => explain("Not done. ${plain(message)}", 1),
         .Stopped | .Interrupted => explain("Stopped.", 130),
     }
+}
+
+/// The request, and what came before it.
+fn read_request(given: str, knows: bool) -> Result<(str, brain.Heard), str> needs { std.sys.Stdio } {
+    let most = if knows { MAX_HEARD } else { MAX_REQUEST }
+    let text = if given != "-" { given.clone() } else {
+        try { std.sys.Stdio.read_all_bytes(most + 1)?.to_str()? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    }
+    let heard = brain.Heard.nothing()
+    if knows {
+        let h = try { std.json.decode<HeardLine>(text)? } catch { std.json.Bad { .. } => return .Err(ASK_USAGE) }
+        heard.before = (h.before ?? "").clone()
+        heard.marks = (h.marks ?? []).clone()
+        heard.reworded = h.reworded ?? false
+        heard.history = (h.history ?? []).clone()
+        heard.loose = h.loose ?? false
+        text = h.request.clone()
+    }
+    if std.text.trim(text).is_empty() { return .Err(ASK_USAGE) }
+    if text.len() > MAX_REQUEST { return .Err("The request can have $MAX_REQUEST bytes.") }
+    .Ok((text, heard))
+}
+
+fn understands(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
+} {
+    if args != ["-"] && args != ["--heard", "-"] { return explain("usage: blood-drive understands [--heard] -", 2) }
+    let (request, heard) = match read_request("-", args.len() == 2) { .Ok(r) => r, .Err(message) => return explain(message, 2) }
+    let apps = control.app_names(control.app_folders(std.sys.Env.var("HOME") ?? ""), control.added_apps(control.folder()))
+    if brain.understands(request, heard, apps) { return 0 }
+    if !brain.may_fill(request, heard.before) { return 1 }
+    // "Subject lunch" is a command only while a message is open.
+    let settings = try { brain.load(control.folder(), .None, .None)? } catch { brain.BadSettings { .. } => return 1 }
+    let found = (try std.sys.Unix.connect(control.socket_path())).ok()
+    let .Some(fd) = found else { return 1 }
+    defer std.sys.Net.close_quiet(move fd)
+    heard.look = true
+    let end = brain.run(fd, move settings, request, heard, apps) { e => !(e is .Waiting) }
+    if end is .Done { .. } { 0 } else { 1 }
 }
 
 /// Asks once for each service, before the first task with it, because text then leaves this Mac. The answer is
@@ -108,6 +163,9 @@ fn cloud_problem(claude: bool, can_ask: bool) -> Option<str> needs { std.sys.Std
 fn event_line(e: brain.Event) -> Line {
     match e {
         .Waiting => new_line("waiting"),
+        .Trace { .. } => new_line("trace"),
+        .Talk => new_line("talk"),
+        .Marks { pid, items } => Line { pid: .Some(pid), marks: .Some(items.clone()), ..new_line("marks") },
         .Step { number, action, ok, result, thinking_ms, doing_ms } => Line {
             step: .Some(number), action: action.clone(), ok: .Some(ok), message: if ok { .None } else { .Some(result.clone()) },
             thinking_ms: .Some(thinking_ms), doing_ms: .Some(doing_ms), ..new_line("step")
@@ -117,7 +175,10 @@ fn event_line(e: brain.Event) -> Line {
 
 fn event_text(e: brain.Event) -> str {
     match e {
+        .Trace { .. } => "",
         .Waiting => "   Blood Drive asks something on the screen. Answer it there.",
+        .Talk => "   This does not sound like something for the window in front.",
+        .Marks { items, .. } => std.text.join(items.map({ i => "${i.number ?? 0}  ${if i.name.is_empty() { "(no name)" } else { i.name }}" }), "\n"),
         .Step { number, action, ok, result, thinking_ms, doing_ms } => {
             let what = if action is .Some(a) { "$a: ${if ok { "ok" } else { "failed: $result" }}" } else { "refused: $result" }
             "$number. $what (thinking $thinking_ms ms, doing $doing_ms ms)"

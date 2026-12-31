@@ -16,11 +16,32 @@ const WORKER: u64 = 1
 
 /// The right to run job `number`. A stop raises `limit` to the last job it covers.
 @derive(Copy)
-pub struct Ticket { priv number: u64, priv limit: view std.sync.Atomic<u64>, priv bell: Option<Bell> = .None }
+pub struct Ticket { priv number: u64, priv limit: view std.sync.Atomic<u64>, priv bell: Option<Bell> = .None, priv meant: bool = false, priv voice: bool = false, priv said: bool = false }
+
+fn Ticket.meant(t: Ticket) -> bool { t.meant }
+/// True if the user said exactly this act.
+fn Ticket.said(t: Ticket) -> bool { t.said }
+
+/// True for a request of the voice app, or of what it started.
+fn Ticket.voice(t: Ticket) -> bool { t.voice }
+
+/// The answer that the user gave by voice since the question opened: true for Yes. Only a request of the voice app can have one.
+fn Ticket.spoken(t: Ticket) -> Option<bool> {
+    let .Some(b) = t.bell else { return .None }
+    if !t.voice { return .None }
+    match now_in(b.spoken) { 1 => .Some(true), 2 => .Some(false), _ => .None }
+}
+
+/// A question starts without an answer.
+fn Ticket.listen(t: Ticket) { if t.bell is .Some(b) { forget_in(b.spoken) } }
+
+fn now_in(a: std.sync.Atomic<u64>) -> u64 { a.load(.Acquire) }
+
+fn forget_in(a: std.sync.Atomic<u64>) { a.store(0, .Release) }
 
 /// How the worker tells the loop about a question while its job still runs.
 @derive(Copy)
-struct Bell { client: u64, asks: Option<u64>, watchers: view std.sync.Atomic<u64>, results: view std.sync.Channel<Finished>, waker: view std.sys.Waker }
+struct Bell { client: u64, asks: Option<u64>, watchers: view std.sync.Atomic<u64>, spoken: view std.sync.Atomic<u64>, results: view std.sync.Channel<Finished>, waker: view std.sys.Waker }
 
 /// `state` is "open" or "closed". The client hears it if its request has `questions`, or if it holds a task.
 fn Ticket.question(t: Ticket, state: str) {
@@ -47,7 +68,7 @@ fn covers(limit: std.sync.Atomic<u64>, number: u64) -> bool { limit.load(.Acquir
 
 pub fn stopped_fault() -> Fault { Fault { code: "stopped", message: "The request was stopped." } }
 
-struct Job { number: u64, client: u64, id: u64, action: Action, session: Option<str>, caller: Option<str>, questions: bool }
+struct Job { number: u64, client: u64, id: u64, action: Action, session: Option<str>, caller: Option<str>, questions: bool, meant: bool, voice: bool, said: bool }
 /// `number` is 0 if no job ended with it.
 struct Finished { number: u64, client: u64, line: str, news: News = .Reply }
 enum News { Reply, Question { state: str, id: Option<u64> }, Place { place: Place } }
@@ -69,6 +90,8 @@ struct Client {
     ended: bool
     /// When this client last sent something, in turns of the loop.
     turn: u64
+    /// True if this is the voice app or was started by it. Nobody looked yet if it is `None`.
+    voice: Option<bool>
 }
 
 /// A stop or quit that waits for the running job.
@@ -102,6 +125,7 @@ pub fn serve(listener: std.os.Fd, folder: str, clean_every: u64)
     defer std.sys.Waker.release(move waker)
     let limit = std.sync.Atomic.new(0u64)
     let watchers = std.sync.Atomic.new(0u64)
+    let spoken = std.sync.Atomic.new(0u64)
     let jobs = std.sync.Channel.new<Job>(1)
     defer std.sync.Channel.release(move jobs)
     let counts = std.sync.Channel.new<UsageJob>(MAX_QUEUE)
@@ -109,9 +133,9 @@ pub fn serve(listener: std.os.Fd, folder: str, clean_every: u64)
     let results = std.sync.Channel.new<Finished>(0)
     defer std.sync.Channel.release(move results)
     scope {
-        let worker = fork { work(jobs, results, counts, folder, limit, watchers, waker) }
+        let worker = fork { work(jobs, results, counts, folder, limit, watchers, spoken, waker) }
         let counter = fork { count(counts, results, folder, waker) }
-        run_loop(mut s, listener, jobs, counts, results, limit, watchers, clean_every)
+        run_loop(mut s, listener, jobs, counts, results, limit, watchers, spoken, clean_every)
         std.sync.Channel.close(jobs)
         // What clients recorded before `quit` is still written.
         std.sync.Channel.close(counts)
@@ -121,13 +145,16 @@ pub fn serve(listener: std.os.Fd, folder: str, clean_every: u64)
     while !s.clients.is_empty() { drop_client(mut s, s.clients[0].key, limit) }
 }
 
-fn work(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Finished>, counts: std.sync.Channel<UsageJob>, folder: str, limit: std.sync.Atomic<u64>, watchers: std.sync.Atomic<u64>, waker: std.sys.Waker) needs { Actions, Guard, std.sys.Fs } {
+fn work(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Finished>, counts: std.sync.Channel<UsageJob>, folder: str, limit: std.sync.Atomic<u64>, watchers: std.sync.Atomic<u64>, spoken: std.sync.Atomic<u64>, waker: std.sys.Waker) needs { Actions, Guard, std.sys.Fs, std.sys.Clock } {
     while true {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let start = std.sys.Clock.now()
         let note = usage.Deed { caller: job.caller.clone(), ..usage.Deed.new(job.action.op(), job.session) }
-        let reply = perform(folder, job.id, job.action, Ticket { number: job.number, limit: limit, bell: .Some(Bell { client: job.client, asks: if job.questions { .Some(job.id) } else { .None }, watchers: watchers, results: results, waker: waker }) }, mut note)
+        let reply = perform(folder, job.id, job.action, Ticket { number: job.number, limit: limit, bell: .Some(Bell { client: job.client, asks: if job.questions { .Some(job.id) } else { .None }, watchers: watchers, spoken: spoken, results: results, waker: waker }), meant: job.meant, voice: job.voice, said: job.said }, mut note)
+        note.ms = .Some((std.sys.Clock.now() - start) / 1000000)
         // Before the reply, so that a report after it has this action.
-        let _ = counts.send(UsageJob { client: 0, id: 0, ask: Ask.Note { deed: move note } })
+        // Asking which app is in front reads nothing in it, so it is no line in the log.
+        if !(job.action is .Front) { let _ = counts.send(UsageJob { client: 0, id: 0, ask: Ask.Note { deed: move note } }) }
         let line = std.json.encode<Reply>(reply)
         let _ = results.try_send(Finished { number: job.number, client: job.client, line: move line })
         waker.wake()
@@ -168,8 +195,8 @@ fn answer(mut store: usage.Store, folder: str, job: UsageJob) -> Reply needs { s
     } catch { std.sys.IoError { path, .. } => Reply.failed(.Some(job.id), "storage", "Could not use the file $path.") }
 }
 
-fn run_loop(mut s: State, listener: std.os.Fd, jobs: std.sync.Channel<Job>, counts: std.sync.Channel<UsageJob>, results: std.sync.Channel<Finished>, limit: std.sync.Atomic<u64>, watchers: std.sync.Atomic<u64>, clean_every: u64)
-    needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+fn run_loop(mut s: State, listener: std.os.Fd, jobs: std.sync.Channel<Job>, counts: std.sync.Channel<UsageJob>, results: std.sync.Channel<Finished>, limit: std.sync.Atomic<u64>, watchers: std.sync.Atomic<u64>, spoken: std.sync.Atomic<u64>, clean_every: u64)
+    needs { Guard, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     let events: Vec<std.sys.PollEvent> = []
     let cleaned = std.perf.now_ns()
     while !(s.quitting && s.running.is_none()) {
@@ -182,7 +209,7 @@ fn run_loop(mut s: State, listener: std.os.Fd, jobs: std.sync.Channel<Job>, coun
             if e.token.raw == LISTENER { accept_all(mut s, listener, limit) }
             else if e.token.raw != WORKER {
                 if e.writable { flush(mut s, e.token.raw, limit) }
-                if e.readable || e.hangup { read_client(mut s, e.token.raw, counts, limit, false) }
+                if e.readable || e.hangup { read_client(mut s, e.token.raw, counts, limit, spoken, false) }
             }
         }
         while true {
@@ -226,7 +253,7 @@ fn accept_all(mut s: State, listener: std.os.Fd, limit: std.sync.Atomic<u64>) ne
         let raw = std.os.into_raw(move fd)
         let key = s.next_client
         s.next_client = key + 1
-        s.clients.push(Client { key: key, fd: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), writing: false, task: .None, assistant: false, watch: .None, ended: false, turn: s.turn })
+        s.clients.push(Client { key: key, fd: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), writing: false, task: .None, assistant: false, watch: .None, ended: false, turn: s.turn, voice: .None })
         let watched = try { std.sys.Poll.register(mut s.poll, raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
         if !watched { drop_client(mut s, key, limit) }
     }
@@ -273,7 +300,7 @@ fn find(s: State, key: u64) -> Option<u64> {
 fn raise(limit: std.sync.Atomic<u64>, to: u64) { if limit.load(.Relaxed) < to { limit.store(to, .Release) } }
 
 /// Reads once from a client and handles every whole line. With `drain`, reads all it has sent.
-fn read_client(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, drain: bool) needs { std.sys.Net, std.sys.Poll } {
+fn read_client(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, spoken: std.sync.Atomic<u64>, drain: bool) needs { Guard, std.sys.Net, std.sys.Poll } {
     let ended = false
     let got: u64 = 0
     let .Some(i) = find(s, key) else { return }
@@ -295,7 +322,7 @@ fn read_client(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit
         let end = std.bytes.find_byte(inbox, at, inbox.len(), '\n')
         too_long = end - at > MAX_LINE
         if too_long || end == inbox.len() { break }
-        handle(mut s, key, inbox.view_of()[at..end], counts, limit, drain)
+        handle(mut s, key, inbox.view_of()[at..end], counts, limit, spoken, drain)
         at = end + 1
     }
     if too_long {
@@ -309,8 +336,8 @@ fn read_client(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit
 
 fn encode(r: Reply) -> str { std.json.encode<Reply>(r) }
 
-fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, draining: bool) needs { std.sys.Net, std.sys.Poll } {
-    let (id, op, session, caller, questions) = try { parse(line)? } catch {
+fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, spoken: std.sync.Atomic<u64>, draining: bool) needs { Guard, std.sys.Net, std.sys.Poll } {
+    let (id, op, session, caller, questions, meant, said) = try { parse(line)? } catch {
         Refused { id, message } => { send(mut s, key, encode(Reply.failed(id, "bad_request", message)), limit); return }
     }
     match op {
@@ -329,19 +356,24 @@ fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>
             // The reply says that it started.
             send(mut s, key, encode(Reply.done(id)), limit)
         }
-        .Stop => stop(mut s, key, id, counts, limit, draining),
-        .Quit => { s.quitting = true; stop(mut s, key, id, counts, limit, draining) }
+        .Stop => stop(mut s, key, id, counts, limit, spoken, draining),
+        .Quit => { s.quitting = true; stop(mut s, key, id, counts, limit, spoken, draining) }
         .QuitIdle => {
             // What the others already sent came first.
-            if !draining { drain_others(mut s, key, counts, limit) }
+            if !draining { drain_others(mut s, key, counts, limit, spoken) }
             if s.running.is_some() || !s.queue.is_empty() || !s.waiting.is_empty() || s.clients.any({ c => c.task.is_some() && !c.assistant }) {
                 send(mut s, key, encode(Reply.failed(.Some(id), "busy", "Something runs or waits.")), limit)
             } else {
                 // Nobody stopped the assistants. They see only that the connection ends, and open a new one for the next call.
                 for i in 0..s.clients.len() { s.clients[i].task = .None }
                 s.quitting = true
-                stop(mut s, key, id, counts, limit, draining)
+                stop(mut s, key, id, counts, limit, spoken, draining)
             }
+        }
+        .Answer { yes } => {
+            // The window decides if it counts. A program that the voice app started may not answer, because a model works there.
+            if find(s, key) is .Some(i) && Guard.is_voice(s.clients[i].fd, false) { spoken.store(if yes { 1 } else { 2 }, .Release); send(mut s, key, encode(Reply.done(id)), limit) }
+            else { send(mut s, key, encode(Reply.failed(.Some(id), "refused", "Only the voice app can bring an answer.")), limit) }
         }
         .Count { ask } => {
             if counts.try_send(UsageJob { client: key, id: id, ask: move ask }).is_err() {
@@ -353,25 +385,37 @@ fn handle(mut s: State, key: u64, line: [u8], counts: std.sync.Channel<UsageJob>
             else if s.quitting { send(mut s, key, encode(Reply.failed(.Some(id), "stopped", "The server is quitting.")), limit) }
             else if s.queue.len() >= MAX_QUEUE { send(mut s, key, encode(Reply.failed(.Some(id), "busy", "Too many requests are waiting.")), limit) }
             else {
+                let voice = caller.is_none() && is_voice(mut s, key)
+                // It asks nothing, and another program could take a picture of the screen with it, past the permission of macOS for that.
+                if action is .Mac { .. } && !voice { send(mut s, key, encode(Reply.failed(.Some(id), "refused", "Only the voice app can do this.")), limit); return }
                 s.last_number = s.last_number + 1
-                s.queue.push(Job { number: s.last_number, client: key, id: id, action: move action, session: move session, caller: move caller, questions: questions })
+                s.queue.push(Job { number: s.last_number, client: key, id: id, action: if voice { move action } else { action.unsaid() }, session: move session, caller: move caller, questions: questions, meant: meant && voice, voice: voice, said: said && voice })
             }
         }
     }
 }
 
+/// Only the voice app hears the user. So only it, and what it starts, can say that the user named an app or said some keys.
+fn is_voice(mut s: State, key: u64) -> bool needs { Guard } {
+    let .Some(i) = find(s, key) else { return false }
+    if s.clients[i].voice is .Some(v) { return v }
+    let v = Guard.is_voice(s.clients[i].fd, true)
+    s.clients[i].voice = .Some(v)
+    v
+}
+
 /// Reads what the other clients have sent up to now.
-fn drain_others(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Poll } {
+fn drain_others(mut s: State, key: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, spoken: std.sync.Atomic<u64>) needs { Guard, std.sys.Net, std.sys.Poll } {
     let others = s.clients.map { c => c.key }
     for other in others {
-        if other != key { read_client(mut s, other, counts, limit, true) }
+        if other != key { read_client(mut s, other, counts, limit, spoken, true) }
     }
 }
 
 /// Cancels every request that arrived before this one. The reply waits for the running job.
-fn stop(mut s: State, key: u64, id: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, draining: bool) needs { std.sys.Net, std.sys.Poll } {
+fn stop(mut s: State, key: u64, id: u64, counts: std.sync.Channel<UsageJob>, limit: std.sync.Atomic<u64>, spoken: std.sync.Atomic<u64>, draining: bool) needs { Guard, std.sys.Net, std.sys.Poll } {
     // Requests that other clients already sent also came before the stop.
-    if !draining { drain_others(mut s, key, counts, limit) }
+    if !draining { drain_others(mut s, key, counts, limit, spoken) }
     raise(limit, s.last_number)
     end_tasks(mut s, limit)
     let cancelled = std.mem.take(mut s.queue)

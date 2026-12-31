@@ -20,6 +20,8 @@ pub struct Deed {
     @std.Json(omit_empty) pub names: Option<Vec<str>>
     /// How many actions were done. A list and a wait are none.
     pub done: u64
+    /// How long it took in milliseconds, with the time that a question was open.
+    @std.Json(omit_empty) pub ms: Option<u64>
     @std.Json(omit_empty) pub app_answer: Option<str>
     @std.Json(omit_empty) pub action_answer: Option<str>
     /// "ok" or the code of the error.
@@ -27,7 +29,7 @@ pub struct Deed {
 }
 
 pub fn Deed.new(action: str, session: Option<str>) -> Deed {
-    Deed { at: "", session: session.clone(), caller: .None, app: .None, action: action.clone(), names: .None, done: 0, app_answer: .None, action_answer: .None, code: "ok" }
+    Deed { at: "", session: session.clone(), caller: .None, app: .None, action: action.clone(), names: .None, done: 0, ms: .None, app_answer: .None, action_answer: .None, code: "ok" }
 }
 
 /// True if text from an app went to an assistant. A failure counts too, because its message can name what is in the window.

@@ -32,30 +32,50 @@ pub enum Sight { Control { name: str }, Window { title: str } }
 /// A change has this long to show in the other app: 100 looks, 10 ms apart.
 const CONFIRM_LOOKS: u64 = 100
 const LOOK_EVERY: i64 = 10
+/// Looks to wait before a list that changed is read again.
+const LOOK_AGAIN: u64 = 20
+/// How deep a row is searched for its link.
+const ROW_DEPTH: u64 = 8
 /// How long a menu item may stay disabled, in nanoseconds.
 const MENU_TIME: u64 = 1500000000
 /// Error messages name this many controls at most.
 const MAX_HINTS: u64 = 10
 
 @derive(Copy)
-enum Kind { Button, Text, Toggle, Any }
+enum Kind { Button, Text, Toggle, Row, Any }
 
 /// One control with the name, which the holder releases. `count` is how many have the name. `named` is
 /// false for a text field without any name.
 struct Match { el: std.ffi.Ptr<u8>, role: str, enabled: bool, secret: bool, search: bool, named: bool, count: u64 }
 
 priv fn Kind.noun(k: Kind) -> str {
-    match k { .Button => "button", .Text => "text field", .Toggle => "checkbox or radio button", .Any => "control" }
+    match k { .Button => "button or link", .Text => "text field", .Toggle => "checkbox or radio button", .Row => "row", .Any => "control" }
 }
 
 priv fn Kind.has(k: Kind, role: str) -> bool {
     match k {
-        .Button => role == "AXButton",
+        .Button => presses(role) || may_press(role),
         .Text => is_text(role),
         .Toggle => is_toggle(role),
+        .Row => role == "AXRow",
         .Any => true,
     }
 }
+
+/// These can be pressed by their role.
+priv fn presses(role: str) -> bool { role == "AXButton" || role == "AXLink" || opens_menu(role) || role == "AXMenuItem" || role == "AXDisclosureTriangle" }
+
+/// A press opens a menu, and some apps answer only after it is closed again.
+priv fn opens_menu(role: str) -> bool { role == "AXPopUpButton" || role == "AXMenuButton" }
+
+/// These can be pressed if they say so, such as a card or a picture in a web page.
+priv fn may_press(role: str) -> bool { role == "AXGroup" || role == "AXImage" || role == "AXCell" || role == "AXHeading" }
+
+/// Inside a link with the same name, it is the same thing, and it would make the name ambiguous.
+priv fn can_press(el: std.ffi.Ptr<u8>, role: str, name: str, above: str) -> bool needs { Sys } fails { Error } { may_press(role) && !name.is_empty() && name != above && offers(el, "AXPress")? }
+
+/// What gives a row its name.
+priv fn holds_name(role: str) -> bool { role == "AXStaticText" || role == "AXTextField" || role == "AXButton" || role == "AXLink" }
 
 priv fn is_text(role: str) -> bool { role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" || role == "AXSecureTextField" }
 
@@ -72,7 +92,484 @@ pub fn pin_press(pid: i32, target: Target, old: Option<Pin>, going: () -> bool) 
 pub fn press_one(pid: i32, target: Target, pin: Option<Pin>, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys } fails { Error } {
     let m = resolve(pid, .Button, target, pin, going)?
     defer Cf.release(m.el)
-    act(m.el, "AXPress", show, going)?
+    press_match(m, show, going)?
+}
+
+priv fn press_match(m: Match, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys } fails { Error } {
+    if !opens_menu(m.role) { return act(m.el, "AXPress", show, going)? }
+    Ax.patience(m.el, 1.0)
+    defer Ax.patience(m.el, 0.0)
+    try { act(m.el, "AXPress", show, going)? } catch {
+        // The menu is open, and the app answers when it is closed. The next look at the window shows it.
+        Error.Problem { code, message } => if code != "no_answer" { fail problem(code, message) }
+        e => fail e
+    }
+}
+
+// Select
+
+pub fn pin_select(pid: i32, target: Target, old: Option<Pin>, going: () -> bool) -> Pin needs { Sys } fails { Error } {
+    pinned(resolve(pid, .Row, target, old, going)?)
+}
+
+/// Selects one row of a list and reads it back. Rows of some web pages can only be pressed.
+pub fn select_row(pid: i32, target: Target, pin: Option<Pin>, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys, std.tasks.Tasks } fails { Error } {
+    let m = resolve(pid, .Row, target, pin, going)?
+    defer Cf.release(m.el)
+    choose_row(m.el, show, going)?
+}
+
+priv fn choose_row(el: std.ffi.Ptr<u8>, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys, std.tasks.Tasks } fails { Error } {
+    let key = new_string("AXSelected")
+    defer Cf.release(key)
+    let .Some(yes) = truth() else { fail not_confirmed() }
+    show(el)
+    if !going() { fail .Stopped }
+    // A web page takes the selection of a row without an error, and does nothing. A mail in Gmail opens by the link in its row.
+    if in_page(el)? && row_link(el, plain(name_of_row(el)?), 0)? is .Some(link) {
+        defer Cf.release(link)
+        return act(link, "AXPress", { _ => () }, going)?
+    }
+    let code = Ax.set_attribute(el, key, yes)
+    if code != 0 && code != CANNOT_COMPLETE && code != NOT_ALLOWED && offers(el, "AXPress")? { return act(el, "AXPress", { _ => () }, going)? }
+    accepted(code)?
+    for _i in 0..CONFIRM_LOOKS {
+        if is_on(el, "AXSelected")? { return }
+        pause(going)?
+    }
+    fail not_confirmed()
+}
+
+/// True if this is in a web page.
+priv fn in_page(el: std.ffi.Ptr<u8>) -> bool needs { Sys } fails { Error } {
+    let at = Cf.retain(el)
+    defer Cf.release(at)
+    for _i in 0..MAX_DEPTH {
+        if text_attribute(at, "AXRole")? == "AXWebArea" { return true }
+        let .Some(parent) = attribute(at, "AXParent")? else { return false }
+        Cf.release(at)
+        at = parent
+    }
+    false
+}
+
+/// The first link in a row that can be pressed and that the name of the row speaks of. The user agreed to that name, so a link
+/// such as Delete is left out. The caller releases it.
+priv fn row_link(el: std.ffi.Ptr<u8>, row: str, depth: u64) -> Option<std.ffi.Ptr<u8>> needs { Sys } fails { Error } {
+    if depth > 0 && text_attribute(el, "AXRole")? == "AXLink" {
+        let words = plain(name_of_row(el)?).split(" ").filter({ w => !w.is_empty() }).map({ w => w.clone() })
+        let known = words.filter({ w => " $row ".contains(" $w ") }).len()
+        return if known * 2 > words.len() && offers(el, "AXPress")? { .Some(Cf.retain(el)) } else { .None }
+    }
+    if depth >= ROW_DEPTH { return .None }
+    let .Some(children) = attribute(el, "AXChildren")? else { return .None }
+    defer Cf.release(children)
+    if Cf.type_of(children) != Cf.array_type() { return .None }
+    for i in 0..Cf.array_count(children) {
+        if Cf.array_at(children, i) is .Some(child) && row_link(child, row, depth + 1)? is .Some(link) { return .Some(link) }
+    }
+    .None
+}
+
+/// For the log of a test copy: what is in a row and what each part can do, without any name.
+pub fn debug_row(pid: i32, number: u64, name: str) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    try {
+        let m = numbered(pid, number, name, .None, { => true })?
+        defer Cf.release(m.el)
+        out.push("in a web page: ${in_page(m.el)?}")
+        debug_parts(m.el, plain(name), 0, mut out)?
+    } catch { _ => { out.push("the row could not be read") } }
+    out
+}
+
+priv fn debug_parts(el: std.ffi.Ptr<u8>, row: str, depth: u64, mut out: Vec<str>) needs { Sys } fails { Error } {
+    if depth > ROW_DEPTH || out.len() > 80 { return }
+    let names: Vec<str> = []
+    let actions: Option<std.ffi.Ptr<u8>> = .None
+    if Ax.copy_actions(el, mut actions) == 0 && actions is .Some(all) {
+        defer Cf.release(all)
+        for i in 0..Cf.array_count(all) { if Cf.array_at(all, i) is .Some(a) { names.push(text_of(a)) } }
+    }
+    let words = plain(name_of_row(el)?).split(" ").filter({ w => !w.is_empty() }).map({ w => w.clone() })
+    let known = words.filter({ w => " $row ".contains(" $w ") }).len()
+    out.push("depth $depth: ${text_attribute(el, "AXRole")?} [${std.text.join(names, " ")}] $known of ${words.len()} words are in the name of the row")
+    let .Some(children) = attribute(el, "AXChildren")? else { return }
+    defer Cf.release(children)
+    if Cf.type_of(children) != Cf.array_type() { return }
+    for i in 0..Cf.array_count(children) { if Cf.array_at(children, i) is .Some(child) { debug_parts(child, row, depth + 1, mut out)? } }
+}
+
+priv fn name_of_row(el: std.ffi.Ptr<u8>) -> str needs { Sys } fails { Error } {
+    let keys = new_names(MARK_KEYS)
+    defer Cf.release(keys)
+    let .Some(values) = attributes(el, keys)? else { return "" }
+    defer Cf.release(values)
+    mark_name(el, keys, values, "AXRow")?
+}
+
+/// Small letters, digits and all other scripts, with one space between the words.
+priv fn plain(name: str) -> str {
+    let out = " "
+    for c in name.chars() {
+        if c >= 'A' && c <= 'Z' { out.push_scalar(c + 32) } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 0xC0 && !(c >= 0x2000 && c < 0x3040)) { out.push_scalar(c) } else if !out.ends_with(" ") { out.push(" ") }
+    }
+    std.text.trim(out).clone()
+}
+
+priv fn is_on(el: std.ffi.Ptr<u8>, name: str) -> bool needs { Sys } fails { Error } {
+    let .Some(value) = attribute(el, name)? else { return false }
+    defer Cf.release(value)
+    Cf.type_of(value) == Cf.boolean_type() && Cf.boolean_get(value) != 0
+}
+
+// Keys
+
+const RETURN_KEY: u16 = 36
+const COMMAND: u64 = 0x100000
+const SHIFT: u64 = 0x20000
+const OPTION: u64 = 0x80000
+const CONTROL: u64 = 0x40000
+
+/// The keys that have a name here, with their place on the keyboard. The places of the letters are those of the US layout.
+const KEY_CODES: str = "a:0,s:1,d:2,f:3,h:4,g:5,z:6,x:7,c:8,v:9,b:11,q:12,w:13,e:14,r:15,y:16,t:17,1:18,2:19,3:20,4:21,6:22,5:23,=:24,9:25,7:26,-:27,8:28,0:29,]:30,o:31,u:32,[:33,i:34,p:35,return:36,l:37,j:38,k:40,n:45,m:46,tab:48,space:49,delete:51,escape:53,home:115,pageup:116,forwarddelete:117,end:119,pagedown:121,left:123,right:124,down:125,up:126"
+
+/// Presses keys such as ["command", "t"] in this app only. The last one is the key, and those before it are held.
+pub fn press_keys(pid: i32, keys: Vec<str>, going: () -> bool) needs { Sys } fails { Error } {
+    if keys.is_empty() { fail unknown_key() }
+    let flags: u64 = 0
+    for k in keys[0..keys.len() - 1] {
+        flags = flags | match k { "command" => COMMAND, "shift" => SHIFT, "option" => OPTION, "control" => CONTROL, _ => fail unknown_key() }
+    }
+    let name = keys[keys.len() - 1]
+    let code: Option<u64> = .None
+    for entry in KEY_CODES.split(",") {
+        let parts = entry.split(":")
+        if parts[0] == name { code = .Some(std.num.parse_u64(parts[1]) ?? 0) }
+    }
+    let .Some(c) = code else { fail unknown_key() }
+    // Fails for our own windows, and without the permission or a window.
+    Cf.release(app_of(pid)?)
+    check_window(pid)?
+    // A single key can write or delete, or be a shortcut of a web page. So it needs a text field, except for those that only move.
+    let app = app_of(pid)?
+    defer Cf.release(app)
+    let focus = focus_of(app)?
+    if focus is .Some(f) {
+        defer Cf.release(f.el)
+        if f.secret { fail secret_field() }
+    }
+    // An app that does not say what has the keyboard gets no such key either.
+    let writes = if focus is .Some(f) { f.text } else { false }
+    if flags & (COMMAND | CONTROL) == 0 && !writes && !"return,tab,space,escape,home,end,pageup,pagedown,left,right,up,down".split(",").contains(name) { fail no_field() }
+    // In a page, these leave it: a browser goes back.
+    if flags & COMMAND != 0 && !writes && (name == "left" || name == "right") { fail no_field() }
+    if !going() { fail .Stopped }
+    if !Ax.key(pid, c.to_u16(), flags, if flags != 0 { [] } else if name == "return" { [13u16] } else if name == "tab" { [9u16] } else { [] }) { fail not_confirmed() }
+}
+
+priv fn unknown_key() -> Error { problem("unknown_key", "That key is not known.") }
+
+priv fn no_field() -> Error { problem("no_field", "No text field is in use there. Click in one first.") }
+
+priv fn secret_field() -> Error { problem("password_field", "That is a password field. Blood Drive does not use those.") }
+
+struct Focus { el: std.ffi.Ptr<u8>, text: bool, secret: bool }
+
+/// The control that has the keyboard in the app. The caller releases it.
+priv fn focus_of(app: std.ffi.Ptr<u8>) -> Option<Focus> needs { Sys } fails { Error } {
+    let .Some(el) = attribute(app, "AXFocusedUIElement")? else { return .None }
+    errdefer Cf.release(el)
+    if Cf.type_of(el) != Ax.element_type() { Cf.release(el); return .None }
+    let role = text_attribute(el, "AXRole")?
+    let secret = role == "AXSecureTextField" || text_attribute(el, "AXSubrole")? == "AXSecureTextField"
+    .Some(Focus { el: el, text: is_text(role), secret: secret })
+}
+
+/// The role and the name of a field, or "" without a name.
+priv fn field_name(el: std.ffi.Ptr<u8>) -> str needs { Sys } fails { Error } {
+    let name = "${text_attribute(el, "AXTitle")?}${text_attribute(el, "AXDescription")?}"
+    if name.is_empty() { "" } else { "${text_attribute(el, "AXRole")?} $name" }
+}
+
+/// True if what is typed still goes into this field. A page can build the field again while somebody types, and then it is another element with
+/// the same name. While a list of suggestions is open, a browser says that an entry of it has the focus, although the keys go to the field.
+priv fn types_there(app: std.ffi.Ptr<u8>, el: std.ffi.Ptr<u8>, name: str) -> bool needs { Sys } fails { Error } {
+    let .Some(now) = focus_of(app)? else { return false }
+    defer Cf.release(now.el)
+    if now.secret { return false }
+    if Cf.same(now.el.raw(), el.raw()) != 0 { return true }
+    if now.text { return !name.is_empty() && field_name(now.el)? == name }
+    if text_attribute(el, "AXRole")? != "AXComboBox" { return false }
+    if is_on(el, "AXFocused")? { return true }
+    // The entry is in a list.
+    let at = Cf.retain(now.el)
+    defer Cf.release(at)
+    for _i in 0..4 {
+        if is_one_role(text_attribute(at, "AXRole")?, "AXList,AXMenu,AXTable,AXOutline") { return true }
+        let .Some(parent) = attribute(at, "AXParent")? else { return false }
+        Cf.release(at)
+        at = parent
+    }
+    false
+}
+
+priv fn is_one_role(role: str, list: str) -> bool { list.split(",").contains(role) }
+
+/// Writes at the cursor, in place of what is selected there. It never writes without a text field in use.
+pub fn insert_text(pid: i32, text: str, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys, std.tasks.Tasks } fails { Error } {
+    check_text(text)?
+    let app = app_of(pid)?
+    defer Cf.release(app)
+    wake(app)?
+    let .Some(f) = focus_of(app)? else { fail no_field() }
+    defer Cf.release(f.el)
+    if f.secret { fail secret_field() }
+    if !f.text { fail no_field() }
+    show(f.el)
+    let name = field_name(f.el)?
+    let units: Vec<u16> = []
+    for c in text.chars() {
+        if c < 0x10000 { units.push(c.to_u16()) } else { units.push((0xD800 + (c - 0x10000) / 0x400).to_u16()); units.push((0xDC00 + (c - 0x10000) % 0x400).to_u16()) }
+    }
+    let at: u64 = 0
+    while at < units.len() {
+        // The user can click somewhere else at any time, so the field is checked before each part.
+        let same = types_there(app, f.el, name)?
+        for _i in 0..CONFIRM_LOOKS { if same { break }; pause(going)?; same = types_there(app, f.el, name)? }
+        if !same { fail problem("changed", "Another field got the keyboard, so the rest was not typed.") }
+        if !going() { fail .Stopped }
+        let end = std.num.min(at + 16, units.len())
+        // Both halves of a sign beyond 16 bits stay together.
+        if end < units.len() && units[end - 1] >= 0xD800 && units[end - 1] < 0xDC00 { end = end - 1 }
+        if !Ax.key(pid, 0, 0, units.slice(at, end)) { fail not_confirmed() }
+        at = end
+        pause(going)?
+    }
+}
+
+/// The window in front of this app, as a pin.
+pub fn pin_window(pid: i32, old: Option<Pin>) -> Pin needs { Sys } fails { Error } {
+    let window = focused_window(pid)?
+    errdefer Cf.release(window)
+    still(window, 1, old)?
+    Pin { el: window.raw(), count: 1, search: false }
+}
+
+// Numbers
+
+/// A control that a person can point at with its number. `number` counts from 1, from the top down, and only what can be seen.
+pub struct Mark { pub number: u64, pub role: str, pub name: str, pub enabled: bool, pub place: Place, pub value: str, pub box: bool, pub focused: bool }
+
+struct Found { el: std.ffi.Ptr<u8>, role: str, name: str, enabled: bool, place: Place, value: str }
+
+/// The same order as KEYS, and then the place.
+const MARK_KEYS: str = "AXRole,AXChildren,AXTitle,AXDescription,AXSubrole,AXEnabled,AXPosition,AXSize"
+const MAX_MARKS: u64 = 800
+
+/// Everything in the window that can be pressed, set, selected or typed into and that can be seen now. Password fields are left out.
+pub fn marks(pid: i32, going: () -> bool) -> Vec<Mark> needs { Sys } fails { Error } {
+    let left: Vec<str> = []
+    marks_noted(pid, 0, mut left, going)?
+}
+
+/// The same. `left` gets at most `most` controls that were left out, and why, for the log of a test copy.
+pub fn marks_noted(pid: i32, most: u64, mut left: Vec<str>, going: () -> bool) -> Vec<Mark> needs { Sys } fails { Error } {
+    let parts: Vec<Part> = []
+    let found = marked(pid, most, mut left, mut parts, going)?
+    defer release_found(found)
+    let near = open_box(parts, found.len())
+    let out: Vec<Mark> = []
+    for i in 0..found.len() { let f = found[i]; out.push(Mark { number: i + 1, role: f.role.clone(), name: f.name.clone(), enabled: f.enabled, place: f.place, value: f.value.clone(), box: i >= near.from && i < near.to, focused: near.focus == .Some(i) }) }
+    out
+}
+
+priv fn marked(pid: i32, most: u64, mut left: Vec<str>, mut parts: Vec<Part>, going: () -> bool) -> Vec<Found> needs { Sys } fails { Error } {
+    if pid.to_i64() == std.os.current_pid().to_i64() { fail own_window() }
+    let window = focused_window(pid)?
+    defer Cf.release(window)
+    let keys = new_names(MARK_KEYS)
+    defer Cf.release(keys)
+    let out: Vec<Found> = []
+    errdefer release_found(out)
+    let .Some(all) = place_of(window) else { fail .NoWindow }
+    let focus = field_in_use(pid)?
+    defer if focus is .Some(el) { Cf.release(el) }
+    mark_in(window, keys, 0, all, "", focus, mut out, most, mut left, mut parts, going)?
+    out
+}
+
+/// One element of a window, for `open_box`. `first` is how many entries of the list came before it.
+struct Part { depth: u64, first: u64, dialog: bool, page: bool, text: bool, focus: bool }
+
+/// The entries of the open message or dialog, and the one with the cursor.
+struct Near { from: u64, to: u64, focus: Option<u64> }
+
+priv fn part_of(el: std.ffi.Ptr<u8>, values: std.ffi.Ptr<u8>, role: str, depth: u64, first: u64, focus: Option<std.ffi.Ptr<u8>>) -> Part needs { Sys } {
+    let text = is_text(role) && !is_secret(values)
+    let same = if focus is .Some(f) { text && Cf.same(el.raw(), f.raw()) != 0 } else { false }
+    let sort = text_at(values, 4)
+    Part { depth: depth, first: first, text: text, focus: same, page: depth == 0 || role == "AXWebArea", dialog: role == "AXSheet" || sort == "AXDialog" || sort == "AXSystemDialog" || sort == "AXApplicationDialog" || sort == "AXApplicationAlertDialog" }
+}
+
+/// The text field with the cursor, which the caller releases.
+priv fn field_in_use(pid: i32) -> Option<std.ffi.Ptr<u8>> needs { Sys } fails { Error } {
+    let .Some(app) = Ax.app_element(pid) else { return .None }
+    defer Cf.release(app)
+    let .Some(el) = attribute(app, "AXFocusedUIElement")? else { return .None }
+    if Cf.type_of(el) != Ax.element_type() { Cf.release(el); return .None }
+    .Some(el)
+}
+
+/// Finds the open message from the tree alone, and never from the names of an app: the dialog around the field with the cursor, or the smallest
+/// group that has this field and one more. If the cursor is somewhere else, it is the last dialog with a field. `total` is the length of the list.
+priv fn open_box(parts: Vec<Part>, total: u64) -> Near {
+    let focus: Option<u64> = .None
+    for i in 0..parts.len() { if parts[i].focus { focus = .Some(i) } }
+    let best: Option<u64> = .None
+    let other: Option<u64> = .None
+    // From the inside to the outside, because a part comes after everything that it is in.
+    for back in 0..parts.len() {
+        let i = parts.len() - 1 - back
+        let p = parts[i]
+        if p.page || p.text { continue }
+        if !p.dialog && focus.is_none() { continue }
+        if !p.dialog && (best.is_some() || !holds(parts, i, focus ?? 0)) { continue }
+        let end = end_of(parts, i)
+        let fields: u64 = 0
+        for j in i..end { if parts[j].text { fields = fields + 1 } }
+        let around = focus is .Some(f) && f > i && f < end
+        if p.dialog && around && fields > 0 { best = .Some(i); break }
+        if around && fields > 1 && best.is_none() { best = .Some(i) }
+        if p.dialog && fields > 0 && other.is_none() { other = .Some(i) }
+    }
+    let at = if focus is .Some(f) { if f < parts.len() { Option<u64>.Some(parts[f].first) } else { Option<u64>.None } } else { Option<u64>.None }
+    let .Some(i) = if best.is_some() { best } else { other } else { return Near { from: 0, to: 0, focus: at } }
+    let end = end_of(parts, i)
+    Near { from: parts[i].first, to: if end < parts.len() { parts[end].first } else { total }, focus: at }
+}
+
+/// Where the part ends: the next one that is not in it.
+priv fn end_of(parts: Vec<Part>, i: u64) -> u64 {
+    for j in i + 1..parts.len() { if parts[j].depth <= parts[i].depth { return j } }
+    parts.len()
+}
+
+priv fn holds(parts: Vec<Part>, i: u64, inner: u64) -> bool { i < inner && inner < end_of(parts, i) }
+
+priv fn release_found(found: Vec<Found>) needs { Sys } { for f in found { Cf.release(f.el) } }
+
+priv fn mark_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, clip: Place, above: str, focus: Option<std.ffi.Ptr<u8>>, mut out: Vec<Found>, most: u64, mut left: Vec<str>, mut parts: Vec<Part>, going: () -> bool) needs { Sys } fails { Error } {
+    if !going() { fail .Stopped }
+    if out.len() >= MAX_MARKS { return }
+    let .Some(values) = attributes(el, keys)? else { return }
+    defer Cf.release(values)
+    if depth == 0 { check_role(values)? }
+    let role = text_at(values, 0)
+    // An open menu lies outside the window. A box without a size proves nothing about what is in it.
+    let area = clip
+    let place: Option<Place> = .None
+    if place_in(values) is .Some(p) {
+        let menu = role == "AXMenu" || role == "AXMenuItem"
+        let seen = if menu { p } else { common(p, clip) }
+        if seen.width <= 2.0 || seen.height <= 2.0 { if left.len() < most { left.push("$role: not to be seen: ${name_in(values)}") }; return }
+        place = .Some(seen)
+        if menu || role == "AXScrollArea" || role == "AXWebArea" { area = seen }
+    }
+    parts.push(part_of(el, values, role, depth, out.len(), focus))
+    let inside = above.clone()
+    if place is .Some(p) && depth > 0 && !is_secret(values) {
+        let name = if is_text(role) || is_toggle(role) || role == "AXRow" || presses(role) || may_press(role) { mark_name(el, keys, values, role)? } else { "" }
+        if is_text(role) || is_toggle(role) || role == "AXRow" || presses(role) || can_press(el, role, name, above)? {
+            out.push(Found { el: Cf.retain(el), role: role.clone(), name: name.clone(), enabled: is_enabled(values), place: p, value: if is_text(role) { text_attribute(el, "AXValue")? } else { "" } })
+            if !name.is_empty() && role != "AXRow" { inside = name.clone() }
+        } else if left.len() < most && role != "AXScrollBar" {
+            left.push("$role: ${if !may_press(role) { "not a role that can be pressed" } else if name.is_empty() { "no name" } else if name == above { "same name as what it is in" } else { "no press action" }}: ${if name.is_empty() { name_in(values) } else { name }}")
+        }
+    }
+    if depth >= MAX_DEPTH { return }
+    let .Some(children) = children_in(values) else { return }
+    for i in 0..Cf.array_count(children) { if Cf.array_at(children, i) is .Some(child) { mark_in(child, keys, depth + 1, area, inside, focus, mut out, most, mut left, mut parts, going)? } }
+}
+
+/// What a person would say for it. A link or button without a name of its own has the first text in it.
+priv fn mark_name(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, values: std.ffi.Ptr<u8>, role: str) -> str needs { Sys } fails { Error } {
+    if is_text(role) || is_toggle(role) { let all = names_of(el, values, role)?; return if all.is_empty() { "" } else { all[0].clone() } }
+    let own = name_in(values)
+    if !own.is_empty() { return own }
+    let text = first_text(values, keys, 0)?
+    if text.is_empty() { list_name(el, values)? } else { text }
+}
+
+priv fn place_in(values: std.ffi.Ptr<u8>) -> Option<Place> needs { Sys } {
+    let from = Pair { a: 0.0, b: 0.0 }
+    let size = Pair { a: 0.0, b: 0.0 }
+    let .Some(p) = Cf.array_at(values, 6) else { return .None }
+    let .Some(s) = Cf.array_at(values, 7) else { return .None }
+    if Ax.pair(p, 1, mut from) == 0 || Ax.pair(s, 2, mut size) == 0 || size.a <= 0.0 || size.b <= 0.0 { return .None }
+    .Some(Place { x: from.a, y: from.b, width: size.a, height: size.b })
+}
+
+/// The part that both have. Its width or height is 0 or less if there is none.
+priv fn common(a: Place, b: Place) -> Place {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    Place { x: x, y: y, width: std.num.min(a.x + a.width, b.x + b.width) - x, height: std.num.min(a.y + a.height, b.y + b.height) - y }
+}
+
+/// The control with this number, if it still has this name. The caller releases it.
+priv fn numbered(pid: i32, number: u64, name: str, pin: Option<Pin>, going: () -> bool) -> Match needs { Sys } fails { Error } {
+    let left: Vec<str> = []
+    let parts: Vec<Part> = []
+    let found = marked(pid, 0, mut left, mut parts, going)?
+    defer release_found(found)
+    if number == 0 || number > found.len() || found[number - 1].name != name { fail problem("changed", "The window changed, so nothing was done. Try again.") }
+    let f = found[number - 1]
+    if !f.enabled { fail problem("disabled", "That control is disabled now.") }
+    still(f.el, number, pin)?
+    Match { el: Cf.retain(f.el), role: f.role.clone(), enabled: true, secret: false, search: false, named: !name.is_empty(), count: number }
+}
+
+priv fn is_same_item(f: Found, name: str, role: str) -> bool { f.name == name && f.role == role }
+
+/// The control with this number and name, or the only one with this name and role: a new mail at the top changes all numbers.
+priv fn found_again(pid: i32, number: u64, name: str, role: str, going: () -> bool) -> Match needs { Sys } fails { Error } {
+    let left: Vec<str> = []
+    let parts: Vec<Part> = []
+    let found = marked(pid, 0, mut left, mut parts, going)?
+    defer release_found(found)
+    let at: Vec<u64> = []
+    if number > 0 && number <= found.len() && is_same_item(found[number - 1], name, role) { at.push(number - 1) } else if !name.is_empty() { for i in 0..found.len() { if is_same_item(found[i], name, role) { at.push(i) } } }
+    if at.len() != 1 { fail problem("changed", "The window changed, so nothing was done. Try again.") }
+    let f = found[at[0]]
+    if !f.enabled { fail problem("disabled", "That control is disabled now.") }
+    Match { el: Cf.retain(f.el), role: f.role.clone(), enabled: true, secret: false, search: false, named: !name.is_empty(), count: at[0] + 1 }
+}
+
+pub fn pin_hit(pid: i32, number: u64, name: str, old: Option<Pin>, going: () -> bool) -> Pin needs { Sys } fails { Error } { pinned(numbered(pid, number, name, old, going)?) }
+
+/// What a click would do: presses it, selects a row, or puts the cursor in a text field.
+pub fn hit(pid: i32, number: u64, name: str, role: str, pin: Option<Pin>, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys, std.tasks.Tasks } fails { Error } {
+    // A pin means that the user got a question or could have got one. Then only the very same control counts.
+    let m = if pin.is_some() || role.is_empty() { numbered(pid, number, name, pin, going)? } else {
+        try { found_again(pid, number, name, role, going)? } catch {
+            Error.Problem { code, message } => {
+                if code != "changed" { fail problem(code, message) }
+                // Web pages such as Gmail build a part of the page again all the time. One more look, a moment later.
+                for _i in 0..LOOK_AGAIN { pause(going)? }
+                found_again(pid, number, name, role, going)?
+            }
+            e => fail e
+        }
+    }
+    defer Cf.release(m.el)
+    if m.role == "AXRow" { return choose_row(m.el, show, going)? }
+    if is_text(m.role) {
+        show(m.el)
+        if !going() { fail .Stopped }
+        return focus_on(m.el, going)?
+    }
+    press_match(m, show, going)?
 }
 
 // Type
@@ -114,22 +611,44 @@ pub fn pin_submit(pid: i32, target: Target, old: Option<Pin>, going: () -> bool)
     let m = resolve(pid, .Text, target, old, going)?
     errdefer Cf.release(m.el)
     can_submit(m, old)?
+    // A field without the action is fine. But if macOS refuses to say, this fails before the user gets a question.
+    let _ = offers(m.el, "AXConfirm")?
     pinned(m)
 }
 
-/// Does what Return does in the field, with Accessibility's own action. It posts no key events. macOS does
+/// Does what Return does in the field, with Accessibility's own action. A field without it, as in web pages, gets the
+/// focus and then the Return key, which goes only to this app, and only while the field has the focus. macOS does
 /// not say what happened then, so success only means that the app took it.
-pub fn submit(pid: i32, target: Target, pin: Pin, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys } fails { Error } {
+pub fn submit(pid: i32, target: Target, pin: Pin, show: (std.ffi.Ptr<u8>) -> (), going: () -> bool) needs { Sys, std.tasks.Tasks } fails { Error } {
     let m = resolve(pid, .Text, target, .Some(pin), going)?
     defer Cf.release(m.el)
     can_submit(m, .Some(pin))?
-    act(m.el, "AXConfirm", show, going)?
+    if offers(m.el, "AXConfirm")? { return act(m.el, "AXConfirm", show, going)? }
+    try { focus_on(m.el, going)? } catch {
+        Error.Problem { .. } | Error.Refused { .. } => fail no_submit()
+        e => fail e
+    }
+    show(m.el)
+    // Right before the key, because another field could have taken the focus.
+    if !going() { fail .Stopped }
+    if !is_on(m.el, "AXFocused")? || !Ax.key(pid, RETURN_KEY, 0, [13u16]) { fail no_submit() }
 }
+
+/// Puts the cursor in a text field.
+priv fn focus_on(el: std.ffi.Ptr<u8>, going: () -> bool) needs { Sys, std.tasks.Tasks } fails { Error } {
+    let key = new_string("AXFocused")
+    defer Cf.release(key)
+    let .Some(yes) = truth() else { fail not_confirmed() }
+    accepted(Ax.set_attribute(el, key, yes))?
+    for _i in 0..CONFIRM_LOOKS { if is_on(el, "AXFocused")? { return }; pause(going)? }
+    fail not_confirmed()
+}
+
+priv fn no_submit() -> Error { problem("no_submit", "That field does not take Return, so nothing was submitted.") }
 
 priv fn can_submit(m: Match, pin: Option<Pin>) needs { Sys } fails { Error } {
     // The same field can become another kind while a question is open, or right after the check.
     if pin is .Some(p) && p.search != m.search { fail problem("changed", "The field changed its kind, so nothing was done.") }
-    if !offers(m.el, "AXConfirm")? { fail problem("no_submit", "That field does not offer Accessibility's action for Return, so nothing was submitted.") }
 }
 
 priv fn offers(el: std.ffi.Ptr<u8>, action: str) -> bool needs { Sys } fails { Error } {
@@ -385,20 +904,23 @@ priv fn find(pid: i32, kind: Kind, name: str, mut hints: Vec<str>, going: () -> 
     defer Cf.release(keys)
     let out: Vec<Match> = []
     errdefer release_all(out)
-    find_in(window, keys, 0, kind, name, mut out, mut hints, going)?
+    find_in(window, keys, 0, "", kind, name, mut out, mut hints, going)?
     out
 }
 
-priv fn find_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, kind: Kind, name: str, mut out: Vec<Match>, mut hints: Vec<str>, going: () -> bool) needs { Sys } fails { Error } {
+priv fn find_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, above: str, kind: Kind, name: str, mut out: Vec<Match>, mut hints: Vec<str>, going: () -> bool) needs { Sys } fails { Error } {
     if !going() { fail .Stopped }
+    let inside = above.clone()
     let .Some(values) = attributes(el, keys)? else { return }
     defer Cf.release(values)
     if depth == 0 { check_role(values)? }
     let role = text_at(values, 0)
     if kind.has(role) {
-        let names = names_of(el, values, role)?
+        let names = if kind is .Row { row_names(el, keys, values)? } else { names_of(el, values, role)? }
         let search = is_search(values, role)
-        if names.any({ n => n == name }) || (search && name.is_empty()) {
+        let right = !(kind is .Button) || presses(role) || (names.len() == 1 && names[0] == name && can_press(el, role, name, above)?)
+        if kind is .Button && right && names.len() == 1 && !names[0].is_empty() { inside = names[0].clone() }
+        if right && (names.any({ n => n == name }) || (search && name.is_empty())) {
             out.push(Match { el: Cf.retain(el), role: role.clone(), enabled: is_enabled(values), secret: is_secret(values), search: search, named: !names.is_empty(), count: 0 })
         }
         if (is_text(role) || is_toggle(role)) && !names.is_empty() && hints.len() < MAX_HINTS { hints.push(names[0].clone()) }
@@ -406,8 +928,29 @@ priv fn find_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, kind: Ki
     if depth >= MAX_DEPTH { return }
     let .Some(children) = children_in(values) else { return }
     for i in 0..Cf.array_count(children) {
-        if Cf.array_at(children, i) is .Some(child) { find_in(child, keys, depth + 1, kind, name, mut out, mut hints, going)? }
+        if Cf.array_at(children, i) is .Some(child) { find_in(child, keys, depth + 1, inside, kind, name, mut out, mut hints, going)? }
     }
+}
+
+/// The name that a list shows for a row: its own, or the first text in it.
+priv fn row_names(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, values: std.ffi.Ptr<u8>) -> Vec<str> needs { Sys } fails { Error } {
+    let own = list_name(el, values)?
+    if own.is_empty() { own = first_text(values, keys, 0)? }
+    if own.is_empty() { [] } else { [move own] }
+}
+
+priv fn first_text(values: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64) -> str needs { Sys } fails { Error } {
+    if depth >= MAX_DEPTH { return "" }
+    let .Some(children) = children_in(values) else { return "" }
+    for i in 0..Cf.array_count(children) {
+        let .Some(child) = Cf.array_at(children, i) else { continue }
+        let .Some(own) = attributes(child, keys)? else { continue }
+        defer Cf.release(own)
+        if holds_name(text_at(own, 0)) { let name = list_name(child, own)?; if !name.is_empty() { return name } }
+        let name = first_text(own, keys, depth + 1)?
+        if !name.is_empty() { return name }
+    }
+    ""
 }
 
 /// The names that find a control. Most have the one that a list shows. Text fields and toggles
@@ -548,7 +1091,7 @@ priv fn collect_menu(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, mut
         let name = text_at(own, 2)
         // A line between items has no title.
         if name.is_empty() || (depth == 0 && name == "Apple") { continue }
-        out.push(Control { depth: depth, role: move role, name: move name, target: .None, value: .None, search: false })
+        out.push(Control { depth: depth, role: move role, name: move name, target: .None, value: .None, search: false, press: false, box: false, focused: false })
         collect_menu(child, keys, depth + 1, mut out, going)?
     }
 }

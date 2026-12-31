@@ -73,6 +73,7 @@ pub fn new_request(op: str) -> Request {
         id: 1, op: op.clone(), pid: .None, names: .None, position: .None, name: .None, search: .None, text: .None,
         path: .None, on: .None, window: .None, timeout_ms: .None, app: .None, call: .None,
         session: .None, caller: .None, questions: .None, about: .None, last: .None,
+        url: .None, keys: .None, number: .None, role: .None, meant: .None, said: .None,
     }
 }
 
@@ -89,6 +90,10 @@ pub fn request_for(action: Action) -> Request {
             r
         }
         .Menus { pid } => Request { pid: .Some(pid.to_i64()), ..new_request("menus") },
+        .Marks { pid } => Request { pid: .Some(pid.to_i64()), ..new_request("marks") },
+        .Front => new_request("front"),
+        .Mac { name } => Request { name: .Some(name.clone()), ..new_request("mac") },
+        .Visit { app, url, said } => Request { app: app.clone(), url: .Some(url.clone()), said: .Some(said), ..new_request("visit") },
         .Open { app } => Request { app: .Some(app.clone()), ..new_request("open") },
         .Close { app } => Request { app: .Some(app.clone()), ..new_request("close") },
         .Wait { pid, sight, ms } => {
@@ -110,9 +115,14 @@ pub fn request_for(action: Action) -> Request {
                 .Choose { path } => Request { path: .Some(path.clone()), ..new_request("choose") },
                 .Submit { field, .. } => at_field("submit", field),
                 .Set { name, on } => Request { name: .Some(name.clone()), on: .Some(on), ..new_request("set") },
-                // These two are actions of their own, so they are never in this list.
+                .Select { name, position } => Request { name: .Some(name.clone()), position: position, ..new_request("select") },
+                .Hit { number, name, role } => Request { role: if role.is_empty() { .None } else { .Some(role.clone()) }, name: .Some(name.clone()), number: .Some(number), ..new_request("hit") },
+                .Keys { keys, said } => Request { keys: .Some(keys.clone()), said: .Some(said), ..new_request("keys") },
+                .Insert { text } => Request { text: .Some(text.clone()), ..new_request("insert") },
+                // These three are actions of their own, so they are never in this list.
                 .Open { app } => Request { app: .Some(app.clone()), ..new_request("open") },
                 .Close { app } => Request { app: .Some(app.clone()), ..new_request("close") },
+                .Visit { url, said } => Request { url: .Some(url.clone()), said: .Some(said), ..new_request("visit") },
             }
             r.pid = .Some(pid.to_i64())
             r

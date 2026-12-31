@@ -5,6 +5,7 @@ const MAIL: str = "/System/Applications/Mail.app/Contents/MacOS/Mail"
 /// Answers every question with `yes`, and notes the questions in the file /asked.
 /// `after` is the program that the process has once a question was asked.
 layer Answer(program: str, after: str, yes: bool): Guard needs { std.sys.Fs } {
+    fn is_voice(_fd: i32, _child: bool) -> bool { false }
     fn program(_pid: i32) -> str { if asked() == "" { program.clone() } else { after.clone() } }
     fn bundle_id(bundle: str) -> str { test_id(bundle) }
     fn running_code(_pid: i32) -> str { "" }
@@ -26,12 +27,14 @@ fn asked() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/asked") ?? "" }
 
 /// The code of the fault, or "ok", and the questions. Each call has its own files and answers. The
 /// ones that a test provides around it only give it the right to do so.
-fn result(program: str, after: str, yes: bool, acts: Vec<Act>, stopped: bool) -> (str, str) needs { Guard, std.sys.Fs } {
+fn result(program: str, after: str, yes: bool, acts: Vec<Act>, stopped: bool) -> (str, str) needs { Guard, std.sys.Fs } { result_of(program, after, yes, acts, stopped, false) }
+
+fn result_of(program: str, after: str, yes: bool, acts: Vec<Act>, stopped: bool, said: bool) -> (str, str) needs { Guard, std.sys.Fs } {
     provide { std.sys.MemFs } {
         provide { Answer(program, after, yes) } {
             let limit = std.sync.Atomic.new(if stopped { 5u64 } else { 0 })
             allow_all([program.clone(), after.clone()])
-            let ticket = Ticket { number: 1, limit: limit }
+            let ticket = Ticket { number: 1, limit: limit, said: said }
             let note = usage.Deed.new("press", .None)
             let code = try { check(enter("/", Subject.Process { pid: 7 }, false, ticket, mut note)?, acts, ticket, mut note)?; "ok" } catch { Fault { code, .. } => code.clone() }
             (code, asked())
@@ -48,6 +51,24 @@ fn allow_all(programs: Vec<str>) needs { std.sys.Fs, Guard } {
 fn press(name: str) -> Act { Act.Press { name: name.clone(), position: .None } }
 
 fn asks(name: str) -> bool needs { Guard, std.sys.Fs } { result(MAIL, MAIL, true, [press(name)], false).1 != "" }
+
+test "clear words of the user are a Yes, but not for what is hard to undo" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        for name in ["Send", "Post", "Submit"] { assert said_result(Act.Hit { number: 1, name: name.clone(), role: "" }) == "ok" && said_result(Act.Choose { path: ["File", name.clone()] }) == "ok" }
+        for name in ["Delete", "Buy Now", "Replace", "Restart", "Log Out", "Make Safari your default browser", "Allow"] { assert said_result(Act.Hit { number: 1, name: name.clone(), role: "" }) == "declined" }
+        assert said_result(Act.Close { app: "Mail" }) == "ok" && said_result(Act.Keys { keys: ["command", "q"], said: true }) == "declined"
+        assert result(MAIL, MAIL, false, [Act.Close { app: "Mail" }], false).0 == "declined"
+    }
+}
+
+test "a name that is hard to undo asks, whatever else is in it" {
+    provide { std.sys.MemFs, Answer("", "", false) } {
+        for name in ["Submit and Install", "Send and Allow", "Post and Restart", "Move and Replace"] { assert said_result(Act.Hit { number: 1, name: name.clone(), role: "" }) == "declined" && said_result(Act.Choose { path: ["File", name.clone()] }) == "declined" }
+        for (name, end) in [("Replace", "declined"), ("Move", "ok")] { assert result_of(FINDER_PROGRAM, FINDER_PROGRAM, false, [Act.Hit { number: 1, name: name.clone(), role: "" }], false, true).0 == end }
+    }
+}
+
+fn said_result(act: Act) -> str needs { Guard, std.sys.Fs } { result_of(MAIL, MAIL, false, [act.clone()], false, true).0 }
 
 test "names that send, pay, delete or publish ask" {
     provide { std.sys.MemFs, Answer("", "", false) } {
@@ -208,7 +229,7 @@ fn app_menu(path: Vec<str>) -> str needs { Guard, std.sys.Fs } { result("/Applic
 test "buttons and menu items that overwrite, reset or end something ask in every app" {
     provide { std.sys.MemFs, Answer("", "", false) } {
         let app = "/Applications/A.app/Contents/MacOS/A"
-        for name in ["Replace", "Replace All", "Revert", "Revert to Saved", "Reset", "Restore…", "Restore Defaults", "Format", "Restart", "Restart…", "Shut Down…", "Log Out Ann…", "Sign Out", "logoutButton"] {
+        for name in ["Replace", "Replace All", "Revert", "Revert to Saved", "Reset", "Restore…", "Restore Defaults", "Format", "Restart", "Restart…", "Shut Down…", "Log Out Ann…", "Sign Out", "logoutButton", "Make Safari your default browser", "Set as Default", "Use “Safari”", "Allow", "Always Allow", "Install Now"] {
             assert asks(name)
             assert app_menu(["File", name.clone()]) == "declined"
         }
@@ -217,7 +238,7 @@ test "buttons and menu items that overwrite, reset or end something ask in every
         assert app_menu(["Find My", "Sign Out"]) == "declined"
         let harmless: Vec<Vec<str>> = [["Format", "Font", "Bold"], ["Format", "Make Plain Text"], ["Edit", "Find", "Find and Replace…"], ["Edit", "Find", "Replace and Find Next"], ["Format", "Format Cells…"]]
         for path in harmless { assert app_menu(path) == "ok" }
-        for name in ["Format Painter", "Start", "Log", "Sign In", "Presets", "Replace & Find", "Find and Replace…"] { assert !asks(name) }
+        for name in ["Default", "Use", "Allowed apps", "Installed", "Format Painter", "Start", "Log", "Sign In", "Presets", "Replace & Find", "Find and Replace…"] { assert !asks(name) }
         // The Services menu, in English, German and Japanese. It has the same place in every app, so another menu with this name is no risk.
         assert app_menu(["Notes", "Services", "Make New Sticky Note"]) == "declined" && app_menu(["Notizen", "Dienste", "Neue Notiz"]) == "declined" && app_menu(["メモ", "サービス", "x"]) == "declined"
         assert app_menu(["View", "Services"]) == "ok"

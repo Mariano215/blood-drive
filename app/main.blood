@@ -18,23 +18,50 @@
 /// If BLOOD_DRIVE_TIMING is set, stderr also gets "time STEP NANOSECONDS" lines.
 namespace blood_drive
 
+fn yes(b: bool) -> Option<bool> { if b { .Some(true) } else { .None } }
+
 /// Connects the actions to macOS. It looks the window up for every action, so it never uses a
 /// window that is gone.
 /// `home` is the user's folder, for ~/Applications. `folder` has settings.json.
-layer Desktop(home: str, folder: str): control.Actions needs { mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, mac_desktop.Code, std.tasks.Tasks, std.sys.Fs } {
-    fn front() -> i32 fails { control.Fault } { try { mac_desktop.front_pid()? } catch { e => fail fault(e, "") } }
+layer Desktop(home: str, folder: str): control.Actions needs { std.sys.Process, mac_desktop.Sys, mac_desktop.AskSys, mac_desktop.Launch, mac_desktop.Code, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    fn front() -> i32 fails { control.Fault } {
+        try {
+            let pid = in_front()?
+            if control.DEBUG_LOG { control.debug_write(folder, control.DebugLine { from: "app", what: "front", notes: .Some(mac_desktop.debug_front(pid)) }) }
+            pid
+        } catch { e => fail fault(e, "") }
+    }
+    fn marks(pid: i32, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
+        try {
+            wait_for_page(pid, ticket)?
+            let left: Vec<str> = []
+            let found = mac_desktop.marks_noted(pid, if control.DEBUG_LOG { 300 } else { 0 }, mut left) { => !ticket.stopped() }?
+            if control.DEBUG_LOG { control.debug_write(folder, control.DebugLine { from: "app", what: "left out", notes: .Some(left) }) }
+            found.map({ m => control.Item { number: .Some(m.number), place: .Some(shared(m.place)), off: if m.enabled { .None } else { .Some(true) }, box: yes(m.box), focused: yes(m.focused), value: if m.value.is_empty() || m.value.len() > 2000 { .None } else { .Some(m.value.clone()) }, ..control.Item.new(0, m.role, m.name) } })
+        } catch { e => fail fault(e, mac_desktop.program(pid)) }
+    }
+    fn default_browser() -> control.App fails { control.Fault } {
+        let bundle = std.sys.Fs.resolve(mac_desktop.default_browser()) ?? ""
+        if bundle.is_empty() { fail control.Fault { code: "not_found", message: "macOS has no browser for web addresses." } }
+        app_in(bundle)?
+    }
+    fn is_browser(bundle: str) -> bool { mac_desktop.is_browser(bundle) }
+    fn visit(app: control.App, url: str, ms: u64, ticket: control.Ticket) -> i32 fails { control.Fault } {
+        try { mac_desktop.visit(app.bundle, app.program, url, ms) { => !ticket.stopped() }? } catch { e => fail fault(e, app.program) }
+    }
     fn list(pid: Option<i32>, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
         try {
-            let target = match pid { .Some(p) => p, .None => mac_desktop.front_pid()? }
+            let target = match pid { .Some(p) => p, .None => in_front()? }
+            wait_for_page(target, ticket)?
             let found = mac_desktop.controls_while(target) { => !ticket.stopped() }?
             let out: Vec<control.Item> = Vec.with_capacity<control.Item>(found.len())
-            for c in move found { out.push(control.Item { depth: c.depth, role: c.role, name: c.name, target: c.target, value: c.value, search: if c.search { .Some(true) } else { .None } }) }
+            for c in move found { out.push(control.Item { target: c.target, value: c.value, search: if c.search { .Some(true) } else { .None }, press: yes(c.press), box: yes(c.box), focused: yes(c.focused), ..control.Item.new(c.depth, c.role, c.name) }) }
             out
         } catch { e => fail fault(e, match pid { .Some(p) => mac_desktop.program(p), .None => "" }) }
     }
     fn menus(pid: i32, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
         try {
-            mac_desktop.menus_while(pid) { => !ticket.stopped() }?.map({ c => control.Item { depth: c.depth, role: c.role.clone(), name: c.name.clone(), target: .None, value: .None, search: .None } })
+            mac_desktop.menus_while(pid) { => !ticket.stopped() }?.map({ c => control.Item.new(c.depth, c.role, c.name) })
         } catch { e => fail fault(e, mac_desktop.program(pid)) }
     }
     fn pin(pid: i32, act: control.Act, old: Option<control.Pin>, ticket: control.Ticket) -> control.Pin fails { control.Fault } {
@@ -45,7 +72,11 @@ layer Desktop(home: str, folder: str): control.Actions needs { mac_desktop.Sys, 
                 .Submit { field, .. } => mac_desktop.pin_submit(pid, target(field, .None), mac_pin(old)) { => !ticket.stopped() }?,
                 .Choose { path } => mac_desktop.pin_choose(pid, path, mac_pin(old)) { => !ticket.stopped() }?,
                 .Set { name, on } => mac_desktop.pin_set(pid, target(name, .None), on, mac_pin(old)) { => !ticket.stopped() }?,
-                .Open { .. } | .Close { .. } => fail mac_desktop.Error.NotFound,
+                .Select { name, position } => mac_desktop.pin_select(pid, target(name, position), mac_pin(old)) { => !ticket.stopped() }?,
+                .Hit { number, name, .. } => mac_desktop.pin_hit(pid, number, name, mac_pin(old)) { => !ticket.stopped() }?,
+                // Keys and text go to the window, so that is what must stay the same.
+                .Keys { .. } | .Insert { .. } => mac_desktop.pin_window(pid, mac_pin(old))?,
+                .Open { .. } | .Close { .. } | .Visit { .. } => fail mac_desktop.Error.NotFound,
             }
             control.Pin { el: p.el, count: p.count, search: p.search }
         } catch { e => fail fault(e, mac_desktop.program(pid)) }
@@ -53,6 +84,7 @@ layer Desktop(home: str, folder: str): control.Actions needs { mac_desktop.Sys, 
     fn unpin(pin: control.Pin) { mac_desktop.unpin(mac_desktop.Pin { el: pin.el, count: pin.count, search: pin.search }) }
     fn act(pid: i32, act: control.Act, pin: Option<control.Pin>, ticket: control.Ticket) -> bool fails { control.Fault } {
         try {
+            if control.DEBUG_LOG && act is .Hit { number, name, role } && role == "AXRow" { control.debug_write(folder, control.DebugLine { from: "app", what: "row", notes: .Some(mac_desktop.debug_row(pid, number, name)) }) }
             match act {
                 .Press { name, position } => mac_desktop.press_one(pid, target(name, position), mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
                 .Type { field, text } => mac_desktop.type_text(pid, target(field, .None), text, mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
@@ -63,8 +95,12 @@ layer Desktop(home: str, folder: str): control.Actions needs { mac_desktop.Sys, 
                 }
                 .Choose { path } => mac_desktop.choose(pid, path, mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
                 .Set { name, on } => return mac_desktop.set_state(pid, target(name, .None), on, mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
+                .Select { name, position } => mac_desktop.select_row(pid, target(name, position), mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
+                .Hit { number, name, role } => mac_desktop.hit(pid, number, name, role, mac_pin(pin), { el => show(el, ticket) }) { => !ticket.stopped() }?,
+                .Keys { keys, .. } => { same_window(pid, pin)?; mac_desktop.press_keys(pid, keys) { => !ticket.stopped() }? }
+                .Insert { text } => { same_window(pid, pin)?; mac_desktop.insert_text(pid, text, { el => show(el, ticket) }) { => !ticket.stopped() }? }
                 // They have their own functions below.
-                .Open { .. } | .Close { .. } => fail mac_desktop.Error.NotFound,
+                .Open { .. } | .Close { .. } | .Visit { .. } => fail mac_desktop.Error.NotFound,
             }
             true
         } catch { e => fail fault(e, mac_desktop.program(pid)) }
@@ -78,22 +114,59 @@ layer Desktop(home: str, folder: str): control.Actions needs { mac_desktop.Sys, 
     }
     fn find_app(name: str) -> control.App fails { control.Fault } {
         let bundle = control.find_bundle(name, control.app_folders(home), control.added_apps(folder))?
-        let file = try { mac_desktop.program_of(bundle)? } catch { e => fail fault(e, bundle) }
-        // macOS names a process by the real file. It must be a part of the app that was found.
-        let program = std.sys.Fs.resolve(file) ?? ""
-        if !program.starts_with("$bundle/") { fail control.Fault { code: "not_found", message: "That app has no program that can be started." } }
-        control.App { bundle: move bundle, program: move program }
+        app_in(bundle)?
     }
     fn open(app: control.App, ms: u64, ticket: control.Ticket) -> i32 fails { control.Fault } {
         let pid = try { mac_desktop.open_app(app.bundle, app.program, ms) { => !ticket.stopped() }? } catch { e => fail fault(e, app.program) }
         if ticket.watched() { if mac_desktop.window_place(pid) is .Some(p) { ticket.place(shared(p)) } }
         pid
     }
+    fn mac(name: str, ticket: control.Ticket) -> str fails { control.Fault } {
+        let folder = std.path.parent(mac_desktop.program(std.os.current_pid().to_i32())) ?? "/"
+        control.ask_mac(std.path.join(folder, control.MAC_HELPER), name, ticket)?
+    }
     fn running(app: control.App) -> Option<i32> { mac_desktop.process_of(app.program) }
     fn close(pid: i32, ms: u64, ticket: control.Ticket) fails { control.Fault } {
         let program = mac_desktop.program(pid)
         try { mac_desktop.quit_app(pid, ms) { => !ticket.stopped() }? } catch { e => fail fault(e, program) }
     }
+}
+
+fn app_in(bundle: str) -> control.App needs { mac_desktop.Cf, mac_desktop.Launch, std.sys.Fs } fails { control.Fault } {
+    let file = try { mac_desktop.program_of(bundle)? } catch { e => fail fault(e, bundle) }
+    // macOS names a process by the real file. It must be a part of the app that was found.
+    let program = std.sys.Fs.resolve(file) ?? ""
+    if !program.starts_with("$bundle/") { fail control.Fault { code: "not_found", message: "That app has no program that can be started." } }
+    control.App { bundle: bundle.clone(), program: move program }
+}
+
+/// The first app from the front that is not Blood Drive itself, whose own windows can be open while the user speaks.
+fn in_front() -> i32 needs { mac_desktop.Sys, mac_desktop.AskSys } fails { mac_desktop.Error } {
+    for pid in mac_desktop.front_pids()? { if !control.is_ours(mac_desktop.program(pid)) { return pid } }
+    fail .NoWindow
+}
+
+/// What only an app with Chrome's engine has.
+const PAGE_PARTS: str = "Electron Framework.framework,Google Chrome Framework.framework,Chromium Framework.framework,Microsoft Edge Framework.framework,Brave Browser Framework.framework,Vivaldi Framework.framework,Opera Framework.framework,ArcCore.framework"
+
+/// Chrome, its relatives and Electron apps make the controls of a page only after the first look, which takes up to two seconds.
+/// An app without a page, or with one that is there, costs nothing here.
+fn wait_for_page(pid: i32, ticket: control.Ticket) needs { mac_desktop.Sys, mac_desktop.AskSys, std.sys.Fs, std.tasks.Tasks } fails { mac_desktop.Error } {
+    let folder = mac_desktop.program(pid).split("/Contents/MacOS/")[0]
+    let parts = std.sys.Fs.list("$folder/Contents/Frameworks") ?? []
+    if !parts.any({ p => PAGE_PARTS.split(",").contains(p.name) }) { return }
+    for i in 0..35 {
+        if ticket.stopped() { fail .Stopped }
+        if i == 10 { mac_desktop.wake_fully(pid)? }
+        let there = mac_desktop.has_page(pid) { => !ticket.stopped() }?
+        if there { return }
+        std.tasks.sleep(std.time.millis(100)) ?? ()
+    }
+}
+
+/// With a pin, the window must be the one from before the question.
+fn same_window(pid: i32, pin: Option<control.Pin>) needs { mac_desktop.Sys } fails { mac_desktop.Error } {
+    if pin.is_some() { mac_desktop.unpin(mac_desktop.pin_window(pid, mac_pin(pin))?) }
 }
 
 /// Tells the watchers where the next change happens. Without one, it costs nothing.
@@ -122,6 +195,11 @@ layer Question: control.Guard needs { std.sys.Process, mac_desktop.AskSys, mac_d
         let folder = std.path.parent(mac_desktop.program(std.os.current_pid().to_i32())) ?? "/"
         match control.ask_in(std.path.join(folder, control.QUESTION_HELPER), question, detail, ticket) { .Yes => return true, .No => return false, .Missing => {} }
         mac_desktop.ask(question, detail) { => !ticket.stopped() }
+    }
+    fn is_voice(fd: i32, child: bool) -> bool {
+        let pid = mac_desktop.peer(fd)
+        let wanted = control.voice_programs(mac_desktop.program(std.os.current_pid().to_i32()))
+        pid > 0 && (wanted.contains(mac_desktop.program(pid)) || (child && wanted.contains(mac_desktop.program(mac_desktop.parent(pid)))))
     }
 }
 

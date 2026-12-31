@@ -30,7 +30,9 @@ pub enum Error {
 /// `target` is the name that typing and setting take, if it is another one. A text field can show
 /// its content as its name. `value` is what a text shows, or a checkbox's state, if `name` is something
 /// else. Both are absent for a password field.
-pub struct Control { pub depth: u64, pub role: str, pub name: str, pub target: Option<str>, pub value: Option<str>, pub search: bool }
+/// `press` is true for something that is no button by its role, but can be pressed all the same, such as a picture or a
+/// card in a web page. A row has the first text in it as its name.
+pub struct Control { pub depth: u64, pub role: str, pub name: str, pub target: Option<str>, pub value: Option<str>, pub search: bool, pub press: bool, pub box: bool, pub focused: bool }
 
 /// Makes a CFString. The caller releases it.
 priv fn new_string(s: str) -> std.ffi.Ptr<u8> needs { Cf } {
@@ -148,18 +150,94 @@ pub fn may_try() -> bool needs { Sys } { Ax.trusted() != 0 || Ax.chosen_apps() }
 /// can keep an old answer, so only a new process may ask this.
 pub fn allowed() -> bool needs { Sys } { Ax.trusted() != 0 }
 
-/// The process that owns the front window. This needs no permission.
-pub fn front_pid() -> i32 needs { Sys } fails { Error } {
+/// The processes with windows on the screen, each once: the active app first, and then from the front to the back.
+pub fn front_pids() -> Vec<i32> needs { Sys } fails { Error } {
     let .Some(windows) = Cf.window_list(ON_SCREEN, 0) else { fail .NoWindow }
     defer Cf.release(windows)
+    let out = fronts(windows, { pid => is_active(pid) })
+    if out.is_empty() { fail .NoWindow }
+    out
+}
+
+/// Asks the app itself, so the answer is never an old one. False without the permission.
+fn is_active(pid: i32) -> bool needs { Sys } {
+    let .Some(app) = Ax.app_element(pid) else { return false }
+    defer Cf.release(app)
+    // An app that hangs must not stop everything.
+    Ax.patience(app, 0.3)
+    try { is_on(app, "AXFrontmost")? } catch { _ => false }
+}
+
+const FLAT: i32 = 100
+
+/// With two screens, the bars of an app on the other one can come first in the list. So the order counts only if no app says that it is active,
+/// and flat windows count only for the active app.
+fn fronts(windows: std.ffi.Ptr<u8>, active: (i32) -> bool) -> Vec<i32> needs { Cf } {
+    let (seen, tall): (Vec<i32>, Vec<i32>) = ([], [])
     for i in 0..Cf.array_count(windows) {
         let .Some(window) = Cf.array_at(windows, i) else { continue }
         // Layer 0 holds normal windows. The menu bar and overlays are on other layers.
-        if dict_i32(window, "kCGWindowLayer") is .Some(layer) && layer == 0 {
-            if dict_i32(window, "kCGWindowOwnerPID") is .Some(pid) { return pid }
+        if dict_i32(window, "kCGWindowLayer") is .Some(layer) && layer == 0 && dict_i32(window, "kCGWindowOwnerPID") is .Some(pid) {
+            if !seen.contains(pid) { seen.push(pid) }
+            if !is_flat(window) && !tall.contains(pid) { tall.push(pid) }
         }
     }
-    fail .NoWindow
+    let out: Vec<i32> = []
+    for pid in seen { if active(pid) { out.push(pid); break } }
+    for pid in tall { if !out.contains(pid) { out.push(pid) } }
+    for pid in seen { if !out.contains(pid) { out.push(pid) } }
+    out
+}
+
+fn is_flat(window: std.ffi.Ptr<u8>) -> bool needs { Cf } {
+    let key = new_string("kCGWindowBounds")
+    defer Cf.release(key)
+    let .Some(bounds) = Cf.dict_get(window, key) else { return false }
+    dict_i32(bounds, "Height") is .Some(h) && h < FLAT
+}
+
+/// What macOS says about the windows and the control in use, without any text in them. For the log of a test copy.
+pub fn debug_front(pid: i32) -> Vec<str> needs { Sys, AskSys } {
+    let out: Vec<str> = []
+    if Cf.window_list(ON_SCREEN, 0) is .Some(windows) {
+        defer Cf.release(windows)
+        for i in 0..Cf.array_count(windows) {
+            if out.len() >= 5 { break }
+            let .Some(w) = Cf.array_at(windows, i) else { continue }
+            let layer = dict_i32(w, "kCGWindowLayer") ?? 0
+            if layer != 0 { continue }
+            let key = new_string("kCGWindowBounds")
+            defer Cf.release(key)
+            let size = if Cf.dict_get(w, key) is .Some(b) { "${dict_i32(b, "Width") ?? 0}x${dict_i32(b, "Height") ?? 0}" } else { "?" }
+            let parts = program(dict_i32(w, "kCGWindowOwnerPID") ?? 0).split("/")
+            // A number that is not whole gives none here.
+            out.push("window: ${parts[parts.len() - 1]}, layer $layer, alpha ${if dict_i32(w, "kCGWindowAlpha") is .Some(a) { "$a" } else { "between 0 and 1" }}, $size, active ${is_active(dict_i32(w, "kCGWindowOwnerPID") ?? 0)}")
+        }
+    }
+    // If the title changed since the last sentence, the last click opened something. The title itself stays out.
+    try {
+        let window = focused_window(pid)?
+        defer Cf.release(window)
+        let title = text_attribute(window, "AXTitle")?
+        let mark: u32 = 7
+        for c in title.chars() { mark = (mark * 31 + c) % 65521 }
+        out.push("title: ${title.len()} bytes, mark $mark")
+    } catch { _ => out.push("title: none") }
+    try {
+        let .Some(app) = Ax.app_element(pid) else { return out }
+        defer Cf.release(app)
+        let .Some(el) = attribute(app, "AXFocusedUIElement")? else { out.push("focus: none"); return out }
+        defer Cf.release(el)
+        if Cf.type_of(el) != Ax.element_type() { out.push("focus: unknown"); return out }
+        let names: Vec<str> = []
+        let actions: Option<std.ffi.Ptr<u8>> = .None
+        if Ax.copy_actions(el, mut actions) == 0 && actions is .Some(all) {
+            if Cf.type_of(all) == Cf.array_type() { for i in 0..Cf.array_count(all) { names.push(text_at(all, i)) } }
+            Cf.release(all)
+        }
+        out.push("focus: ${text_attribute(el, "AXRole")?} ${text_attribute(el, "AXSubrole")?}, actions ${std.text.join(names, " ")}")
+    } catch { _ => out.push("focus: macOS gave an error") }
+    out
 }
 
 /// Fails if the app has no window or the permission is off. For timing the search for the window.
@@ -177,7 +255,13 @@ pub fn controls_while(pid: i32, going: () -> bool) -> Vec<Control> needs { Sys }
     let keys = new_names(KEYS)
     defer Cf.release(keys)
     let out: Vec<Control> = []
-    collect(window, keys, 0, mut out, going)?
+    let focus = field_in_use(pid)?
+    defer if focus is .Some(el) { Cf.release(el) }
+    let parts: Vec<Part> = []
+    collect(window, keys, 0, "", focus, mut out, mut parts, going)?
+    let near = open_box(parts, out.len())
+    for i in near.from..near.to { out[i].box = true }
+    if near.focus is .Some(i) { out[i].focused = true }
     out
 }
 
@@ -194,9 +278,75 @@ priv fn focused_window(pid: i32) -> std.ffi.Ptr<u8> needs { Sys } fails { Error 
     if !may_try() { fail .NotTrusted }
     let .Some(app) = Ax.app_element(pid) else { fail .NoWindow }
     defer Cf.release(app)
+    wake(app)?
     if attribute(app, "AXFocusedWindow")? is .Some(window) { return window }
     if attribute(app, "AXMainWindow")? is .Some(window) { return window }
     fail .NoWindow
+}
+
+/// Apps with web pages in them show nothing of a page until an assistive program asks. Chrome and its relatives take the
+/// question for the role of the app as that sign, and apps made with Electron want this attribute. All others answer and
+/// change nothing. For a page that still does not come, there is `wake_fully`.
+priv fn wake(app: std.ffi.Ptr<u8>) needs { Sys } fails { Error } {
+    let _ = text_attribute(app, "AXRole")?
+    let key = new_string("AXManualAccessibility")
+    defer Cf.release(key)
+    if truth() is .Some(yes) { let _ = Ax.set_attribute(app, key, yes) }
+}
+
+/// The stronger sign, as from VoiceOver, for a browser that ignores the first one. It stays on until the browser ends, and programs that
+/// move windows then move them less smoothly. So this is only for a page that did not come. Chrome can report an error and do it anyway.
+pub fn wake_fully(pid: i32) needs { Sys } fails { Error } {
+    if !may_try() { fail .NotTrusted }
+    let .Some(app) = Ax.app_element(pid) else { fail .NoWindow }
+    defer Cf.release(app)
+    let key = new_string("AXEnhancedUserInterface")
+    defer Cf.release(key)
+    if truth() is .Some(yes) { let _ = Ax.set_attribute(app, key, yes) }
+}
+
+/// The CFBoolean for true, or `None` if it can't be made. It is a constant of macOS, which Blood can't read directly. There is only one,
+/// so nobody has to release it.
+priv fn truth() -> Option<std.ffi.Ptr<u8>> needs { Cf } {
+    let data = created(Cf.data_new(.None, std.bytes.of_str("<plist version=\"1.0\"><true/></plist>")))
+    defer Cf.release(data)
+    Cf.list_new(.None, data, 0, .None, .None)
+}
+
+/// False only if the window has a page that is still empty, or none at all.
+pub fn has_page(pid: i32, going: () -> bool) -> bool needs { Sys } fails { Error } {
+    let window = focused_window(pid)?
+    defer Cf.release(window)
+    let keys = new_names(KEYS)
+    defer Cf.release(keys)
+    page_in(window, keys, 0, false, going)?
+}
+
+/// True if the page in the window is there and says that it is loaded. Without any page, it is false.
+pub fn page_ready(pid: i32, going: () -> bool) -> bool needs { Sys } fails { Error } {
+    let window = focused_window(pid)?
+    defer Cf.release(window)
+    let keys = new_names(KEYS)
+    defer Cf.release(keys)
+    page_in(window, keys, 0, true, going)?
+}
+
+priv fn page_in(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, loaded_too: bool, going: () -> bool) -> bool needs { Sys } fails { Error } {
+    if !going() { fail .Stopped }
+    let .Some(values) = attributes(el, keys)? else { return false }
+    defer Cf.release(values)
+    let .Some(children) = children_in(values) else { return false }
+    let count = Cf.array_count(children)
+    if text_at(values, 0) == "AXWebArea" {
+        if count == 0 { return false }
+        if !loaded_too { return true }
+        let .Some(loaded) = attribute(el, "AXLoaded")? else { return true }
+        defer Cf.release(loaded)
+        return Cf.type_of(loaded) != Cf.boolean_type() || Cf.boolean_get(loaded) != 0
+    }
+    if depth >= MAX_DEPTH { return false }
+    for i in 0..count { if Cf.array_at(children, i) is .Some(child) && page_in(child, keys, depth + 1, loaded_too, going)? { return true } }
+    false
 }
 
 /// While the screen is locked, macOS gives the app itself as its own focused window.
@@ -204,7 +354,8 @@ priv fn check_role(values: std.ffi.Ptr<u8>) needs { Sys } fails { Error } {
     if text_at(values, 0) == "AXApplication" { fail .NoWindow }
 }
 
-priv fn collect(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, mut out: Vec<Control>, going: () -> bool) needs { Sys } fails { Error } {
+/// `above` is the name of the pressable control around this one, or "".
+priv fn collect(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, above: str, focus: Option<std.ffi.Ptr<u8>>, mut out: Vec<Control>, mut parts: Vec<Part>, going: () -> bool) needs { Sys } fails { Error } {
     if !going() { fail .Stopped }
     let .Some(values) = attributes(el, keys)? else { return }
     defer Cf.release(values)
@@ -215,7 +366,7 @@ priv fn collect(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, mut out:
     let value: Option<str> = .None
     if is_secret(values) {}
     else if is_toggle(role) { value = match state_of(el)? { .Some(0) => .Some("off"), .Some(1) => .Some("on"), .Some(_) => .Some("mixed"), .None => .None } }
-    else if (is_text(role) || role == "AXStaticText") && !name_in(values).is_empty() {
+    else if (is_text(role) || role == "AXStaticText" || role == "AXPopUpButton") && !name_in(values).is_empty() {
         let text = text_attribute(el, "AXValue")?
         if !text.is_empty() && text != name { value = .Some(move text) }
     }
@@ -225,10 +376,16 @@ priv fn collect(el: std.ffi.Ptr<u8>, keys: std.ffi.Ptr<u8>, depth: u64, mut out:
         // An empty target says that a search field has no name.
         if names.is_empty() { if search { target = .Some("") } } else if names[0] != name { target = .Some(names[0].clone()) }
     }
-    out.push(Control { depth: depth, role: move role, name: move name, target: move target, value: move value, search: search })
+    let press = !presses(role) && can_press(el, role, name, above)?
+    let inside = if (press || presses(role)) && !name.is_empty() { name.clone() } else { above.clone() }
+    let at = out.len()
+    let row = role == "AXRow" && name.is_empty()
+    parts.push(part_of(el, values, role, depth, at, focus))
+    out.push(Control { depth: depth, role: move role, name: move name, target: move target, value: move value, search: search, press: press, box: false, focused: false })
     if depth >= MAX_DEPTH { return }
     let .Some(children) = children_in(values) else { return }
     for i in 0..Cf.array_count(children) {
-        if Cf.array_at(children, i) is .Some(child) { collect(child, keys, depth + 1, mut out, going)? }
+        if Cf.array_at(children, i) is .Some(child) { collect(child, keys, depth + 1, inside, focus, mut out, mut parts, going)? }
     }
+    if row { for i in at + 1..out.len() { if holds_name(out[i].role) && !out[i].name.is_empty() { out[at].name = out[i].name.clone(); break } } }
 }

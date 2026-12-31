@@ -73,7 +73,8 @@ The stop shortcut ends the talk, the answer and any action. A talk in a terminal
 
 The talk shortcut works in every app while the voice app runs. Press it once to start and once to stop. Or hold it while
 you talk: when you let go, the microphone goes off, and the talk ends after the answer. If you let go before the heartbeat,
-nothing starts. While a safety question is on the screen, the key does nothing. Only a click, or the keys after Control+Option+A, can answer it. If you
+nothing starts. While a safety question about your own request is on the screen, hold the key and say yes or no. The microphone is on only
+while you hold it, and hears nothing but the answer. A question of an AI assistant takes only a click or the keyboard. If you
 hold the key again within a minute, also over the answer, the conversation goes on. A request that was stopped or refused is
 forgotten. A short press, Stop Talking or the stop shortcut ends the conversation. With Gemini you can hold the key too, but each talk is a new conversation, and Google hears only silence after you let go.
 So that the key starts a talk quickly, the setup of the microphone and the speaker stays ready while the shortcut is on. The microphone itself is off until you press the key or click.
@@ -123,13 +124,22 @@ because a model once pressed buttons for a question about the tides.
 ## Open and close apps
 
 "Open Comfy Desktop" or "close Xcode" needs no AI model, so it is quick. Blood Drive always asks on the screen before it closes an app,
-because work that is not saved can be lost. Only a click answers a question: a sound or a spoken "yes" leaves it open,
-and other words end it. An app on the never-touch list is not used, but Settings opens, where you can allow it.
+because work that is not saved can be lost. A click, the keyboard, or "yes" while you hold the talk key answers a question. Without the key,
+a sound or a spoken "yes" leaves it open, and other words end it. An app on the never-touch list is not used, but Settings opens, where you can allow it.
+
+## Everyday commands
+
+"Go to gmail.com", "click Send", "scroll down", "show numbers", "click 12" and "type hello" need no AI model either. See
+[brain](../docs/brain.md#without-the-model). If you can see that it worked, there is only a short tap, which `mic-sounds` turns off. It
+speaks if something went wrong. "No, in Chrome" corrects the request before it, for a minute.
+
+The numbers are drawn over the window, let clicks through, and go after the next command, after 30 seconds, or when another app comes to
+the front.
 
 ## Anything else in an app
 
 "Write a note that says buy milk" starts `blood-drive ask --events` with your own words.
-It says "On it", and tells you once if a question waits on the screen. Only you can answer that question, there.
+It says "On it", and tells you once if a question waits on the screen. Only you can answer that question.
 The result is read out as it is, and the model does not get to act on it. A cough does not end a task, but words do,
 and so does the stop shortcut. Without the client `blood-drive`, it says that longer tasks are not installed.
 

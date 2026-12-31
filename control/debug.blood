@@ -1,0 +1,37 @@
+/// A log of everything that was heard, read and done, to find faults in a test copy. It never exists in a public build.
+namespace control
+
+/// False in Git. Only the script that builds a test copy turns it on while it builds, and package.sh refuses that for a public name.
+/// So no file, setting or variable can start this log in a released app.
+pub const DEBUG_LOG: bool = false
+pub const DEBUG_FILE: str = "debug.jsonl"
+
+@derive(std.Json)
+pub struct DebugLine {
+    /// Which program wrote it, and what about.
+    pub from: str
+    pub what: str
+    @std.Json(omit_empty) pub at: Option<str> = .None
+    /// The same for all lines of one sentence.
+    @std.Json(omit_empty) pub talk: Option<str> = .None
+    @std.Json(omit_empty) pub text: Option<str> = .None
+    @std.Json(omit_empty) pub request: Option<Request> = .None
+    @std.Json(omit_empty) pub reply: Option<Reply> = .None
+    @std.Json(omit_empty) pub notes: Option<Vec<str>> = .None
+}
+
+/// What is typed stays out, also what a field holds. Only its length is kept.
+pub fn DebugLine.clean(l: DebugLine) -> DebugLine {
+    let request: Option<Request> = if l.request is .Some(r) { .Some(Request { text: if r.text is .Some(t) { .Some("[${t.len()} bytes]") } else { .None }, ..r.clone() }) } else { .None }
+    let reply: Option<Reply> = if l.reply is .Some(r) {
+        let items: Option<Vec<Item>> = if r.controls is .Some(all) { .Some(all.map({ i => Item { value: if i.value is .Some(v) { .Some(if i.role == "AXCheckBox" || i.role == "AXRadioButton" { v.clone() } else { "[${v.len()} bytes]" }) } else { .None }, ..i.clone() } })) } else { .None }
+        .Some(Reply { controls: items, ..r.clone() })
+    } else { .None }
+    DebugLine { request: request, reply: reply, ..l.clone() }
+}
+
+/// Adds a line in `folder`. A log that fails stops nothing.
+pub fn debug_write(folder: str, line: DebugLine) needs { std.sys.Fs, std.sys.Clock } {
+    if !DEBUG_LOG { return }
+    try { usage.append_line(std.path.join(folder, DEBUG_FILE), std.json.encode<DebugLine>(DebugLine { at: .Some(std.time.format_rfc3339(std.sys.Clock.wall())), ..line.clean() }))? } catch { _ => {} }
+}

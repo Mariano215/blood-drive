@@ -8,7 +8,24 @@ const MAX_PROCESSES: u64 = 16384
 /// How long a new app may refuse before it counts, in nanoseconds.
 const REFUSAL_TIME: u64 = 3000000000
 
+/// LSLaunchURLSpec.
+/// Its pointers are plain numbers here.
+@repr(C) @derive(Copy)
+pub struct OpenSpec { app: u64, items: u64, extra: u64, flags: u32, mark: u64 }
+
+/// Every role that an app can have for an address.
+const ALL_ROLES: u32 = 0xFFFFFFFF
+/// How long a page may take after its browser is there, in nanoseconds. A slow one is no error.
+const PAGE_TIME: u64 = 5000000000
+
 pub shareable extern service Launch {
+    fn web_url(alloc: Option<std.ffi.Ptr<u8>>, text: [u8], encoding: u32, base: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "CFURLCreateWithBytes"
+    fn openers(url: std.ffi.Ptr<u8>, roles: u32) -> Option<std.ffi.Ptr<u8>> = "LSCopyApplicationURLsForURL"
+    fn default_opener(url: std.ffi.Ptr<u8>, roles: u32, error: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "LSCopyDefaultApplicationURLForURL"
+    fn open_with(mut spec: OpenSpec, opened: Option<std.ffi.Ptr<u8>>) -> i32 = "LSOpenFromURLSpec"
+    fn new_list(alloc: Option<std.ffi.Ptr<u8>>, size: i64, callbacks: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "CFArrayCreateMutable"
+    fn add(list: std.ffi.Ptr<u8>, value: std.ffi.Ptr<u8>) = "CFArrayAppendValue"
+
     fn url_new(alloc: Option<std.ffi.Ptr<u8>>, path: [u8], folder: u8) -> Option<std.ffi.Ptr<u8>> = "CFURLCreateFromFileSystemRepresentation"
     fn url_path(url: std.ffi.Ptr<u8>, absolute: u8, mut buf: [u8]) -> u8 = "CFURLGetFileSystemRepresentation"
     fn bundle_new(alloc: Option<std.ffi.Ptr<u8>>, url: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFBundleCreate"
@@ -83,6 +100,56 @@ pub fn open_app(bundle: str, program: str, ms: u64, going: () -> bool) -> i32
     let code = Launch.open_url(url, .None)
     if code != 0 { fail Error.Refused { code: code } }
     ready(program, ms, going)?
+}
+
+const ANY_PAGE: str = "https://example.com/"
+
+/// The folder of the browser that the user chose in macOS, or "".
+pub fn default_browser() -> str needs { Cf, Launch } {
+    let url = created(Launch.web_url(.None, std.bytes.of_str(ANY_PAGE), UTF8, .None))
+    defer Cf.release(url)
+    let .Some(app) = Launch.default_opener(url, ALL_ROLES, .None) else { return "" }
+    defer Cf.release(app)
+    path_of(app)
+}
+
+/// True if macOS lets the app in this folder open web addresses.
+pub fn is_browser(bundle: str) -> bool needs { Cf, Launch } {
+    let url = created(Launch.web_url(.None, std.bytes.of_str(ANY_PAGE), UTF8, .None))
+    defer Cf.release(url)
+    let .Some(apps) = Launch.openers(url, ALL_ROLES) else { return false }
+    defer Cf.release(apps)
+    for i in 0..Cf.array_count(apps) { if Cf.array_at(apps, i) is .Some(a) && path_of(a) == bundle { return true } }
+    false
+}
+
+/// Opens a web address in the browser in the folder `bundle`, and gives its process once it has a window. It waits for the page a
+/// little, but a page that loads slowly is no error.
+pub fn visit(bundle: str, program: str, address: str, ms: u64, going: () -> bool) -> i32
+    needs { Sys, AskSys, Launch, Code, std.tasks.Tasks } fails { Error } {
+    if !may_try() { fail .NotTrusted }
+    let app = created(Launch.url_new(.None, std.bytes.of_str(bundle), 1))
+    defer Cf.release(app)
+    let .Some(page) = Launch.web_url(.None, std.bytes.of_str(address), UTF8, .None) else { fail problem("not_possible", "macOS does not take that address.") }
+    defer Cf.release(page)
+    // Without callbacks, the list does not hold the page, and does not have to: the page is released after it.
+    let pages = created(Launch.new_list(.None, 1, .None))
+    defer Cf.release(pages)
+    Launch.add(pages, page)
+    if !going() { fail .Stopped }
+    let spec = OpenSpec { app: app.raw(), items: pages.raw(), extra: 0, flags: 1, mark: 0 }
+    let code = Launch.open_with(mut spec, .None)
+    if code != 0 { fail Error.Refused { code: code } }
+    let pid = ready(program, ms, going)?
+    let end = std.perf.now_ns() + PAGE_TIME
+    // The page from before can still be there for a moment.
+    for _i in 0..30 { pause(going)? }
+    while std.perf.now_ns() < end {
+        let there = try { page_ready(pid, going)? } catch { Error.NoWindow | Error.NoAnswer => false, e => fail e }
+        if there { break }
+        for _i in 0..5 { pause(going)? }
+    }
+    pid
 }
 
 /// The process of this user that runs `program`, or the same code in another folder.

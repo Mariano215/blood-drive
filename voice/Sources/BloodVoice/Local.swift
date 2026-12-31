@@ -143,6 +143,10 @@ final class LocalEngine: Engine {
     // Used on earQueue only.
     private var talking = false
     private var stretches = Stretches()
+    /// This stretch began while the user held the talk key over a question, so it can only be the answer to it.
+    private var isAnswer = false
+    /// This stretch began while the user held the talk key, so it is for the Mac and not for a person in the room.
+    private var withKey = false
     // Used on textQueue only.
     private var writing: Writing?
     /// Writes the same stretch with the sound of the one before it.
@@ -181,6 +185,11 @@ final class LocalEngine: Engine {
     /// The microphone is off for good, so nobody waits for the rest of a sentence.
     private var finishing = false
     private var hearing = false
+    private var keyIsDown = false
+    /// A press of the talk key began this talk. Set before `start`.
+    var keyStarted = false
+    /// The microphone went on again only for the answer to a question.
+    private var onlyAnswers = false
     /// Turns that are still turned into text or answered.
     private var working = 0
     private var closed = false
@@ -200,6 +209,7 @@ final class LocalEngine: Engine {
         // Its last answer can still run for a moment, and the first one here waits for that.
         answer = before?.lock.withLock { before?.answer }
         control.session = chat.session
+        chat.understands = { [weak control] in control?.understands($0, before: $1) ?? false }
     }
 
     func start() async throws {
@@ -236,6 +246,12 @@ final class LocalEngine: Engine {
         for _ in 0..<50 { listen([Float](repeating: 0, count: micRate / 50)) }
     }
 
+    /// The talk key went down or up. What the user says while they hold it can answer a question on the screen.
+    func holdKey(_ down: Bool) { lock.withLock { keyIsDown = down } }
+
+    /// The microphone of a talk that was over goes on again, for the answer to a question and nothing else.
+    func hearAnswer() { lock.withLock { finishing = false; onlyAnswers = true } }
+
     /// Forgets the conversation that this talk went on with.
     func startFresh() { chat.forgetAll() }
 
@@ -269,6 +285,8 @@ final class LocalEngine: Engine {
     /// Runs when the user makes a sound: silent at once, and no action goes on.
     /// The answer is only held, because this can be an "um" or a cough.
     private func heardSpeech() {
+        let asks = control.isAsking
+        (isAnswer, withKey) = lock.withLock { (keyIsDown && (asks || onlyAnswers), keyIsDown) }
         let hold = lock.withLock { () -> Bool in
             talk += 1
             hearing = true
@@ -278,7 +296,7 @@ final class LocalEngine: Engine {
             speaker.hold()
             return true
         }
-        if hold { control.stop() }
+        if hold, !isAnswer { control.stop() }
         mark("heard speech")
         talking = true
     }
@@ -334,7 +352,7 @@ final class LocalEngine: Engine {
     private func saysOnlyYes(_ text: String) -> Bool { control.isAsking && isOnlyConsent(text) }
 
     private func transcribe(_ samples: [Float], longer: [Float]? = nil, new: Bool = false) {
-        let talk = lock.withLock { self.talk }
+        let talk = lock.withLock { self.talk }, isAnswer = isAnswer
         textQueue.async { [self] in
             do {
                 if new {
@@ -345,7 +363,7 @@ final class LocalEngine: Engine {
                 }
                 _ = try self.longer?.add(new ? longer! : samples)
                 guard let all = try writing?.add(samples) else { return }
-                if isEcho(all) || saysOnlyYes(all) { goOn(talk) } else { interrupt(talk) }
+                if isAnswer || isEcho(all) || saysOnlyYes(all) { goOn(talk) } else { interrupt(talk) }
             } catch { log("Speech to text failed: \(error)") }
         }
     }
@@ -358,6 +376,7 @@ final class LocalEngine: Engine {
         let ended = now()
         let holdUntil = done || last ? ended : ended + Self.unsurePause
         // Async on earQueue first, so the last samples of this call reach textQueue before the end.
+        let isAnswer = isAnswer, withKey = withKey
         earQueue.async { [self] in textQueue.async { [self] in
             defer { lock.withLock { working -= 1 } }
             do {
@@ -370,12 +389,25 @@ final class LocalEngine: Engine {
                     return goOn(talk)
                 }
                 if isEcho(text) {
+                    DebugLog.write("own voice", ["text": text])
                     log("(my own voice)")
                     lock.withLock { echoes = true }
                     return goOn(talk)
                 }
+                if isAnswer {
+                    DebugLog.write("answer to a question", ["text": text])
+                    if let yes = spokenAnswer(text), control.isAsking {
+                        log("You, to the question: \(yes ? "yes" : "no")")
+                        control.answer(yes)
+                    } else {
+                        // The question stays, so the user sees that this was no answer.
+                        log("(no answer to the question: \(text))")
+                    }
+                    onHeard(text)
+                    return goOn(talk)
+                }
                 if saysOnlyYes(text) {
-                    log("(only a click can answer the question on the screen)")
+                    log("(to answer the question on the screen, click there, or hold the talk key)")
                     return goOn(talk)
                 }
                 lock.withLock {
@@ -395,6 +427,7 @@ final class LocalEngine: Engine {
                     unanswered = goesOn ? unanswered + " " + text : text
                     let all = unanswered
                     log("You: \(all)")
+                    DebugLog.heard(all, ended: ended)
                     onHeard(all)
                     working += 1
                     answer = Task(priority: .userInitiated) {
@@ -402,7 +435,7 @@ final class LocalEngine: Engine {
                         await old?.value
                         if first { self.chat.forgetUndone() }
                         if goesOn { self.chat.forgetLastTurn() }
-                        await self.speak(all, turn: mine, ended: ended, holdUntil: holdUntil)
+                        await self.speak(all, loose: withKey || self.keyStarted && beginsAsCommand(all), turn: mine, ended: ended, holdUntil: holdUntil)
                     }
                 }
             } catch {
@@ -412,7 +445,7 @@ final class LocalEngine: Engine {
         } }
     }
 
-    private func speak(_ text: String, turn mine: Int, ended: Double, holdUntil: Double) async {
+    private func speak(_ text: String, loose: Bool, turn mine: Int, ended: Double, holdUntil: Double) async {
         let current = { [self] in lock.withLock { turn == mine } }
         let (pieces, feed) = AsyncStream<String>.makeStream()
         // Speaking runs beside the model, so the first piece plays while the model still writes.
@@ -422,7 +455,13 @@ final class LocalEngine: Engine {
                 mark("piece ready")
                 // This is not the answer yet, so what the user says next still belongs to the same request.
                 let waits = piece == Self.loadingText
+                if piece == quietly {
+                    pause(until: holdUntil)
+                    if whenClear(mine, { unanswered = ""; if settings.micSounds { speaker.play(Chime.done) } }) { log("(done)") }
+                    continue
+                }
                 log("Blood Drive: \(piece)")
+                DebugLog.write("spoken", ["text": piece, "after_ms": Int((now() - ended) * 1000)])
                 lock.withLock { said = speaker.playing(within: 3) ? said + " " + piece : piece }
                 try await voice.speak(piece) { sound in
                     pause(until: holdUntil)
@@ -449,9 +488,10 @@ final class LocalEngine: Engine {
         defer { patience.cancel() }
         var clauses = Clauses()
         do {
-            let meant = try await chat.reply(to: text, say: { clauses.add($0).forEach { feed.yield($0) } }, act: { [self] tool, arguments, said in
+            let meant = try await chat.reply(to: text, loose: loose, say: { clauses.add($0).forEach { feed.yield($0) } }, act: { [self] tool, arguments, said in
                 pause(until: holdUntil)
                 let go = whenClear(mine) { unanswered = "" }
+                DebugLog.write("action", ["tool": tool, "said": said, "after_ms": Int((now() - ended) * 1000), "ran": go])
                 return go ? runTool(tool, arguments, said: said, control: control, say: { feed.yield($0) }) : "stopped before it ran"
             })
             if let last = clauses.finish() { feed.yield(last) }
@@ -462,6 +502,7 @@ final class LocalEngine: Engine {
                     unanswered = ""
                     chat.forgetLastTurn()
                     log("(not for me)")
+                    DebugLog.write("skipped", [:])
                 }
             }
         } catch {

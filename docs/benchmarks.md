@@ -1,10 +1,84 @@
 # Benchmarks
 
-There are four measurements: the background app, what the app check and the records add to it, how well AI
-models follow requests, and, older, single runs.
+There are five measurements: everyday phrases, the background app, what the app check and the records add to it,
+how well AI models follow requests, and, older, single runs.
 
 The commits named here are from before the public release and are not in the public repository. So a
 comparison with an old version can't be repeated from it, but the current version can be timed.
+
+## Everyday phrases, and a model that sees
+
+Measured on December 31, 2026, on a Mac Studio with an M5 Max and 128 GB, with a version between 0.5.0 and 0.6.0.
+
+Two ways got the same 38 phrases, such as "cheapest first" and "turn my camera off". The names way is in Blood
+Drive: gemma4:e4b-mlx gets the names in the window as text. The picture way was only a test: the vision model
+offstage-macos-agent-9b-mlx-8bit gets a picture of the window and answers with a point.
+
+| | Names and Gemma | Picture and vision model |
+|---|---|---|
+| 38 phrases, right | 29 | 33 |
+| Clicked where nothing should be clicked | 0 | 3 |
+| 32 items called by their plain name, right | not measured | 32 |
+| 27 icons without a name, right | can't see them | 26 |
+| Median | 0.5 s | 1.44 s |
+| Slowest | 3.2 s | 1.68 s |
+| Memory | 9.3 GB | 10 GB |
+
+- The phrases were new: no rule and no prompt was changed for them before this run. They are used up now.
+- The windows are made-up web pages, 1440 x 900, drawn by us. Real pages are more crowded.
+- The time of the names way is the whole request. The time of the picture way is only the call to the model.
+- The picture way can only point. "Right" for text means that it found the field.
+- We counted one phrase of the names way as right by eye, which the script had missed. A second run of it with
+  the same input gave 26 by the script, instead of 28. So a difference of two says nothing.
+- With both models working at the same moment, the medians were 0.8 s and 1.7 s.
+- The 177 common commands were collected from the documentation of other voice programs. 165 of them need no model.
+  This was checked with the rules alone, not in real apps.
+
+### The same model on two Macs
+
+`tools/speed-test.py` sends the same 38 requests to Gemma without the app, so it leaves out hearing, reading the
+window, pressing and Blood Drive's own rules. Two runs in a row on each Mac, on power, with other apps open.
+
+| | M5 Max, 128 GB | M2 Pro, 32 GB |
+|---|---|---|
+| Pick one thing, median | 0.37 and 0.37 s | 0.69 and 0.72 s |
+| 90th percentile | 0.74 and 0.61 s | 1.68 and 1.30 s |
+| Slowest | 0.88 and 0.82 s | 1.76 and 1.76 s |
+| Right by the model alone | 28 and 29 of 38 | 28 and 30 of 38 |
+| First request, with loading | 1.5 and 1.6 s | 6.3 and 4.3 s |
+| Writing speed | 92 tokens a second | 47 and 49 tokens a second |
+| Ollama | 0.40.26 | 0.40.22 |
+
+- Both had macOS 27.3.1 and the same model file, 5a08735df03c.
+- The first request is a reload, not the first start of the day. macOS may still have had the file in memory. Another
+  script measured 12.7 s on the M5 Max an hour before.
+- The test also asks for one planning step, five times. Its median is not shown here, because the same prompt
+  comes five times and Ollama can reuse its work.
+
+### Two real tries
+
+On December 31, 2026, Mariano used a test copy in Safari and Gmail by voice, on the M5 Max. The time runs from the end
+of hearing to the end of the step. The text was there 15 to 58 ms after the end of speaking. "Works" means that
+macOS took the step, and Mariano confirmed scrolling, folders, the account and the buttons.
+
+| Step | Result | Time |
+|---|---|---|
+| Open Safari | worked | 1,012 ms |
+| Open Safari, heard as "opens safari" | pressed a wrong button in another app | 1,666 ms |
+| Open gmail.com | worked | 1,158 ms |
+| Choose the account | first went to a wrong tab, then worked | 101 and 92 ms |
+| Press Continue, with Gemma | worked | 1,197 ms |
+| Scroll, twice | worked | 33 and 33 ms |
+| Open a folder, twice | worked | 276 and 115 ms |
+| Open the first email, five times | failed | 569 to 6,385 ms |
+
+In a second try the same day, with a newer copy, the first and the second email opened, in 369 and 402 ms, and Mariano
+saw both. "Enter gmail.com" opened in Chrome although Safari was in front, and "go back" went to Chrome once too. After
+that, each command had to name Safari. Blood Drive had taken a thin Chrome window for the one in front.
+
+### Where the numbers are
+
+- The numbers of the charts are in [measurements.json](measurements.json). `python3 tools/charts.py` draws them.
 
 ## The background app
 

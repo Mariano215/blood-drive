@@ -28,7 +28,9 @@ namespace fake_app
 const CALCULATOR: str = "/System/Applications/Calculator.app/Contents/MacOS/Calculator"
 
 /// Apps that brain_bench.py plays: name, process and program file. The names come from macOS.
-const REAL: [(str, i32, str); 4] = [
+const REAL: [(str, i32, str); 6] = [
+    ("Google Chrome", 8, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    ("Safari", 9, "/Applications/Safari.app/Contents/MacOS/Safari"),
     ("TextEdit", 4, "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"),
     ("Finder", 5, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"),
     ("System Settings", 6, "/System/Applications/System Settings.app/Contents/MacOS/System Settings"),
@@ -61,9 +63,14 @@ layer Fake(log: str, count: u64, apps: str, screen: str, folder: str): control.A
             .Choose { .. } => "choose:$name",
             .Submit { .. } => "submit:$name",
             .Set { on, .. } => "set:$name:$on",
-            .Open { .. } | .Close { .. } => "never",
+            .Select { .. } => "select:$name",
+            .Hit { number, .. } => "hit:$number:$name",
+            .Keys { .. } => "keys:$name",
+            .Insert { .. } => "insert:$name",
+            .Open { .. } | .Close { .. } | .Visit { .. } => "never",
         })?
         next_program(log)
+        if !change(screen, act)? { fail control.Fault { code: "changed", message: "Another field got the keyboard, so the rest was not typed." } }
         next_screen(screen, log)
         true
     }
@@ -85,6 +92,7 @@ layer Fake(log: str, count: u64, apps: str, screen: str, folder: str): control.A
             for r in REAL { if std.text.eq_fold(name, r.0) { return control.App { bundle: r.2.split("/Contents/")[0].clone(), program: r.2.clone() } } }
         }
         let bundle = control.find_bundle(name, control.with_inner(["$apps/Applications", "$apps/Applications/Utilities", "$apps/linked"]), control.added_apps(folder))?
+        for r in REAL { if r.0 == name { return control.App { bundle: move bundle, program: r.2.clone() } } }
         let program = if std.text.eq_fold(name, "Calculator") { CALCULATOR } else { match name {
             "Nameless" => "",
             "Asker" => "/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter",
@@ -106,6 +114,11 @@ layer Fake(log: str, count: u64, apps: str, screen: str, folder: str): control.A
         }
         fail control.Fault { code: "timeout", message: "It did not appear in time." }
     }
+    fn mac(name: str, ticket: control.Ticket) -> str fails { control.Fault } {
+        if ticket.stopped() { fail control.stopped_fault() }
+        add(log, "mac:$name")?
+        "Done: $name."
+    }
     /// Only Calculator and the apps in REAL run. "Fake" is process 1 and never quits.
     fn running(app: control.App) -> Option<i32> {
         if app.program == CALCULATOR { return .Some(2) }
@@ -118,7 +131,28 @@ layer Fake(log: str, count: u64, apps: str, screen: str, folder: str): control.A
         next_screen(screen, log)
         if pid == 1 { fail fault("fault still_open") }
     }
-    fn front() -> i32 fails { control.Fault } { add("$log.looks", "front")?; 1 }
+    fn front() -> i32 fails { control.Fault } { add("$log.looks", "front")?
+        // With a screen, no app is in front until a test says so.
+        if !screen.is_empty() && !(std.sys.Fs.exists("$log.front") ?? false) { fail fault("fault no_app") }
+        (std.num.parse_u64(std.text.trim(std.sys.Fs.read_text("$log.front") ?? "1")) ?? 1).to_i32()
+    }
+    fn default_browser() -> control.App fails { control.Fault } { control.App { bundle: "/Applications/Safari.app", program: "/Applications/Safari.app/Contents/MacOS/Safari" } }
+    fn is_browser(bundle: str) -> bool { bundle.ends_with("/Safari.app") || bundle.ends_with("/Google Chrome.app") }
+    fn visit(app: control.App, url: str, _ms: u64, ticket: control.Ticket) -> i32 fails { control.Fault } {
+        if ticket.stopped() { fail control.stopped_fault() }
+        add(log, "visit:${app.bundle.replace(apps, "")}:$url")?
+        next_program(log)
+        next_screen(screen, log)
+        for r in REAL { if app.program == r.2 { return r.1 } }
+        1
+    }
+    fn marks(_pid: i32, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
+        add("$log.looks", "marks")?
+        if ticket.stopped() { fail control.stopped_fault() }
+        if !screen.is_empty() { return numbered(read_screen(screen)?.items) }
+        next_program(log)
+        numbered([control.Item.new(0, "AXButton", "control 0")])
+    }
     fn list(_pid: Option<i32>, ticket: control.Ticket) -> Vec<control.Item> fails { control.Fault } {
         add("$log.looks", "list")?
         if !screen.is_empty() {
@@ -130,7 +164,7 @@ layer Fake(log: str, count: u64, apps: str, screen: str, folder: str): control.A
         for i in 0..count {
             if ticket.stopped() { fail control.stopped_fault() }
             pause(2)
-            out.push(control.Item { depth: i, role: "AXButton", name: "control $i", target: .None, value: .None, search: .None })
+            out.push(control.Item.new(i, "AXButton", "control $i"))
         }
         next_program(log)
         out
@@ -140,11 +174,75 @@ layer Fake(log: str, count: u64, apps: str, screen: str, folder: str): control.A
     }
 }
 
+/// The real app does this by role, too. Places are made up.
+fn numbered(items: Vec<control.Item>) -> Vec<control.Item> {
+    let out: Vec<control.Item> = []
+    for i in items {
+        if !i.presses() && !"AXRow,AXTextField,AXTextArea,AXComboBox,AXCheckBox,AXRadioButton".split(",").contains(i.role) { continue }
+        let n = out.len() + 1
+        out.push(control.Item { number: .Some(n), place: .Some(control.Place { x: 10.0, y: 20.0 * n.to_f64(), width: 50.0, height: 18.0 }), box: i.box, focused: i.focused, value: if "AXTextField,AXTextArea,AXComboBox".split(",").contains(i.role) { i.value.clone() } else { .None }, ..control.Item.new(0, i.role, i.target ?? i.name) })
+    }
+    out
+}
+
 fn next_program(log: str) needs { std.sys.Fs } { std.sys.Fs.rename("$log.next", "$log.program") ?? () }
 
 
 @derive(std.Json)
-struct Screen { items: Vec<control.Item>, menus: Vec<control.Item>, fault: Option<str> }
+struct Screen {
+    items: Vec<control.Item>, menus: Vec<control.Item>, fault: Option<str>
+    /// True for a window that keeps what is typed, as a new message in Gmail does. `all` is true after Command A.
+    live: Option<bool>, all: Option<bool>
+    /// What the page shows in place of the To field when the cursor leaves it.
+    shows: Option<str>
+    /// After so many letters, another field gets the keyboard.
+    cuts: Option<u64>
+}
+
+/// What an action changes in a live window. False if the typing was cut off.
+fn change(file: str, act: control.Act) -> bool needs { std.sys.Fs } fails { control.Fault } {
+    if file.is_empty() { return true }
+    let s = read_screen(file)?
+    if !(s.live ?? false) { return true }
+    let to = "To recipients"
+    let done = true
+    let at: Option<u64> = .None
+    for i in 0..s.items.len() { if s.items[i].focused ?? false { at = .Some(i) } }
+    match act {
+        .Hit { name, .. } => {
+            let field: Option<u64> = .None
+            for i in 0..s.items.len() { if s.items[i].name == name && "AXTextField,AXTextArea,AXComboBox".split(",").contains(s.items[i].role) { field = .Some(i) } }
+            if field is .Some(f) {
+                if at is .Some(i) { s.items[i].focused = .None }
+                s.items[f].focused = .Some(true)
+                if at is .Some(i) && i != f && s.items[i].name == to && (s.items[i].value ?? "").contains("@") {
+                    s.items[i] = control.Item { box: .Some(true), ..control.Item.new(1, "AXStaticText", s.shows ?? s.items[i].value ?? "") }
+                }
+            }
+        }
+        .Insert { text } => if at is .Some(i) {
+            let old = if s.all ?? false { "" } else { s.items[i].value ?? "" }
+            if s.cuts is .Some(n) && n < text.len() { s.items[i].value = .Some("$old${text[0..n]}"); done = false } else {
+                // The cursor is before the signature.
+                let end = old.split("\n\n--\n")
+                s.items[i].value = .Some(if end.len() == 2 { "${end[0]}$text\n\n--\n${end[1]}" } else { "$old$text" })
+            }
+            s.all = .None
+        }
+        .Keys { .. } => match name_of(act) {
+            "command+a" => s.all = .Some(true),
+            "delete" => { if at is .Some(i) && (s.all ?? false) { s.items[i].value = .None }; s.all = .None }
+            "shift+tab" => if at is .Some(i) && s.items[i].name == "Subject" {
+                s.items[i].focused = .None
+                for j in 0..i { if s.items[j].role == "AXStaticText" && s.items[j].name == (s.shows ?? "") { s.items[j] = control.Item { box: .Some(true), focused: .Some(true), value: .Some("robin205@gmail.com"), ..control.Item.new(1, "AXComboBox", to) } } }
+            },
+            _ => {}
+        },
+        _ => {}
+    }
+    try { std.sys.write_text(file, std.json.encode<Screen>(s))? } catch { std.sys.IoError { .. } => fail control.Fault { code: "log", message: "No screen." } }
+    done
+}
 
 fn read_screen(file: str) -> Screen needs { std.sys.Fs } fails { control.Fault } {
     try { std.json.decode<Screen>(std.sys.Fs.read_text(file)?)? } catch { _ => fail control.Fault { code: "no_window", message: "That app has no window, or the screen is locked." } }
@@ -177,6 +275,7 @@ layer FakeQuestion(log: str, answer: str, app_answer: str, helper: str): control
     fn running_code(_pid: i32) -> str { std.sys.Fs.read_text("$log.running-code") ?? "" }
     fn file_code(_program: str) -> str { std.sys.Fs.read_text("$log.file-code") ?? "" }
     fn copies(_id: str) -> Vec<str> { let all = std.sys.Fs.read_text("$log.copies") ?? ""; if all.is_empty() { [] } else { all.split("|") } }
+    fn is_voice(_fd: i32, _child: bool) -> bool { !(std.sys.Fs.exists("$log.no-voice") ?? false) }
     fn ask(question: str, detail: str, ticket: control.Ticket) -> bool {
         add("$log.questions", "$question $detail") ?? ()
         if !helper.is_empty() { return control.ask_in(helper, question, detail, ticket) == .Yes }
@@ -194,7 +293,7 @@ layer FakeQuestion(log: str, answer: str, app_answer: str, helper: str): control
 }
 
 fn name_of(act: control.Act) -> str {
-    match act { .Press { name, .. } | .Set { name, .. } => name.clone(), .Type { field, .. } | .Submit { field, .. } => field.clone(), .Choose { path } => std.text.join(path, ">"), .Open { app } | .Close { app } => app.clone() }
+    match act { .Press { name, .. } | .Set { name, .. } | .Select { name, .. } | .Hit { name, .. } => name.clone(), .Keys { keys, .. } => std.text.join(keys, "+"), .Insert { text } => text.clone(), .Visit { url, .. } => url.clone(), .Type { field, .. } | .Submit { field, .. } => field.clone(), .Choose { path } => std.text.join(path, ">"), .Open { app } | .Close { app } => app.clone() }
 }
 
 fn moves(log: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text(log) ?? "").split("moved").len() }

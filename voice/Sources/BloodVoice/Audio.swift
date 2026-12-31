@@ -41,6 +41,10 @@ final class LiveAudio: Speaker {
     // Starts and stops go one after another here, never on `queue`, because the microphone's thread can wait for `queue`.
     private let control = DispatchQueue(label: "audio control", qos: .userInitiated)
     private var stopped = false
+    /// The user still holds the key for an answer. Under `lock`.
+    private var wantsAnswer = false
+    /// The player belongs to no engine for a moment, so sound is dropped. Used on queue only.
+    private var moves = false
     /// Nobody waits for this start any more. Not on `control`, because a start that is under way keeps that busy.
     private var givenUp = false
     private var observer: NSObjectProtocol?
@@ -214,6 +218,7 @@ final class LiveAudio: Speaker {
         if !engine.isRunning { try engine.start() }
         let ready = {
             self.toSpeaker = converter
+            self.moves = false
             if !self.holding { self.node.play() }
         }
         locked ? ready() : queue.sync(execute: ready)
@@ -231,9 +236,50 @@ final class LiveAudio: Speaker {
         letGoOfMicrophone()
     }
 
+    /// Call it at once when the key goes down, so that `endAnswer` counts also before the microphone is on.
+    func expectAnswer() { lock.withLock { wantsAnswer = true } }
+    /// The key went up. No sound counts any more, and the microphone goes off as soon as macOS allows it.
+    func endAnswer() {
+        lock.withLock { wantsAnswer = false }
+        DispatchQueue.global(qos: .userInitiated).async { [self] in stopHearing() }
+    }
+
+    /// The microphone goes on again after `stopHearing`, on a new engine. Returns false if the key went up before that.
+    func hearAnswer(_ hear: @escaping ([Float]) -> Void) throws -> Bool {
+        try control.sync {
+            let wanted = { [self] in lock.withLock { wantsAnswer } }
+            guard !stopped, heard == nil, wanted() else { return false }
+            flush()
+            let new = { [self] in
+                if let observer { NotificationCenter.default.removeObserver(observer) }
+                queue.sync {
+                    moves = true
+                    engine.stop()
+                    ([node, chime] + (pace.map { [$0] } ?? [])).filter { $0.engine != nil }.forEach(engine.detach)
+                }
+                (engine, tapped) = (makeEngine(), false)
+            }
+            new()
+            heard = { if wanted() { hear($0) } }
+            do {
+                try startMicrophone()
+                try connectSpeaker()
+            } catch {
+                // The user can still click, and hears the rest.
+                heard = nil
+                new()
+                watch()
+                try connectSpeaker()
+                throw error
+            }
+            return wanted()
+        }
+    }
+
     func letGoOfMicrophone() {
         control.async { [self] in
-            guard !stopped else { return }
+            // It can be on again for an answer.
+            guard !stopped, heard == nil else { return }
             // Nothing is queued or played meanwhile, because the player belongs to no engine for a moment.
             let isDone = queue.sync { () -> Bool in
                 guard waiting == 0 else { return false }
@@ -322,7 +368,7 @@ final class LiveAudio: Speaker {
         buffer.floatChannelData![0].update(from: samples, count: samples.count)
         let loud = samples.contains { abs($0) > 0.01 }
         queue.async { [self] in
-            guard let out = convert(buffer, with: toSpeaker) else { return }
+            guard !moves, let out = convert(buffer, with: toSpeaker) else { return }
             waiting += 1
             let mine = flushes
             let played = talking.queued(loud: loud)
@@ -337,9 +383,11 @@ final class LiveAudio: Speaker {
         queue.sync {
             flushes += 1
             waiting = 0
-            node.stop()
-            pace?.reset()
-            if !holding, engine.isRunning { node.play() }
+            if !moves {
+                node.stop()
+                pace?.reset()
+                if !holding, engine.isRunning { node.play() }
+            }
             talking.flushed()
         }
     }
@@ -370,8 +418,8 @@ final class LiveAudio: Speaker {
 
     func playing(within seconds: Double) -> Bool { talking.playing(within: seconds) }
     func quietTime() -> Double { talking.quietTime() }
-    func hold() { queue.sync { holding = true; node.pause(); talking.hold(true) } }
-    func release() { queue.sync { holding = false; if engine.isRunning { node.play() }; talking.hold(false) } }
+    func hold() { queue.sync { holding = true; if !moves { node.pause() }; talking.hold(true) } }
+    func release() { queue.sync { holding = false; if !moves, engine.isRunning { node.play() }; talking.hold(false) } }
 
     func stop() {
         control.sync {

@@ -5,6 +5,30 @@ enum TaskEnd: Equatable {
     case done(String)
     case failed(String)
     case stopped
+    /// The words have nothing to do with the window in front. Nothing was done.
+    case talk
+}
+
+/// A request with what the client can't know: the request before it, and the numbers on the screen.
+struct Heard {
+    let request: String, before: String
+    var marks: [[String: Any]]
+    /// True if a model can have changed the words. A lost "not" must not count as a Yes.
+    var reworded = false
+    /// The user speaks to the Mac for sure, so words without a name can mean something in the window in front.
+    var loose = false
+    /// The requests of the last minutes in the user's own words, the oldest first.
+    var history: [String] = []
+    /// The client takes JSON, see docs/protocol.md.
+    var line: Data {
+        // The client refuses longer ones as wrong.
+        let before = before.utf8.count > 1000 ? "" : before
+        var all: [String: Any] = ["request": request, "before": before, "marks": marks]
+        if reworded { all["reworded"] = true }
+        if loose { all["loose"] = true }
+        if loose || !history.isEmpty { all["history"] = history.map { String($0.prefix(200)) } }
+        return (try? JSONSerialization.data(withJSONObject: all, options: .sortedKeys)) ?? Data()
+    }
 }
 
 /// Runs `blood-drive ask --events`, which plans and does the steps. Its safety question stays on the screen,
@@ -35,12 +59,33 @@ final class TaskRunner {
 
     var isRunning: Bool { lock.withLock { process != nil } }
 
-    /// Waits for the end. `waiting` is called each time a question to the user opens, and `goesOn` at the next step.
+    /// Asks the client if it can do this without a model. It takes some hundredths of a second and does nothing.
+    func understands(_ heard: Heard) -> Bool {
+        let process = Process(), input = Pipe()
+        process.executableURL = client
+        process.arguments = ["understands", "--heard", "-"]
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        do { try process.run() } catch { return false }
+        try? input.fileHandleForWriting.write(contentsOf: heard.line)
+        try? input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        return process.terminationReason == .exit && process.terminationStatus == 0
+    }
+
     func run(_ request: String, waiting: () -> Void, goesOn: () -> Void = {}) -> TaskEnd {
+        run(Heard(request: request, before: "", marks: []), waiting: waiting, goesOn: goesOn)
+    }
+
+    /// Waits for the end. `waiting` is called each time a question to the user opens, and `goesOn` at the next step.
+    func run(_ heard: Heard, waiting: () -> Void, goesOn: () -> Void = {}) -> TaskEnd {
         let process = Process(), input = Pipe(), output = Pipe(), errors = Pipe()
         process.executableURL = client
         // The request goes over the input, because other programs can see the arguments.
-        process.arguments = ["ask", "--events", "-"]
+        process.arguments = ["ask", "--events", "--heard", "-"]
+        if DebugLog.on { process.environment = ProcessInfo.processInfo.environment.merging(["BLOOD_DRIVE_TALK": DebugLog.talk]) { $1 } }
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
@@ -53,13 +98,13 @@ final class TaskRunner {
         }
         guard let before else { return .failed("The task could not start.") }
         defer { lock.withLock { self.process = nil } }
-        try? input.fileHandleForWriting.write(contentsOf: Data(request.utf8))
+        try? input.fileHandleForWriting.write(contentsOf: heard.line)
         try? input.fileHandleForWriting.close()
         // Read beside the events, or a full pipe would block the client.
         let problems = DispatchQueue(label: "task.errors")
         var problem = Data()
         problems.async { problem = errors.fileHandleForReading.readDataToEndOfFile() }
-        var end: TaskEnd?, buffer = Data()
+        var end: TaskEnd?, talk = false, buffer = Data()
         while case let data = output.fileHandleForReading.availableData, !data.isEmpty {
             buffer.append(data)
             while let newline = buffer.firstIndex(of: 10) {
@@ -70,8 +115,10 @@ final class TaskRunner {
                 switch event["event"] as? String {
                 case "step": log("  \(event["action"] ?? "no action")\(event["message"].map { ": \($0)" } ?? "")")
                 case "waiting": waiting()
+                case "marks": Marks.shared.set(event["marks"] as? [[String: Any]] ?? [], of: event["pid"] as? Int)
                 case "done": end = .done(event["answer"] as? String ?? "")
-                case "failed": end = .failed(event["message"] as? String ?? "")
+                case "talk": talk = true
+                case "failed": end = talk ? .talk : .failed(event["message"] as? String ?? "")
                 case "stopped": end = .stopped
                 default: break
                 }
@@ -132,6 +179,23 @@ func isCommand(_ text: String) -> Bool {
     return !tookItBack(text) && taskVerbs.union(closeWords).contains(first)
 }
 
+/// If the sentence can only be about what is on the screen, so that no model has to decide that, and no app must be named.
+/// "Choose a name for my dog" is talk, so these words need "the" or "my" behind them.
+func pointsAtScreen(_ text: String) -> Bool {
+    let words = afterPolite(text).joined(separator: " ")
+    return !tookItBack(text) && words.contains(#/^((click|tap|select|scroll) \w|(log|sign) (me )?in (as|with) \w|(choose|pick|press|use) (the|my|this|that) )/#)
+}
+
+/// In an open talk the microphone hears the room too. So only a sentence that begins as a command may be a guess there.
+func beginsAsCommand(_ text: String) -> Bool { isCommand(text) || pointsAtScreen(text) || asksForPage(text) }
+
+/// "Go to gmail" and "open the website": the user wants a web page. The chat model can't open one, and only says so.
+func asksForPage(_ text: String) -> Bool {
+    let words = plain(withoutFiller(text))
+    return words.contains(#/^((please|can|could|would|you|hey|okay|ok|now|no|just|blood|drive|safari|chrome) )*(in( \w+){1,3} )?(go to|goto|navigate to|browse to|visit|open|load|take me to|enter|type)\b/#)
+        && words.contains(#/(\b(dot|com|org|net|edu|gov|www|url|website|websites|webpage|web (site|page|address))\b|\wcom\b)/#)
+}
+
 /// The words without "please", "can you" or "I want you to" before them.
 private func afterPolite(_ text: String) -> [String] {
     let wish = #/^((hey|ok|okay|so|now|please|blood drive) )*(i|id) (want|need|would like|like)( you)? to /#
@@ -144,7 +208,7 @@ func asksForTask(_ text: String, installed: [String]) -> Bool {
     let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     // "Tell Bob that I am late" is a message. "Tell me a joke" is not.
     let tells = zip(words, words.dropFirst()).contains { $0 == "tell" && $1 != "me" }
-    guard tells || words.contains(where: taskVerbs.contains) else { return false }
+    guard tells || words.contains(where: taskVerbs.contains) || asksForPage(text) else { return false }
     // "How do I write a letter" is a question. "What is 5 times 8, use Calculator" is not only that.
     let asks: Set = ["how", "what", "why", "who", "when", "where", "which", "is", "are", "does", "do", "did", "should"]
     guard let first = words.first(where: { !["so", "um", "uh", "like", "and", "okay", "ok", "hey", "blood", "drive"].contains($0) }),
@@ -170,8 +234,12 @@ func spoken(_ end: TaskEnd) -> String {
     case .done(let answer): answer.isEmpty ? "Done." : String(answer.prefix(400))
     case .failed(let why): "That did not work. " + String(why.prefix(200))
     case .stopped: "stopped"
+    case .talk: notForTheWindow
     }
 }
+
+/// The result of a loose request that is no command. Then it goes to the chat model.
+let notForTheWindow = "\u{6}"
 
 /// How speech to text writes "close" and "quit" when they are the first word. A close always asks the user first.
 private let closeWords: Set = ["close", "closed", "closes", "closing", "clothes", "quit", "quits", "quint", "quent", "quid", "exit", "shut", "kill", "terminate"]
@@ -195,6 +263,9 @@ private func verbAndName(_ text: String) -> (tool: String, name: [String], whole
 /// A sentence that only asks to open or close one installed app. It needs no model, so it is faster and can't be misread.
 /// Nil for anything else, also if a word is left over.
 func directRequest(_ text: String, installed: () -> [String], others: [String: String] = Apps.others()) -> (tool: String, app: String)? {
+    // "OK Safari" and nothing else. Not "okay, music", which people also say to each other.
+    let said = plain(withoutFiller(text)).split(separator: " ").map(String.init), name = said.dropFirst().joined()
+    if ["ok", "okay"].contains(said.first), !name.isEmpty, !everydayNames.contains(name), let app = Apps.whole(name, installed()) { return ("open_app", app) }
     guard let asked = verbAndName(text), !nearQuit.contains(plain(withoutFiller(text)).prefix { $0 != " " }.description) else { return nil }
     let apps = installed()
     guard let app = apps.first(where: { plain($0).replacingOccurrences(of: " ", with: "") == asked.whole }) ?? Apps.named(asked.name, apps, others: others)
@@ -246,7 +317,17 @@ func openOrClose(_ text: String) -> String? {
     return ["open", "launch"].contains(verb) ? "open_app" : closeWords.contains(verb) ? "close_app" : nil
 }
 
-/// Words that agree to a question. They are no new request, and no answer either: only a click is one.
+/// The answer to a question on the screen, if the whole sentence is one. Anything else is no answer, so "yes but use Mail" changes nothing.
+func spokenAnswer(_ text: String) -> Bool? {
+    var words = plain(withoutFiller(text)).split(separator: " ").map(String.init)
+    while let last = words.last, words.count > 1, ["please", "thanks"].contains(last) { words.removeLast() }
+    let yes: Set = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "allow", "allow it", "do it", "go ahead", "yes do it", "yes go ahead", "yes allow it", "yes yes", "yes sure", "okay yes", "ok yes", "yeah sure", "okay do it", "ok do it"]
+    let no: Set = ["no", "nope", "nah", "dont", "do not", "no dont", "dont do it", "do not do it", "no dont do it", "no do not", "cancel", "no cancel", "stop", "no stop", "no no", "no thanks", "no thank you"]
+    let all = words.joined(separator: " ")
+    return yes.contains(all) ? true : no.contains(all) ? false : nil
+}
+
+/// Words that agree to a question. Without the talk key they are no answer, see `spokenAnswer`, and they are no new request either.
 func isOnlyConsent(_ text: String) -> Bool {
     let yes: Set = ["yes", "yeah", "yep", "ok", "okay", "sure", "allow", "it", "please", "do", "go", "ahead", "that", "is", "fine"]
     return plain(withoutFiller(text)).split(separator: " ").allSatisfy { yes.contains(String($0)) }
