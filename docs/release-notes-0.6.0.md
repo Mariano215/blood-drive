@@ -1,6 +1,6 @@
 # Blood Drive 0.6.0
 
-You can now do everyday things in any app by voice, without waiting for the AI model and with far fewer questions.
+You can now do everyday things by voice in the app in front, without waiting for the AI model and with far fewer questions. We tried this mostly in Safari and Gmail.
 
 ## Install or update
 
@@ -39,9 +39,15 @@ It needs an Apple silicon Mac with macOS 15 or later. Picking things without the
 
 ## What we tried, and what we did not
 
-- **By voice, with test copies, in Safari and Gmail on two Macs with macOS 27.3.1:** opening gmail.com and opening the first and second email. On one of them also: choosing an account, Continue, scrolling, folders, and a spoken "yes" to a question of Blood Drive.
+- **By voice, with test copies, in Safari and Gmail on one Mac with macOS 27.3.1:** opening gmail.com, opening the first and second email, choosing an account, Continue, scrolling, folders, and a spoken "yes" to a question of Blood Drive.
 - **By voice, twice, writing an email in Gmail in Safari:** the first mail went out without its message, and Blood Drive said that the message was there. After a fix, the second mail arrived with the right subject and message. The address was heard wrong that time ("two one five" as "two and five", and "Gmail" as "email") and was corrected by hand.
 - **In the second try,** a click by its number on the screen worked too. But Blood Drive twice said that it would do something and did nothing. That is fixed, but only tested automatically since then.
-- **Only in automatic tests:** correcting an address by voice, "OK Safari" to open an app, "close email" to go back to the list, windows side by side, sound, music, brightness, the lock, and screenshots.
+- **Only in automatic tests, or not noted in our tries:**
+  - Windows: left, right, maximize, side by side, "switch back".
+  - Sound, music, brightness, the lock, screenshots, and questions such as "what time is it".
+  - Writing: "delete the last word", "delete this line", "new paragraph", "make it bold", "undo that", "type hello".
+  - "New tab", "select the second row", "show numbers", and "no, in Chrome" as a correction. "Go back" was sent once, but we did not check the page after it.
+  - Email: changing the subject, correcting an address by voice, and not sending a mail that is empty or shows nobody who gets it.
+  - "OK Safari" to open an app, and "close email" to go back to the list.
 
 **Not tested yet:** Gmail in Chrome for writing an email, other mail apps, the signed 0.6.0, the update from 0.5.0 with **Update Now**, and a Mac that never had Blood Drive.
