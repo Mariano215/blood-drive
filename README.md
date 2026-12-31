@@ -107,7 +107,7 @@ Read all of this with care. These are two Macs, few tries and mostly made-up win
 ## Requirements
 
 - An Apple silicon Mac. Intel Macs, Windows and Linux are not supported.
-- macOS 15 or later. It has been tested only on macOS 27.2 and 27.3.1, on one Mac each.
+- macOS 15 or later. It has been tested only on macOS 27.2, on one Mac, and on 27.3.1, on two.
 - For plain English requests, local voice and text mode: [Ollama](https://ollama.com), and enough memory for a 9.5 GB AI model. Blood Drive has not been tested on a Mac with less than 32 GB.
 - To build it from source, you need more. See [Build it from source](#build-it-from-source).
 
@@ -134,7 +134,7 @@ A small window opens with **Start Talking** and **Settings**, and an icon appear
 - On the first Mac, a test copy of 0.5.0 opened Calculator, worked out 47 times 6 and closed it after a question, all by voice with the talk shortcut. With `codex -a on-request`, Codex worked out 38 times 7 in Calculator through it.
 - On the same Mac, the signed 0.5.0 was installed. With the talk shortcut, it opened Calculator, worked out 36 times 4 and closed it after a question, which was answered with the mouse.
 - On a MacBook Pro, **Update Now** updated 0.4.0 to 0.5.0.
-- Test copies of 0.6.0 were used by voice in Safari and Gmail on two Macs, a Mac Studio and a MacBook Pro. What worked is in [What works, and what doesn't](#what-works-and-what-doesnt).
+- Test copies of 0.6.0 were used by voice in Safari and Gmail on one Mac, a Mac Studio. What worked is in [What works, and what doesn't](#what-works-and-what-doesnt).
 
 **Not tested yet:** the signed 0.6.0, **Update Now** from 0.5.0 to 0.6.0, **Connect…** for Claude Code in **Settings > Assistants**, an answer by keyboard to a question in the app, Codex with any app other than Calculator, Grok Build with real work in an app, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
 
