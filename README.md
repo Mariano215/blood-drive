@@ -60,9 +60,10 @@ A small window opens with **Start Talking** and **Settings**, and an icon appear
 - On the same Mac, the signed 0.4.0 was installed over 0.3.0 by hand. Then **Connect…** added it to the Claude app, and Claude worked out 6 times 7 in Calculator.
 - On the other Mac, **Update Now** updated 0.3.1 to 0.4.0. After it, Calculator closed by voice.
 - On the first Mac, a test copy of 0.5.0 opened Calculator, worked out 47 times 6 and closed it after a question, all by voice with the talk shortcut. With `codex -a on-request`, Codex worked out 38 times 7 in Calculator through it.
-- On the same Mac, the signed 0.5.0 was installed. With the talk shortcut, it opened Calculator, worked out 36 times 4 and closed it after a question, which was answered by keyboard.
+- On the same Mac, the signed 0.5.0 was installed. With the talk shortcut, it opened Calculator, worked out 36 times 4 and closed it after a question, which was answered with the mouse.
+- On a MacBook Pro, **Update Now** updated 0.4.0 to 0.5.0.
 
-**Not tested yet:** **Connect…** for Claude Code in **Settings > Assistants**, **Update Now** from 0.4.0 to 0.5.0, Codex with any app other than Calculator, Grok Build with real work in an app, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
+**Not tested yet:** **Connect…** for Claude Code in **Settings > Assistants**, an answer by keyboard to a question in the app, Codex with any app other than Calculator, Grok Build with real work in an app, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
 
 ### If you have version 0.1
 
@@ -321,7 +322,7 @@ Once a day, the voice app asks GitHub if there is a new version, but not during 
 - **With the download,** click **Update Now**. The app gets the new version, checks its signature, replaces itself and opens again. If the new version doesn't start within 90 seconds, the old one comes back.
 - **With a source build,** the button opens the release page.
 
-The one-click update of the real download worked from 0.2.0 to 0.2.1, from 0.3.0 to 0.3.1 and from 0.3.1 to 0.4.0, on macOS 27.3.1. The first one kept the permissions, and Calculator worked by voice right after. **Not tested yet:** going back to the old version outside of the automatic tests.
+The one-click update of the real download worked from 0.2.0 to 0.2.1, from 0.3.0 to 0.3.1 and from 0.3.1 to 0.4.0, on macOS 27.3.1, and from 0.4.0 to 0.5.0 on a MacBook Pro. The first one kept the permissions, and Calculator worked by voice right after. **Not tested yet:** going back to the old version outside of the automatic tests.
 
 The check sends nothing about how you use Blood Drive. GitHub sees your internet address, as with any visit. To turn it off, open **Settings > Updates** and turn off **Check for updates once a day**.
 
