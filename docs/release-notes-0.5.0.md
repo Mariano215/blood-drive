@@ -32,16 +32,15 @@ It needs an Apple silicon Mac with macOS 15 or later.
 - **By hand, on one Mac with macOS 27.3.1:** a question answered with Control+Option+A, Tab and Return on a real keyboard. Typing in another app answered nothing.
 - **By hand, on the same Mac, with a test copy of this version in local mode:** the talk shortcut with a tap and with a hold. By voice, Blood Drive opened Calculator, worked out 47 times 6 and, after its question, closed it.
 - **By hand, with the same test copy:** Codex 0.180.0 opened Calculator, after a question of Blood Drive, and worked out 38 times 7. This was with `codex -a on-request`. With Codex set to never ask, it refused to open Calculator.
+- **By hand, with the signed 0.5.0 installed on the same Mac:** the talk shortcut, a sum in Calculator by voice, and closing Calculator after a question, which was answered by keyboard.
 - **Only in automatic tests, or with computer voices:** the everyday apps window, **Connect…** for Codex and Grok Build, the new way of saying numbers and names, the question after "quit", the fix for Stop, and a second talk right after the first one.
 
 **Not tested yet:**
 
-- The signed download of this version
 - How fast the microphone starts after a real key
 - Holding the key with the real Gemini service
-- Answers by keyboard in the app itself. The test by hand was with the question window alone.
 - Answers by keyboard on any macOS other than 27.3.1
 - VoiceOver
 - Codex with any app other than Calculator, and Grok Build with real work in an app
 - **Connect…** for Claude Code
-- The update from 0.4.0 to this version with the real download
+- The update from 0.4.0 to this version with **Update Now**
