@@ -60,8 +60,9 @@ A small window opens with **Start Talking** and **Settings**, and an icon appear
 - On the same Mac, the signed 0.4.0 was installed over 0.3.0 by hand. Then **Connect…** added it to the Claude app, and Claude worked out 6 times 7 in Calculator.
 - On the other Mac, **Update Now** updated 0.3.1 to 0.4.0. After it, Calculator closed by voice.
 - On the first Mac, a test copy of 0.5.0 opened Calculator, worked out 47 times 6 and closed it after a question, all by voice with the talk shortcut. With `codex -a on-request`, Codex worked out 38 times 7 in Calculator through it.
+- On the same Mac, the signed 0.5.0 was installed. With the talk shortcut, it opened Calculator, worked out 36 times 4 and closed it after a question, which was answered by keyboard.
 
-**Not tested yet:** **Connect…** for Claude Code in **Settings > Assistants**, the signed download of 0.5.0, Codex with any app other than Calculator, Grok Build with real work in an app, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
+**Not tested yet:** **Connect…** for Claude Code in **Settings > Assistants**, **Update Now** from 0.4.0 to 0.5.0, Codex with any app other than Calculator, Grok Build with real work in an app, a first install of the download on macOS 27.3.1, a Mac that never had Blood Drive, macOS 15 to 27.1, and the start after a restart of the Mac.
 
 ### If you have version 0.1
 
@@ -205,7 +206,7 @@ If you can't see the icon in the menu bar, open the app again to get back to the
 
 **Closing the window does not end a talk, and the microphone stays on.** To end it, press Control+Option+Escape, use the icon in the menu bar, or open the app again and click **Stop Talking**.
 
-You can also press Control+Option+B in any app, once to start and once to stop. Or hold it while you talk, and let go: the microphone goes off, and the talk ends after the answer. It needs no other permission. You can change these keys or turn them off in **Settings**. **Not tested yet:** this shortcut with a real key and a real microphone.
+You can also press Control+Option+B in any app, once to start and once to stop. Or hold it while you talk, and let go: the microphone goes off, and the talk ends after the answer. It needs no other permission. You can change these keys or turn them off in **Settings**.
 
 The microphone is on only between **Start Talking** and **Stop Talking**. A heartbeat sound tells you when it starts to listen, and another when the microphone goes off. The first start takes longer, while the AI model loads.
 
