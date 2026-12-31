@@ -53,8 +53,27 @@ final class Chat {
     /// Forgets the last thing that the user said and everything after it.
     func forgetLastTurn() {
         lock.withLock {
-            if let i = messages.lastIndex(where: { $0["role"] as? String == "user" }) { messages.removeSubrange(i...) }
+            if let i = messages.lastIndex(where: { $0["role"] as? String == "user" }) { messages.removeSubrange(i...); turns.removeLast() }
         }
+    }
+
+    /// For each thing that the user said: if it was carried out, or asked for nothing to be done.
+    private var turns: [Bool] = []
+
+    /// Forgets each request that was stopped, refused or did not work, so that nothing of it can be done in a later talk.
+    func forgetUndone() {
+        lock.withLock {
+            let starts = messages.indices.filter { messages[$0]["role"] as? String == "user" }
+            for (i, done) in turns.enumerated().reversed() where !done { messages.removeSubrange(starts[i]..<(i + 1 < starts.count ? starts[i + 1] : messages.count)) }
+            turns.removeAll { !$0 }
+        }
+    }
+
+    /// What the user said, as far as this conversation still knows it.
+    var requests: [String] { lock.withLock { messages.compactMap { $0["role"] as? String == "user" ? $0["content"] as? String : nil } } }
+
+    func forgetAll() {
+        lock.withLock { messages.removeSubrange(1...); turns = []; askedAbout = nil }
     }
 
     /// Loads the model and reads the instructions, so the first answer is as fast as later ones.
@@ -85,8 +104,27 @@ final class Chat {
     /// Keeps only what `say` received, so an interrupted answer is remembered as far as it got.
     /// An answer to a Calculator sum is held back until buttons were pressed, because the model can also guess it.
     /// Returns false if the model decided that the text was not meant for it. The caller then forgets the turn.
-    func reply(to text: String, say: @escaping (String) -> Void, act: (_ tool: String, _ arguments: Any?, _ said: String) -> String) async throws -> Bool {
-        add(["role": "user", "content": text])
+    func reply(to text: String, say: @escaping (String) -> Void, act run: (_ tool: String, _ arguments: Any?, _ said: String) -> String) async throws -> Bool {
+        lock.withLock { messages.append(["role": "user", "content": text]); turns.append(false) }
+        var done = true, acted = false
+        let act = { (tool: String, arguments: Any?, said: String) -> String in
+            acted = true
+            let result = run(tool, arguments, said)
+            done = Self.code(of: result) == "ok"
+            return result
+        }
+        defer {
+            // An answer in words that was cut is still a part of the conversation. A request that was cut is not.
+            let onlyWords = !acted && !isCommand(text) && !asksForTask(text, installed: Apps.installed()) && !asksForSum(text)
+            lock.withLock { if !turns.isEmpty { turns[turns.count - 1] = done && (!Task.isCancelled || onlyWords) } }
+        }
+        do { return try await answer(to: text, say: say, act: act) } catch {
+            if !Task.isCancelled { done = false }
+            throw error
+        }
+    }
+
+    private func answer(to text: String, say: @escaping (String) -> Void, act: (_ tool: String, _ arguments: Any?, _ said: String) -> String) async throws -> Bool {
         let said = try await corrected(text)
         if said != text { lock.withLock { messages[messages.count - 1]["content"] = said } }
         let asked = lock.withLock { let last = askedAbout; askedAbout = nil; return last.flatMap { Date().timeIntervalSince($0.at) < answerTime ? $0 : nil } }
@@ -100,7 +138,7 @@ final class Chat {
             return true
         }
         if let unsure = unsureRequest(said, installed: Apps.installed, running: Apps.running) { return ask(unsure.tool, unsure.app, say) }
-        if let app = unclearRequest(said, installed: Apps.installed, running: Apps.running) { return ask(nil, app, say) }
+        if let unclear = unclearRequest(said, installed: Apps.installed, running: Apps.running) { return ask(unclear.tool, unclear.app, say) }
         // A sum in Calculator needs no other step, so its answer is not slower.
         if !isOnlySum(said, installed: Apps.installed()), try await isTask(said) {
             // The result is spoken as it is. The model could add steps that never ran, or follow text from an app.

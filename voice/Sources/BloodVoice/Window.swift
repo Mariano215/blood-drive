@@ -90,6 +90,7 @@ final class SettingsModel: ObservableObject {
     @Published var allowed = AppRules.allowed()
     @Published var added = AppRules.added()
     @Published var builtIn: [AppRules.BuiltIn] = []
+    @Published var everyday = Everyday.saved()
     @Published var unblocked = AppRules.unblocked()
     /// If the background app is there and can take an app off the list.
     @Published var canForget = false
@@ -102,6 +103,8 @@ final class SettingsModel: ObservableObject {
     /// Only the downloaded app needs this. install.sh does it for a source build.
     private let command = OneApp.current.map { TerminalCommand($0) }
     @Published var commandState = OneApp.current.map { TerminalCommand($0).state }
+    /// The app that opened this window could not get the talk shortcut.
+    @Published var talkKeyTaken = false
     enum Sample { case none, loading, playing }
     private var playing: Task<Void, Never>?
     private var loaded: LocalVoice?
@@ -110,11 +113,13 @@ final class SettingsModel: ObservableObject {
 
     func refresh() async {
         settings = Settings.load()
+        talkKeyTaken = TalkKeyTaken.isTaken(settings.talkShortcut)
         newer = Updates.available()
         blocked = AppRules.blocked()
         allowed = AppRules.allowed()
         added = AppRules.added()
         unblocked = AppRules.unblocked()
+        everyday = Everyday.saved()
         if builtIn.isEmpty { builtIn = await Task.detached { AppRules.builtIn() }.value }
         canForget = await Task.detached { (try? Reports.features(LineSocket(path: Settings.socket)).contains("apps")) ?? false }.value
         do {
@@ -128,6 +133,14 @@ final class SettingsModel: ObservableObject {
             try Settings.save(name, value)
             try settings.set(name, value)
             if name == "keep-records" { Usage.tidy() }
+            if name == "talk-shortcut" {
+                talkKeyTaken = false
+                // The app sees the change in the file and tries the new keys.
+                Task {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    talkKeyTaken = TalkKeyTaken.isTaken(settings.talkShortcut)
+                }
+            }
         } catch { note = "\(error)" }
     }
 
@@ -260,6 +273,20 @@ final class SettingsModel: ObservableObject {
         saveAdded(others + [app])
     }
 
+    /// The same window as at the first start. An app that loses its mark asks again, also if it had a Yes of its own.
+    func chooseEveryday() {
+        let known = Everyday.known(), before = Set(known.filter { Everyday.isAllowed($0) }.map(\.path))
+        guard let chosen = EverydayWindow.ask(known, marked: before, first: false) else { return }
+        do {
+            try Everyday.save(chosen)
+            for app in known where before.contains(app.path) && !chosen.contains(app) {
+                if AppRules.added().contains(where: { $0.path == app.path }) { saveAdded(AppRules.added().filter { $0.path != app.path }) }
+                if canForget { forget(app.bundleID) }
+            }
+            everyday = Everyday.saved()
+        } catch { note = "\(error)" }
+    }
+
     func rename(_ app: AppRules.Added, _ names: [String]) {
         let all = AppRules.added()
         for name in names { if let problem = AppRules.problem(name: name, for: app, added: all, installed: Apps.installed()) { addNote = problem; return } }
@@ -304,7 +331,7 @@ final class SettingsModel: ObservableObject {
 }
 
 struct SettingsPages: View {
-    enum Page: String, CaseIterable { case talk = "Talk", safety = "Safety and Privacy", reports = "Reports", claude = "Claude", updates = "Updates" }
+    enum Page: String, CaseIterable { case talk = "Talk", safety = "Safety and Privacy", reports = "Reports", assistants = "Assistants", updates = "Updates" }
     let model: SettingsModel
     @State var page: Page
     @StateObject var claude = ClaudeModel()
@@ -317,7 +344,7 @@ struct SettingsPages: View {
             case .talk: SettingsView(model: model)
             case .safety: SafetyPage(model: model)
             case .reports: ReportsPage(model: model)
-            case .claude: ClaudePage(model: claude)
+            case .assistants: ClaudePage(model: claude)
             case .updates: UpdatesPage(model: model)
             }
         }
@@ -364,6 +391,7 @@ struct SettingsView: View {
                 case .text: caption("You type and it types. Free, and it stays on this Mac.")
                 }
             }
+            if model.settings.mode != .text { TalkShortcutSection(model: model) }
             if model.settings.mode == .local {
                 Section {
                     Picker("Voice", selection: model.choice("voice") { $0.localVoice }) {
@@ -431,11 +459,31 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 460)
+        // On a small screen it scrolls.
+        .frame(maxHeight: (NSScreen.main?.visibleFrame.height ?? 900) - 100)
         .fixedSize(horizontal: false, vertical: true)
     }
 
     private var groups: [String] {
         VoiceChoice.all.map(\.group).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+    }
+}
+
+private struct TalkShortcutSection: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        let key = model.settings.talkShortcut
+        Section {
+            Toggle("Talk shortcut", isOn: Binding(get: { key != nil }, set: { model.set("talk-shortcut", $0 ? Settings.standardTalk.text : "off") }))
+            if key != nil { LabeledContent("Keys") { ShortcutButton(model: model, name: "talk-shortcut") } }
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if let key, key == model.settings.stopShortcut { Text("\(key.symbols) already stops everything, so it starts no talk.").foregroundStyle(.red) }
+                else if let key, model.talkKeyTaken { Text("Another app uses \(key.symbols). Choose other keys.").foregroundStyle(.red) }
+                caption("Press it once to start and once to stop. Or hold it while you talk, and let go.")
+            }
+        }
     }
 }
 

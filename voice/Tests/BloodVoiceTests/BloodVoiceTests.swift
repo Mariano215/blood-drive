@@ -1114,22 +1114,27 @@ final class BloodVoiceTests: XCTestCase {
         // As speech to text wrote them, or could.
         for text in ["closed comfy desktop", "clothes comfy desktop", "close comfy desk top", "close the comfy desktop app", "close, comfy desktop", "Close Comfy Desktop, please",
                      "I want you to close comfy desktop", "go ahead and close comfy desktop", "now close comfy desktop", "closed company desktop", "please close the company desktop for me",
-                     "close coffee desktop", "quent comfy desktop", "quint comfy desktop", "quit comfy desktop", "i want you to quit comfy desktop", "id like you to close comfy desktop"] {
+                     "close coffee desktop", "quit comfy desktop", "i want you to quit comfy desktop", "id like you to close comfy desktop"] {
             XCTAssertEqual(direct(text), "close_app Comfy Desktop", text)
         }
         for text in ["open comfy desk top", "open the comfy desktop app", "Open Comfy Desktop, please", "I want you to open comfy desktop", "now open comfy desktop", "open company desktop", "can you open up comedy desktop please", "i need to open comfy desktop"] {
             XCTAssertEqual(direct(text), "open_app Comfy Desktop", text)
         }
         XCTAssertEqual(direct("closed da vinci resolve"), "close_app DaVinci Resolve")
-        XCTAssertEqual(direct("quint text edit"), "close_app TextEdit")
+        for text in ["quint text edit", "quent comfy desktop", "quid mail"] { XCTAssertNil(direct(text), text) }
         for text in ["mike turn off the calculator", "mike close comfy desktop", "we closed comfy desktop", "honey where did you put my clothes", "close the company", "close my desktop", "close remote desktop", "open company", "close come fee", "i closed the company desktop"] {
             XCTAssertNil(direct(text), text)
         }
         // Two apps that fit are not a choice for this.
         XCTAssertNil(directRequest("close company desktop", installed: { ["Comfy Desktop", "Copper Desktop"] }))
-        func unclear(_ text: String) -> String? { unclearRequest(text, installed: { apps }, running: { ["Xcode"] }) }
-        XCTAssertEqual(unclear("good xcode"), "Xcode")
+        func unclear(_ text: String) -> String? { unclearRequest(text, installed: { apps }, running: { ["Xcode"] }).map { ($0.tool == nil ? "" : "close ") + $0.app } }
+        XCTAssertEqual(unclear("good xcode"), "close Xcode")
         XCTAssertNil(unclear("nice xcode"))
+        let open: Set = ["Calculator", "Comfy Desktop", "Google Chrome", "Mail", "Messages", "Music", "Notes", "Photos", "Preview", "QuickTime Player", "Xcode"]
+        func short(_ text: String) -> String? { unclearRequest(text, installed: { apps }, running: { open }).flatMap { $0.tool == "close_app" ? $0.app : nil } }
+        for (text, app) in [("good comfy", "Comfy Desktop"), ("could comfy", "Comfy Desktop"), ("Quick ComfyUI.", "Comfy Desktop"), ("could calculator", "Calculator"), ("um, good calculator", "Calculator"), ("could xcode", "Xcode"), ("with xcode", "Xcode"), ("wid xcode", "Xcode"), ("queen calculator", "Calculator"), ("grid x code", "Xcode"), ("quid comfy ui", "Comfy Desktop"), ("quint comfy desktop", "Comfy Desktop"), ("Wood Google Chrome.", "Google Chrome")] { XCTAssertEqual(short(text), app, text) }
+        // Normal talk, words that are left over, and apps that do not run.
+        for text in ["good mail", "good notes", "good music", "good photos", "could messages", "quick preview", "quick time", "quick notes", "could comfy wait", "good comfy chair", "good google", "could you", "good chrome", "comfy", "good", "with tom", "queen of hearts", "quick question", "with xcode it works", "with music", "would mail", "with xcode never mind", "what xcode", "the xcode"] { XCTAssertNil(short(text), text) }
         for text in ["good comfy desktop", "with comfy desktop", "good comfy desk top", "with company desktop"] { XCTAssertEqual(unclear(text), "Comfy Desktop", text) }
         for text in ["comfy desktop", "good music", "i like comfy desktop", "comfy desktop is slow", "my google chrome", "good morning"] { XCTAssertNil(unclear(text), text) }
         for (text, tool) in [("close", "close_app"), ("clothes", "close_app"), ("please close it", "close_app"), ("open it please", "open_app")] { XCTAssertEqual(openOrClose(text), tool, text) }
@@ -1518,6 +1523,31 @@ final class BloodVoiceTests: XCTestCase {
         XCTAssertTrue(seen.contains(#""counting":"total""#) && seen.contains("42"), seen)
     }
 
+    /// The talk shortcut with Gemini. Needs Tests/fake_gemini.py and BLOOD_VOICE_TEST_SERVER, so it costs nothing.
+    func testGeminiAnswersAfterTheKeyIsUp() async throws {
+        try XCTSkipUnless(GeminiEngine.testServer != nil, "Needs BLOOD_VOICE_TEST_SERVER")
+        let path = try standIn(connections: 1, forever: true) { _ in #"{"id":1,"ok":true}"# }
+        let speaker = SilentSpeaker(echoAfter: nil), engine = GeminiEngine(Settings(), speaker: speaker, control: PracticeControl(), key: "test", meter: Meter(path: path))
+        speaker.start()
+        try await engine.start()
+        let sound = try recording("tides")
+        let mic = FakeMic(engine, speaker)
+        mic.start()
+        _ = await mic.say(sound)
+        mic.stop()
+        let up = now()
+        engine.finishHearing()
+        // What comes after the key is up never gets to Google. The stand-in would stop its answer for it.
+        try await Task.sleep(for: .seconds(1))
+        engine.hear(sound)
+        await untilDone(engine, speaker)
+        let answered = try XCTUnwrap(speaker.firstLoud(after: up)) - up
+        XCTAssertLessThan(answered, 2)
+        XCTAssertEqual(now() - up - answered, 6, accuracy: 0.7, "five seconds of answer, and one of quiet")
+        await engine.close()
+        XCTAssertFalse(engine.isBusy)
+    }
+
     /// Answers one request on each connection, or all of them if `forever`.
     private func standIn(connections: Int, forever: Bool = false, _ answer: @escaping (String) -> String) throws -> String {
         let path = NSTemporaryDirectory() + "bd-\(UUID().uuidString.prefix(8)).sock"
@@ -1620,13 +1650,15 @@ final class BloodVoiceTests: XCTestCase {
 }
 
 /// Answers in place of Ollama, one line for each question.
-private final class ScriptedModel: URLProtocol {
+final class ScriptedModel: URLProtocol {
     nonisolated(unsafe) static var replies: [String] = []
+    /// The answer to every question, in place of `replies`.
+    nonisolated(unsafe) static var always: String?
     // Not the list of models: the Settings window of an earlier test can still ask for it, and would take a reply.
     override class func canInit(with request: URLRequest) -> Bool { request.url?.port == 11434 && request.url?.path == "/api/chat" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let line = Self.replies.isEmpty ? #"{"error":"no reply left"}"# : Self.replies.removeFirst()
+        let line = Self.always ?? (Self.replies.isEmpty ? #"{"error":"no reply left"}"# : Self.replies.removeFirst())
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data((line + "\n").utf8))
         client?.urlProtocolDidFinishLoading(self)

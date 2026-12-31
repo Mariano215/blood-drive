@@ -3,6 +3,82 @@ import Foundation
 import ParakeetStreamingASR
 import SpeechVAD
 
+extension ParakeetStreamingASRModel {
+    /// A session for one stretch of talk. The library also looks for the end of a sentence by itself, after 1.3 seconds of
+    /// silence, and loses the whole text if that falls into the last piece of sound. The `Ear` finds the end here, so it is off.
+    func newSession() throws -> StreamingSession {
+        let session = try createSession()
+        session.eouDebounceMs = .max
+        return session
+    }
+}
+
+/// The text of one stretch of talk while it comes in.
+private final class Writing {
+    private let session: StreamingSession
+    private var finals: [String] = []
+    init(_ recognizer: ParakeetStreamingASRModel) throws { session = try recognizer.newSession() }
+
+    /// All words so far, or nil if this sound brought no text.
+    func add(_ samples: [Float]) throws -> String? {
+        let parts = try session.pushAudio(samples)
+        finals += parts.filter(\.isFinal).map(\.text)
+        guard parts.contains(where: { !withoutFiller($0.text).isEmpty }) else { return nil }
+        // A part that is not final has all words since the last final one.
+        return withoutFiller((finals + [parts.last.map { $0.isFinal ? "" : $0.text } ?? ""]).joined(separator: " "))
+    }
+
+    func finish() throws -> String {
+        // The recognizer reads ahead 0.3 seconds, so it needs that much after the last word.
+        _ = try add([Float](repeating: 0, count: micRate * 2 / 5))
+        finals += try session.finalize().map(\.text)
+        return withoutFiller(finals.joined(separator: " "))
+    }
+}
+
+/// The sound of the last seconds, and where the stretches of talk in it begin and end. A short first word, such as "Quit",
+/// can be a stretch of its own that is too short to become text. Then the next stretch gets its sound too.
+struct Stretches {
+    /// Longer than the pause after a first word, and shorter than the time between two requests.
+    static let gap = micRate * 3 / 2
+    /// The most that is taken from the stretch before.
+    static let most = micRate
+    private static let lead = micRate / 2
+    private var recent: [Float] = []
+    private var count = 0
+    private var began = 0
+    private var ended: Int?
+
+    mutating func add(_ samples: [Float]) {
+        recent += samples
+        count += samples.count
+        let keep = Self.most + Self.gap + micRate / 2
+        if recent.count > keep { recent.removeFirst(recent.count - keep) }
+    }
+
+    /// The sound of a stretch that begins now, with the half second before it, or its first word is lost. `longer` has the
+    /// stretch before it too. It is nil if that is too long ago, or if `playing` says that the speaker was on since then.
+    mutating func start(playing: (_ within: Double) -> Bool) -> (sound: [Float], longer: [Float]?) {
+        var longer: [Float]?
+        if let ended, count - ended <= Self.gap {
+            let length = min(count - max(began, ended - Self.most), recent.count)
+            if !playing(Double(length) / Double(micRate)) { longer = Array(recent.suffix(length)) }
+        }
+        began = max(0, count - Self.lead)
+        return (Array(recent.suffix(Self.lead)), longer)
+    }
+
+    mutating func end() { ended = count }
+
+    /// `longer` is the text with the stretch before. It counts only if it has the same text with more words in front.
+    /// A cough in front of a request can change its words, and then the text without the cough is the right one.
+    static func best(_ text: String, longer: String?) -> String {
+        guard let longer else { return text }
+        let (short, long) = (text.filter { $0 != " " }, longer.filter { $0 != " " })
+        return long.count > short.count && long.hasSuffix(short) ? longer : text
+    }
+}
+
 /// The speech models stay in memory between talks, because loading them takes seconds. They hear nothing by themselves.
 actor LocalModels {
     static let shared = LocalModels()
@@ -66,12 +142,15 @@ final class LocalEngine: Engine {
 
     // Used on earQueue only.
     private var talking = false
-    private var recent: [Float] = []
+    private var stretches = Stretches()
     // Used on textQueue only.
-    private var session: StreamingSession?
-    private var finals: [String] = []
+    private var writing: Writing?
+    /// Writes the same stretch with the sound of the one before it.
+    private var longer: Writing?
     /// The last stretch of talk that had words in it.
     private var wordsIn = 0
+    /// The stretch before had no words, so the next one gets its sound too. That happens once, or a noise could go on for ever.
+    private var wordless = false
 
     /// How long a pause must last when the user does not sound finished.
     private static let unsurePause = 0.5
@@ -99,15 +178,27 @@ final class LocalEngine: Engine {
     private var notice: String?
     private var loading = true
     private var saidLoading = false
+    /// The microphone is off for good, so nobody waits for the rest of a sentence.
+    private var finishing = false
+    private var hearing = false
+    /// Turns that are still turned into text or answered.
+    private var working = 0
+    private var closed = false
+    /// This talk goes on with the conversation of another one, and nobody said anything in it yet.
+    private var goesOnWithOther: Bool
     static let loadingText = "One moment, I'm still loading."
     /// How long after the end the last echo can begin, with the time that the detector needs.
     private static let echoTail = 0.5
 
-    init(_ settings: Settings, speaker: Speaker, control: Control) {
+    /// `before` is a talk that ended just now. This one goes on with its conversation.
+    init(_ settings: Settings, speaker: Speaker, control: Control, after before: LocalEngine? = nil) {
         self.settings = settings
         self.speaker = speaker
         self.control = control
-        chat = Chat(model: settings.llm, mode: .local, meter: Meter(path: Settings.socket))
+        chat = before?.chat ?? Chat(model: settings.llm, mode: .local, meter: Meter(path: Settings.socket))
+        goesOnWithOther = before != nil
+        // Its last answer can still run for a moment, and the first one here waits for that.
+        answer = before?.lock.withLock { before?.answer }
         control.session = chat.session
     }
 
@@ -137,22 +228,41 @@ final class LocalEngine: Engine {
     var onNotice: (String) -> Void = { _ in }
     var onHeard: (String) -> Void = { _ in }
     var isLoading: Bool { lock.withLock { loading } }
+    var isBusy: Bool { lock.withLock { hearing || working > 0 } || control.isAsking }
+
+    func finishHearing() {
+        lock.withLock { finishing = true }
+        // A second of the silence after the last word, all at once, so that its end is found as in any talk.
+        for _ in 0..<50 { listen([Float](repeating: 0, count: micRate / 50)) }
+    }
+
+    /// Forgets the conversation that this talk went on with.
+    func startFresh() { chat.forgetAll() }
 
     func close() async {
-        lock.withLock { turn += 1; held = false; answer?.cancel() }
+        lock.withLock { closed = true; turn += 1; held = false; answer?.cancel() }
         speaker.flush()
         control.stopAll()
     }
 
     func hear(_ samples: [Float]) {
-        let samples = deaf.pass(samples, speaker)
+        guard !lock.withLock({ finishing || closed }) else { return }
+        listen(deaf.pass(samples, speaker))
+    }
+
+    private func listen(_ samples: [Float]) {
         earQueue.async { [self] in
-            recent += samples
-            if recent.count > micRate / 2 { recent.removeFirst(recent.count - micRate / 2) }
+            stretches.add(samples)
             let before = talking
             ear.hear(samples)
-            // The start needs the half second before it, or the first word is lost.
-            if talking || before { transcribe(before ? samples : recent, new: !before) }
+            if before {
+                if !talking { stretches.end() }
+                transcribe(samples)
+            } else if talking {
+                // Never sound from before or during an answer, because that can be the echo.
+                let (sound, longer) = stretches.start { speaker.playing(within: $0 + Self.echoTail) }
+                transcribe(sound, longer: longer, new: true)
+            }
         }
     }
 
@@ -161,6 +271,7 @@ final class LocalEngine: Engine {
     private func heardSpeech() {
         let hold = lock.withLock { () -> Bool in
             talk += 1
+            hearing = true
             maybeEcho = speaker.playing(within: Self.echoTail)
             if maybeEcho && echoes { return false }
             held = true
@@ -222,19 +333,18 @@ final class LocalEngine: Engine {
     /// People say yes to the question on the screen. That must not end it, and it is no answer either.
     private func saysOnlyYes(_ text: String) -> Bool { control.isAsking && isOnlyConsent(text) }
 
-    private func transcribe(_ samples: [Float], new: Bool) {
+    private func transcribe(_ samples: [Float], longer: [Float]? = nil, new: Bool = false) {
         let talk = lock.withLock { self.talk }
         textQueue.async { [self] in
             do {
                 if new {
-                    session = try recognizer.createSession()
-                    finals = []
+                    writing = try Writing(recognizer)
+                    self.longer = nil
+                    if wordless, longer != nil { self.longer = try Writing(recognizer) }
+                    wordless = false
                 }
-                let parts = try session?.pushAudio(samples) ?? []
-                finals += parts.filter(\.isFinal).map(\.text)
-                guard parts.contains(where: { !withoutFiller($0.text).isEmpty }) else { return }
-                // A part that is not final has all words since the last final one.
-                let all = withoutFiller((finals + [parts.last.map { $0.isFinal ? "" : $0.text } ?? ""]).joined(separator: " "))
+                _ = try self.longer?.add(new ? longer! : samples)
+                guard let all = try writing?.add(samples) else { return }
                 if isEcho(all) || saysOnlyYes(all) { goOn(talk) } else { interrupt(talk) }
             } catch { log("Speech to text failed: \(error)") }
         }
@@ -244,19 +354,21 @@ final class LocalEngine: Engine {
     /// nothing is heard or done until the pause is long enough.
     private func finishTurn(_ done: Bool) {
         talking = false
-        let talk = lock.withLock { self.talk }
+        let (talk, last) = lock.withLock { hearing = false; working += 1; return (self.talk, finishing) }
         let ended = now()
-        let holdUntil = done ? ended : ended + Self.unsurePause
+        let holdUntil = done || last ? ended : ended + Self.unsurePause
         // Async on earQueue first, so the last samples of this call reach textQueue before the end.
         earQueue.async { [self] in textQueue.async { [self] in
+            defer { lock.withLock { working -= 1 } }
             do {
-                // The recognizer reads ahead 0.3 seconds, so it needs that much after the last word.
-                finals += try session?.pushAudio([Float](repeating: 0, count: micRate * 2 / 5)).filter(\.isFinal).map(\.text) ?? []
-                finals += try session?.finalize().map(\.text) ?? []
-                session = nil
-                var text = withoutFiller(finals.joined(separator: " "))
+                var text = Stretches.best(try writing?.finish() ?? "", longer: try longer?.finish())
+                let joined = longer != nil
+                (writing, longer) = (nil, nil)
                 mark("text ready")
-                guard !text.isEmpty else { return goOn(talk) }
+                guard !text.isEmpty else {
+                    wordless = !joined
+                    return goOn(talk)
+                }
                 if isEcho(text) {
                     log("(my own voice)")
                     lock.withLock { echoes = true }
@@ -274,15 +386,21 @@ final class LocalEngine: Engine {
                 guard !text.isEmpty else { return goOn(talk) }
                 interrupt(talk)
                 lock.withLock {
-                    let mine = turn
+                    // The talk ended while this became text. Nothing of it may start any more.
+                    guard !closed else { return }
+                    let mine = turn, first = goesOnWithOther
+                    goesOnWithOther = false
                     let old = answer
                     let goesOn = !unanswered.isEmpty
                     unanswered = goesOn ? unanswered + " " + text : text
                     let all = unanswered
                     log("You: \(all)")
                     onHeard(all)
+                    working += 1
                     answer = Task(priority: .userInitiated) {
+                        defer { self.lock.withLock { self.working -= 1 } }
                         await old?.value
+                        if first { self.chat.forgetUndone() }
                         if goesOn { self.chat.forgetLastTurn() }
                         await self.speak(all, turn: mine, ended: ended, holdUntil: holdUntil)
                     }

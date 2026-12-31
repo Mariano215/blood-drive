@@ -1,0 +1,47 @@
+/// Blood Drive's own question window. It is a program of its own, question/main.swift, beside the program of
+/// this app. It also takes an answer by keyboard, but only from a real key. See docs/safety.md.
+namespace control
+
+/// The program beside the app's own program file.
+pub const QUESTION_HELPER: str = "blood-drive-question"
+/// How often an open question checks for a stop, in nanoseconds.
+const LOOK: u64 = 20000000
+/// So long the window may take to appear. After that, macOS shows the question.
+const APPEAR: u64 = 5000000000
+/// The most that the window can say.
+const MAX_SAID: u64 = 64
+
+@derive(Eq)
+pub enum Shown {
+    Yes, No
+    /// The window never appeared, so nobody saw the question.
+    Missing
+}
+
+@derive(std.Json)
+struct Shows { question: str, detail: str }
+
+/// Shows the question and waits. Only "yes" after "open" is a Yes. A window that breaks later is a No.
+/// The texts go through a pipe, because every user of the Mac can read the arguments of a program.
+pub fn ask_in(helper: str, question: str, detail: str, ticket: Ticket) -> Shown needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(std.sys.command(helper), options)? } catch { std.sys.IoError { .. } => return .Missing }
+    // The window also closes by itself when this end of the pipe is gone.
+    defer child.abort()
+    let text = std.json.encode<Shows>(Shows { question: question.clone(), detail: detail.clone() })
+    try { child.write_all("$text\n")? } catch { std.sys.IoError { .. } => return .Missing }
+    let said = std.bytes.Bytes.new()
+    let start = std.perf.now_ns()
+    while !ticket.stopped() {
+        let ended = try { child.read_stdout_within(mut said, LOOK)? == 0 } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => false
+            std.sys.IoError { .. } => true
+        }
+        let words = said.to_str() ?? ""
+        let open = words.starts_with("open\n")
+        if ended { return if !open { .Missing } else if words == "open\nyes\n" { .Yes } else { .No } }
+        if said.len() > MAX_SAID { return .No }
+        if !open && std.perf.now_ns() - start > APPEAR { return .Missing }
+    }
+    .No
+}

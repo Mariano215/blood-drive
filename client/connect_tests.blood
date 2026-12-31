@@ -1,0 +1,15 @@
+namespace client
+
+test "the link holds the command, and no character that has a meaning in a link" {
+    let link = grok_link("/Applications/Blood Drive.app/Contents/Helpers/blood-drive")
+    assert link == "cursor://anysphere.cursor-deeplink/mcp/install?name=blood-drive&config=eyJjb21tYW5kIjoiL0FwcGxpY2F0aW9ucy9CbG9vZCBEcml2ZS5hcHAvQ29udGVudHMvSGVscGVycy9ibG9vZC1kcml2ZSIsImFyZ3MiOlsibWNwIl19"
+    // Paths whose base64 has a plus and a slash.
+    assert grok_link("/~~~>>>???").ends_with("config=eyJjb21tYW5kIjoiL35%2Bfj4%2BPj8%2FPyIsImFyZ3MiOlsibWNwIl19")
+}
+
+test "each assistant has the name that the person knows" {
+    assert known_as("codex-mcp-client") == "Codex"
+    assert known_as("cursor-vscode") == "Grok Build" && known_as("Cursor") == "Grok Build" && known_as("grok-build") == "Grok Build"
+    assert known_as("claude-code") == "Claude Code" && known_as("claude-ai") == "Claude"
+    assert known_as("codexia") == "codexia" && known_as("windsurf") == "windsurf"
+}

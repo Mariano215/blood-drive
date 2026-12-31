@@ -7,6 +7,11 @@ may it do this action. Both are in the background app, so no client can skip the
 
 The first time, a window asks "Allow Blood Drive to use Notes?".
 
+At the first start, one window asks about everyday apps together, such as Calculator, Notes and Calendar. It lists the ones on this
+Mac, and you can take the mark off each. Browsers, mail and chat apps are in it without a mark, because they show what other people
+wrote, or any web page. **Ask for Each App** allows none of them. The same list is in the Settings window, under **Everyday apps**.
+Apps on the built-in list below are never part of it. Who used Blood Drive before gets the window once, only with the apps that have no Yes yet.
+
 - Every request asks, also one that only reads the window (`list`), waits, or opens an app. `list`
   without a process ID asks about the app in front. An app is opened only after the Yes.
 - No is the default, and counts for that request only. Yes is remembered in `allowed-apps.json`.
@@ -45,6 +50,7 @@ Only you can change this, in `settings.json` or the Settings window:
 | `blocked_apps` | More apps to block: identifiers, or full paths of an app or program. In the Settings window, this is **Block App…**. |
 | `unblocked_apps` | Identifiers to take off the built-in list. Blood Drive then asks, as for any app. `blocked_apps` wins. It never counts for an AI assistant. |
 | `added_apps` | Apps that you picked with **Add App…** in the Settings window: `path`, `bundle_id` and `names`, the other names that you say for it. That counts as your Yes, in any folder. The blocked lists win. It never counts for an AI assistant, and closing and risky actions still ask. |
+| `everyday_apps` | Apps that you allowed together: `path` and `bundle_id`. The same rules as for `added_apps`. An app on the built-in list does not count here, also if it is in `unblocked_apps`. |
 | `confirm` | `risky` (the default) or `every`. See below. |
 
 No request can allow an app, take one off the list or change a setting. `forget` can only take a
@@ -124,17 +130,29 @@ The full lists are in `control/safety.blood`. They match whole words in any lett
 
 ## The window
 
-- macOS shows it. It names the app and, for an action, the exact button.
-- No is the default button. There is no countdown.
-- Answer with the mouse. In a test on macOS 27.2 the window took keys only after a click on it. Then
-  Return meant No. Tab and Space did not reach Yes. The macOS keyboard navigation setting is a
-  possible reason, which we did not test. Escape and VoiceOver are not tested.
-- Known gap: there is no tested way to say Yes without a mouse. A window that works with the
-  keyboard is planned for after the launch.
+- It is a small program of its own, `question/main.swift`. It names the app and, for an action, the exact button. If it can't
+  start, macOS shows the question in its own window, which takes only the mouse for Yes.
+- There is no countdown.
+- With the mouse: click No or Yes.
+- With the keyboard: Control+Option+A brings the window to the front, and answers nothing. No is marked. Tab or the
+  arrow keys mark the other button, and Return or Space answers with the marked one. Escape is No. If another app has that
+  shortcut, a click on the window does the same.
+- The window never takes the keyboard by itself. After the shortcut or a click, its program is the app in use, and when the
+  window closes, the app from before is in use again. Keys count only while both the program and its window have the keyboard. At the front, it ignores keys until none came for 0.7 seconds, so what you type for
+  another app answers nothing.
+- A key counts only if macOS says that it comes from a keyboard. Each key event has the number of the process that sent it, and 0
+  stands for the hardware. `question/Keys.swift` has the rules, and `question/test.sh` tests them.
+- `question/software_keys_test.py` tests this with the real window. On December 30, 2026, on macOS 27.3.1 (26C91), the window refused
+  the keys that a program sent at the HID tap, the session tap and the annotated session tap, directly to its process, and by System
+  Events. It also refused them when the sender had written "keyboard" into the event. In that run, another app came to the front
+  during one way, keys to the process without such a false value, so it was skipped. An earlier version of the window had refused those.
+- On the same day, typing in the terminal answered nothing, and Control+Option+A, Tab and Return on a real keyboard gave a Yes.
+  Other versions of macOS are not tested, so repeat the test there.
+- VoiceOver is not tested.
 - A window that can't be shown is a No. So is a stop, or a client that disconnects.
 - A Yes to an action counts for that one request.
 - There is no request that answers it, because an AI client could then approve itself. Blood Drive
-  also refuses to press anything in the program that shows the window.
+  also refuses to press anything in the program that shows the window, in both of them.
 
 ## The exemption
 
@@ -150,7 +168,7 @@ This check reads names. It is a help, not a guarantee.
 - A button that says OK or Continue in a window that deletes something.
 - An app that gives a button a harmless name on purpose.
 - An app or web page that says a field is a search field when Return there does something else.
-- Other programs. A program with its own Accessibility permission can press Yes itself.
+- Other programs. A program with its own Accessibility permission can press Yes itself, or send a click.
 
 ## For a new kind of request
 
@@ -189,5 +207,5 @@ The kinds are `Press`, `Choose` (a menu item), `Type`, `Set` (a checkbox) and `O
   new content, for example a row in a list.
 - `Type` looks for a risky field name, and for line breaks and control characters in the text. Words
   in the text do not ask, because they do nothing by themselves. Never store or log the text.
-- Never send key events. They could answer the window.
+- Never send key events. The window refuses them, but that is the second line of defense.
 - Keep one worker for all actions, so that nothing else runs while a question is open.

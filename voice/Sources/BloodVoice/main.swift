@@ -42,7 +42,7 @@ func run(_ arguments: [String]) async throws {
     case ("window", 1): await SettingsWindow.show()
     case ("window", 2) where words[1] == "reports": await SettingsWindow.show(.reports)
     case ("window", 2) where words[1] == "safety": await SettingsWindow.show(.safety)
-    case ("window", 2) where words[1] == "claude": await SettingsWindow.show(.claude)
+    case ("window", 2) where words[1] == "claude": await SettingsWindow.show(.assistants)
     case ("set", 3): try Settings.save(words[1], words[2])
     case ("models", 1): try await Chat.models().forEach { print($0) }
     case ("voices", 1): try await LocalVoice.names().forEach { print($0) }
@@ -59,11 +59,11 @@ func run(_ arguments: [String]) async throws {
     }
 }
 
-func makeEngine(_ settings: Settings, _ speaker: Speaker, _ control: Control) throws -> Engine {
+func makeEngine(_ settings: Settings, _ speaker: Speaker, _ control: Control, after before: LocalEngine? = nil) throws -> Engine {
     settings.mode == .gemini
         ? GeminiEngine(settings, speaker: speaker, control: control, key: try GeminiEngine.readKey(),
                        meter: Meter(path: Settings.socket))
-        : LocalEngine(settings, speaker: speaker, control: control)
+        : LocalEngine(settings, speaker: speaker, control: control, after: before)
 }
 
 func makeControl(_ settings: Settings) -> Control {

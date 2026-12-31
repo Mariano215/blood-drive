@@ -39,9 +39,10 @@ It needs an Apple silicon Mac, Xcode, and Ollama for the local and text modes. I
 | `stop-shortcut` | Stops the talk from any app. `control+option+escape` at first. |
 | `confirm` | `risky` or `every`: when the background app asks before an action. |
 | `keep-records` | `off`, `30_days` or `forever`. `off` also deletes the records that are there. |
+| `talk-shortcut` | Starts and ends a talk from any app. `control+option+b` at first, or `off`. |
 
 `BloodVoice window` opens the Settings window of the whole app: AI model, voice, speed, text only, and Fang.
-`BloodVoice window claude` opens its page for Claude, which runs `blood-drive connect` and shows the notice of that command.
+`BloodVoice window claude` opens its page for assistants, which runs `blood-drive connect` and shows the notice of that command.
 
 macOS removes the echo of the answer from the microphone, so you can interrupt by voice. A Bluetooth or AirPlay speaker
 plays too late for that. With one, Blood Drive doesn't listen while it talks, and the stop shortcut interrupts it.
@@ -69,6 +70,14 @@ The sound follows the Mac's default speaker, also when that changes during a tal
 The hourglass comes back if the sound stops, such as when a Bluetooth speaker wakes up. The app then starts the microphone
 again by itself. If no sound arrives for 10 seconds, it ends the talk and tells you.
 The stop shortcut ends the talk, the answer and any action. A talk in a terminal shows the same icon.
+
+The talk shortcut works in every app while the voice app runs. Press it once to start and once to stop. Or hold it while
+you talk: when you let go, the microphone goes off, and the talk ends after the answer. If you let go before the heartbeat,
+nothing starts. While a safety question is on the screen, the key does nothing. Only a click, or the keys after Control+Option+A, can answer it. If you
+hold the key again within a minute, also over the answer, the conversation goes on. A request that was stopped or refused is
+forgotten. A short press, Stop Talking or the stop shortcut ends the conversation. With Gemini you can hold the key too, but each talk is a new conversation, and Google hears only silence after you let go.
+So that the key starts a talk quickly, the setup of the microphone and the speaker stays ready while the shortcut is on. The microphone itself is off until you press the key or click.
+The shortcut needs no permission. macOS only says that another app has it if that app took it for itself alone.
 
 Reports, in the same window, shows what left this Mac, what each talk cost, and what Blood Drive did. They come from the
 background app. `BloodVoice window reports` opens them.

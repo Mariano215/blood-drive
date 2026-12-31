@@ -1165,6 +1165,50 @@ def test_a_task_hears_of_its_own_question(s):
     with_answer("wait", wait)
 
 
+def test_the_question_window(s):
+    """A script stands in for question/main.swift. Only "open" and then "yes" is a Yes, and nothing else."""
+    helper, seen = s.dir + "/helper", s.dir + "/seen"
+
+    def shows(script):
+        with open(helper, "w") as f:
+            f.write(f"#!/bin/sh\necho $$ >> {seen}.pid; echo \"$*\" >> {seen}.args; read -r line; printf '%s\\n' \"$line\" >> {seen}\n{script}\n")
+        os.chmod(helper, 0o700)
+
+    def run(s):
+        for script, code in [("echo open; echo yes", "ok"), ("echo open; echo no", "declined"), ("echo open", "declined"), ("echo yes", "declined"), ("", "declined"),
+                             ("echo open; echo yes; echo more", "declined"), ("echo open; printf yes", "declined"), ("echo open; echo no; echo yes", "declined"),
+                             ("echo open; exit 3", "declined"), ("echo open; yes", "declined")]:
+            shows(script)
+            r = press(s.client(), 1, "Send").read()
+            assert (r["error"]["code"] if not r["ok"] else "ok") == code, (script, r)
+        first = json.loads(open(seen).readline())
+        assert "Fake" in first["question"] and set(first) == {"question", "detail"}, first
+        # The text is not in the arguments, where every user of the Mac can read it.
+        assert open(seen + ".args").read().strip() == ""
+        # A stop closes the window.
+        shows("echo open; exec sleep 60")
+        c = s.client()
+        c.send(1, "task"), press(c, 2, "Send")
+        assert c.read()["question"] == "open"
+        time.sleep(0.3)
+        s.client().send(1, "stop")
+        assert [c.read().get("error", {}).get("code"), c.read().get("error", {}).get("code")] == ["stopped", "stopped"]
+        pid = int(open(seen + ".pid").read().split()[-1])
+        for _ in range(100):
+            if not os.path.exists(f"/proc/{pid}") and subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode:
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("the window is still open")
+        os.remove(helper)
+        assert press(s.client(), 1, "Send").read()["error"]["code"] == "declined"
+    asking = Server(FAKE_HELPER=helper)
+    try:
+        run(asking)
+    finally:
+        asking.end()
+
+
 def test_a_request_hears_of_its_own_question(s):
     c, other = s.client(), s.client()
     assert "questions" in c.ask(1, "ping")["features"]

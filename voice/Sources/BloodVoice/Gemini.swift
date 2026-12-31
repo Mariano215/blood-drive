@@ -135,8 +135,31 @@ final class GeminiEngine: Engine {
         }
     }
 
+    private var finishing = false
+    private var silence: DispatchSourceTimer?
+    /// Google can decide that nobody talked to it. Then no answer comes, and each minute costs money.
+    private static let answerTime = 8.0
+
+    /// Google finds the end of a sentence by itself, so it goes on to hear silence, as from a quiet room.
+    func finishHearing() {
+        queue.async { [self] in
+            finishing = true
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(100))
+            timer.setEventHandler { [weak self] in self?.listen([Float](repeating: 0, count: Self.chunk)) }
+            timer.resume()
+            silence = timer
+        }
+    }
+
+    var isBusy: Bool { queue.sync { !closed && (userTalks || working || ended.map { now() - $0 < Self.answerTime } ?? false) } || control.isAsking }
+
     func hear(_ samples: [Float]) {
         let samples = deaf.pass(samples, speaker)
+        queue.async { [self] in if !finishing { listen(samples) } }
+    }
+
+    private func listen(_ samples: [Float]) {
         queue.async { [self] in
             guard !closed else { return }
             ear.hear(samples)
@@ -282,6 +305,7 @@ final class GeminiEngine: Engine {
     private func finish() {
         guard !closed else { return }
         closed = true
+        silence?.cancel()
         onEnd(nil)
         guard !id.isEmpty else { return }
         Usage.record("session", mode: .gemini, model: settings.geminiModel, session: id, counting: "total",

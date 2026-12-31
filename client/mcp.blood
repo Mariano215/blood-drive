@@ -264,6 +264,10 @@ fn known_as(name: str) -> str {
     let small = std.text.lower(name)
     if small.starts_with("claude-code") || small.starts_with("claude code") { return "Claude Code" }
     if small.starts_with("claude") || small.starts_with("local-agent-mode") { return "Claude" }
+    // Codex, the ChatGPT app and the editor extension all say this.
+    if small == "codex" || small.starts_with("codex-mcp-client") { return "Codex" }
+    // The app was named Cursor before.
+    if small.starts_with("cursor") || small.starts_with("grok-build") || small.starts_with("grok build") { return "Grok Build" }
     let out = ""
     for c in name.chars() {
         if out.len() >= 40 { break }

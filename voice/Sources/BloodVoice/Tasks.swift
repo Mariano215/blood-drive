@@ -195,7 +195,7 @@ private func verbAndName(_ text: String) -> (tool: String, name: [String], whole
 /// A sentence that only asks to open or close one installed app. It needs no model, so it is faster and can't be misread.
 /// Nil for anything else, also if a word is left over.
 func directRequest(_ text: String, installed: () -> [String], others: [String: String] = Apps.others()) -> (tool: String, app: String)? {
-    guard let asked = verbAndName(text) else { return nil }
+    guard let asked = verbAndName(text), !nearQuit.contains(plain(withoutFiller(text)).prefix { $0 != " " }.description) else { return nil }
     let apps = installed()
     guard let app = apps.first(where: { plain($0).replacingOccurrences(of: " ", with: "") == asked.whole }) ?? Apps.named(asked.name, apps, others: others)
         ?? (asked.tool == "open_app" ? Apps.partly(asked.name, apps) : nil) else { return nil }
@@ -220,13 +220,24 @@ func appQuestion(_ tool: String?, _ app: String) -> String {
 
 /// "Good comfy desktop": a whole name of two words or more, and before it one word that is no clear request. Speech to text often
 /// writes "quit" like that, so Blood Drive asks. Nil if the sentence has more or the name is not complete, because then it may be for a person.
-/// Also "good calculator", if that app runs: this is how "quit" is heard most often.
-func unclearRequest(_ text: String, installed: () -> [String], running: () -> Set<String>) -> String? {
+/// After a word that "quit" is heard as, such as "with calculator" or "queen comfy", the name of an app that runs is a question to close it.
+func unclearRequest(_ text: String, installed: () -> [String], running: () -> Set<String>) -> (tool: String?, app: String)? {
     let words = plain(withoutFiller(text)).split(separator: " ").map(String.init)
-    if words.count == 2, ["good", "quick"].contains(words[0]) { return running().first { plain($0) == words[1] } }
-    guard words.count > 2, !tookItBack(text), !["not", "no", "the", "a", "my", "and", "or"].contains(words[0]) else { return nil }
-    return Apps.named(Array(words.dropFirst()), installed())
+    guard words.count > 1, !tookItBack(text) else { return nil }
+    let name = words.dropFirst().joined()
+    if (likeQuit.contains(words[0]) || nearQuit.contains(words[0])), !everydayNames.contains(name), let app = Apps.whole(name, Array(running())) { return ("close_app", app) }
+    guard words.count > 2, !["not", "no", "the", "a", "my", "and", "or"].contains(words[0]) else { return nil }
+    return Apps.named(Array(words.dropFirst()), installed()).map { (nil, $0) }
 }
+
+/// What speech to text wrote for "quit" at the start of a sentence, or could. These are words of normal talk too.
+private let likeQuit: Set = ["could", "good", "grid", "kit", "queen", "quick", "quilt", "quip", "quite", "que", "squid", "whit", "wit", "with", "wood", "would", "wid"]
+/// These are no words of normal talk, but still not sure enough to close an app without the question.
+private let nearQuit: Set = ["quent", "quib", "quid", "quik", "quin", "quinn", "quint", "quitto"]
+
+/// Apps with names that people also say after "good" or "quick" in normal talk: "good music", "quick notes", "good news".
+private let everydayNames: Set = ["blender", "books", "calendar", "chess", "clock", "code", "console", "contacts", "dictionary", "games", "home", "journal", "mail", "maps", "messages",
+                                  "music", "news", "notes", "numbers", "pages", "passwords", "phone", "photos", "podcasts", "preview", "reminders", "shortcuts", "stocks", "tips", "weather", "word"]
 
 /// The answer to "Do you want me to open or close it?".
 func openOrClose(_ text: String) -> String? {

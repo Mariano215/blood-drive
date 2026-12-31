@@ -110,14 +110,17 @@ fn mac_pin(pin: Option<control.Pin>) -> Option<mac_desktop.Pin> {
     .Some(mac_desktop.Pin { el: p.el, count: p.count, search: p.search })
 }
 
-/// The question before a risky action, in macOS's own window.
-layer Question: control.Guard needs { mac_desktop.AskSys, mac_desktop.Cf, mac_desktop.Launch, mac_desktop.Code, std.sys.Fs } {
+/// The question before a risky action. If the program with the window is missing, macOS shows the question, which takes only the mouse.
+layer Question: control.Guard needs { std.sys.Process, mac_desktop.AskSys, mac_desktop.Cf, mac_desktop.Launch, mac_desktop.Code, std.sys.Fs } {
     fn program(pid: i32) -> str { mac_desktop.program(pid) }
     fn bundle_id(bundle: str) -> str { mac_desktop.bundle_id(bundle) }
     fn running_code(pid: i32) -> str { mac_desktop.running_code(pid) }
     fn file_code(program: str) -> str { mac_desktop.file_code(program) }
     fn copies(id: str) -> Vec<str> { mac_desktop.copies(id) }
     fn ask(question: str, detail: str, ticket: control.Ticket) -> bool {
+        // macOS says where this program is. Its arguments could name another place.
+        let folder = std.path.parent(mac_desktop.program(std.os.current_pid().to_i32())) ?? "/"
+        match control.ask_in(std.path.join(folder, control.QUESTION_HELPER), question, detail, ticket) { .Yes => return true, .No => return false, .Missing => {} }
         mac_desktop.ask(question, detail) { => !ticket.stopped() }
     }
 }
@@ -135,7 +138,7 @@ fn fault(e: mac_desktop.Error, program: str) -> control.Fault needs { std.sys.Fs
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "allowed" { return provide { mac_desktop.Sys } { if mac_desktop.allowed() { 0 } else { 1 } } }
     let home = std.sys.Env.var("HOME") ?? ""
